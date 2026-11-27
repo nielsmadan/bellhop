@@ -73,8 +73,12 @@ process list for the life of the agent, so it is not the place for secrets.
 For every harness, the wrapper adds its own flags first, then passes bellhop's arguments on
 unchanged as the last ones (`exec real-binary --own-flags "$@"`), and `exec`s the harness so the
 harness is the process hooklinesinker sees. It sets the model, permission mode and credentials;
-bellhop adds none of those. It must not start the harness with permission checks off. The
-agent's home must be past its first-start screens (see Failures).
+bellhop adds none of those. The agent's home must be past its first-start screens (see Failures).
+
+The permission mode is the wrapper's choice: bellhop neither sets it nor checks it. A session
+started without permission checks acts on every delivered message without review, so who can
+reach its socket matters more there. Delivery into such a session has not been smoke-tested
+(check 2 in [open checks](../handoff/open-checks.md)).
 
 | Harness | bellhop appends | The wrapper also |
 |---|---|---|
