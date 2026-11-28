@@ -2,6 +2,12 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.1.2 - 2026-11-28
+
+### Fixes
+
+- Let bellhop codex resume and fork with permission options
+
 ## 0.1.1 - 2026-11-21
 
 ### Fixes
