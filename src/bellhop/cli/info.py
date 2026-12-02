@@ -1,4 +1,5 @@
 import argparse
+import os
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -29,9 +30,9 @@ PROBE_BUDGET_SECONDS = 5.0
 
 def session_row(session: Session, ctx: Context, *, probe: bool) -> dict[str, object]:
     agent = agent_of(session, ctx.bindings)
-    route = ctx.wiring.untraced(session, binding_for(session, ctx.bindings))
-    reachable = route is not None and probe and ctx.reachable(route, session)
-    reason = None if reachable or not probe else ctx.obstacle(route, session)
+    route = ctx.wiring.untraced(session, binding_for(session, ctx.bindings)) if probe else None
+    reachable = (route is not None and ctx.reachable(route, session)) if probe else None
+    reason = ctx.obstacle(route, session) if reachable is False else None
     pending = pending_count(ctx.conn, "session", session.session_id) + (
         pending_count(ctx.conn, "agent", agent) if agent else 0
     )
@@ -59,9 +60,20 @@ def probed_rows(
 
 
 def sessions(args: argparse.Namespace, ctx: Context) -> int:
-    listed = ctx.sessions.sessions
+    cwd = os.path.abspath(args.cwd) if args.cwd is not None else None
+    listed = [
+        session
+        for session in ctx.sessions.sessions
+        if (args.session is None or session.session_id == args.session)
+        and (args.title is None or session.title == args.title)
+        and (cwd is None or (session.cwd is not None and str(session.cwd) == cwd))
+    ]
     if args.json:
-        rows, skipped = probed_rows(listed, ctx)
+        rows, skipped = (
+            ([session_row(session, ctx, probe=False) for session in listed], 0)
+            if args.no_probe
+            else probed_rows(listed, ctx)
+        )
         if skipped:
             ctx.warnings.append(
                 f"stopped checking routes after {PROBE_BUDGET_SECONDS:g}s; "

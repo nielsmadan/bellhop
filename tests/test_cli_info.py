@@ -7,7 +7,8 @@ import pytest
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.info import probed_rows
-from bellhop.models import Binding
+from bellhop.models import Binding, Session
+from bellhop.routes import Route
 from bellhop.store import connect, get_binding, save_binding_unless
 from conftest import ALPHA, BETA, NOW, Bell, FakeHls, check_golden, pong_line, pong_server
 from fake_app_server import app_server
@@ -271,9 +272,50 @@ def test_sessions_stop_checking_routes_once_their_budget_is_spent(
 
     assert code == 0
     assert {row["reachable"] for row in payload["sessions"]} == {False}
+    assert {row["reachability_checked"] for row in payload["sessions"]} == {False}
     assert payload["warnings"] == [
         "stopped checking routes after 0s; the last 4 sessions show reachable: false unchecked"
     ]
+
+
+def test_session_filters_combine_before_checking_routes(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checked: list[str] = []
+
+    def probe(_ctx: Context, _route: Route, session: Session) -> bool:
+        checked.append(session.session_id)
+        return True
+
+    monkeypatch.setattr(Context, "reachable", probe)
+    code, payload = bell.run(
+        "sessions", "--session", ALPHA, "--title", "alpha", "--cwd", "/work/../work/alpha"
+    )
+
+    assert code == 0
+    [row] = payload["sessions"]
+    assert (row["session_id"], row["reachable"], row["reachability_checked"]) == (ALPHA, True, True)
+    assert checked == [ALPHA]
+    for selectors in (["--title", "beta"], ["--cwd", "/work/beta"]):
+        code, payload = bell.run("sessions", "--session", ALPHA, *selectors)
+        assert (code, payload["sessions"]) == (0, [])
+    assert checked == [ALPHA]
+
+
+def test_sessions_without_probes_return_metadata_without_building_routes(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def routes(_ctx: Context) -> None:
+        pytest.fail("metadata-only lookup asked for route wiring")
+
+    monkeypatch.setattr(Context, "wiring", property(routes))
+    code, payload = bell.run("sessions", "--session", ALPHA, "--no-probe")
+
+    assert code == 0
+    [row] = payload["sessions"]
+    assert (row["session_id"], row["cwd"]) == (ALPHA, "/work/alpha")
+    assert (row["reachable"], row["reachability_checked"], row["route"]) == (False, False, None)
+    assert payload["warnings"] == []
 
 
 def test_a_route_check_that_ends_past_the_budget_skips_nothing(

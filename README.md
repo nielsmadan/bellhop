@@ -32,7 +32,7 @@ bellhop send <target> [TEXT] [--urgency now|idle|hold] [--wake] [--or-hold] [--f
                              [--key KEY] [--confirm SECONDS] [--json]   # TEXT from stdin when omitted
 bellhop status <message-id>... [--json]
 bellhop inbox [--target TARGET] [--peek] [--json]   # hold items for the calling session
-bellhop sessions [--json]                           # live Claude, Codex and Pi sessions
+bellhop sessions [--session ID] [--title TITLE] [--cwd PATH] [--no-probe] [--json]
 bellhop whoami [--json]
 bellhop agents [--json]
 bellhop bind <agent> [--json]                       # bind the calling session to a name

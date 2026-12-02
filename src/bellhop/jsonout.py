@@ -66,7 +66,7 @@ def session_object(
     *,
     agent: str | None,
     route: str | None,
-    reachable: bool,
+    reachable: bool | None,
     reason: str | None,
     pending: int,
 ) -> dict[str, object]:
@@ -78,7 +78,8 @@ def session_object(
         "phase": session.phase,
         "observed_at": iso_utc(session.observed_at),
         "agent": agent,
-        "reachable": reachable,
+        "reachable": reachable is True,
+        "reachability_checked": reachable is not None,
         "route": route,
         "reason": reason,
         "pending": pending,

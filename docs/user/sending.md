@@ -100,6 +100,11 @@ bellhop status bh_242e6d6e0aab
 bellhop doctor                # checks; --prune deletes finished messages over 30 days old
 ```
 
+`sessions` can match a full session ID with `--session`, an exact title with `--title`,
+and a working directory with `--cwd`. Selectors combine, and relative paths resolve from
+the current directory. JSON route checks run only for matches. Use `--no-probe` to list
+metadata without route checks.
+
 Every command takes `--json` and then prints exactly one JSON object
 ([JSON output](json.md)). Diagnostics go to stderr, prefixed `bellhop:`.
 

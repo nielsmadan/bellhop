@@ -130,6 +130,7 @@ def test_sessions_json_prints_exactly_one_object_and_nothing_on_stderr(
         "observed_at": "2026-11-13T09:12:03Z",
         "agent": None,
         "reachable": False,
+        "reachability_checked": True,
         "route": None,
         "pending": 0,
     }
