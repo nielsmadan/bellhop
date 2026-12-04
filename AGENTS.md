@@ -28,7 +28,9 @@ test machine-enforces the module dependency contract: layer order, per-module im
 absolute internal imports, and a stdlib-only runtime. `just coverage` is the 80% branch-coverage
 gate. `just check-static` is the lint, cycle and type pass without the suite. `just smoke` runs the
 live tests (`-m smoke`), which are deselected everywhere else. `just setup` installs project
-dependencies and repository hooks; it does not install `bellhop` globally. `just typescript`
+dependencies and repository hooks; it does not install `bellhop` globally. The pre-push hook runs
+`just check-static` and `just coverage` through `curtains run`, so pushing needs `curtains` on
+`PATH` and lets `just release` skip checks the push already passed. `just typescript`
 (run by `test`, `check` and `coverage`) installs TypeScript, Pi's types and `@types/node` into
 `.cache/typescript` for the Pi extension type-check; it needs npm and the network until that cache
 is filled, and the type-check test skips only where node is missing.
