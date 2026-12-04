@@ -113,6 +113,5 @@ include = [
     "Justfile",
     "scripts",
     "CHANGELOG.md",
-    "cliff.toml",
 ]
 exclude = ["docs/plans"]

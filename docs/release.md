@@ -10,13 +10,14 @@ just release --dry-run
 just release              # version from the commit messages; or: just release minor, just release 0.2.0
 ```
 
-`just release` runs curtains 1.x with the policy in [scripts/release.json](../scripts/release.json),
+`just release` runs curtains 2.4 or later with the policy in [scripts/release.json](../scripts/release.json),
 from a clean checkout of `main` that has a working Git signing key. It runs `just check-static` and
 `just coverage`, then sets the version in `pyproject.toml` (`scripts/release.py prepare`), runs
-`uv lock`, regenerates `CHANGELOG.md` with git-cliff (`just changelog <version>`, configured in
-[cliff.toml](../cliff.toml)), and checks the result with `just build` and `just package-check`. It
-commits those three files as `chore: release <version>`, tags the commit and pushes branch and tag
-together. Only `feat`, `fix` and `perf` commits reach the changelog.
+`uv lock`, adds the release's entry to the top of `CHANGELOG.md`, and checks the result with
+`just build` and `just package-check`. It commits those three files as `chore: release <version>`,
+tags the commit and pushes branch and tag together. The entry lists the `feat`, `fix` and `perf`
+commits since the previous release, and breaking changes; `just release --dry-run` prints it.
+Earlier entries are never rewritten.
 
 ## What the tag starts
 
@@ -28,7 +29,8 @@ in parallel; **publish** waits for both:
    the sdist and the wheel from it, and installs each into a fresh environment.
 2. **formula** renders [scripts/formula.rb.in](../scripts/formula.rb.in) for GitHub's archive of the
    tag and runs `brew install --build-from-source` and `brew test` on macOS.
-3. **publish** creates the GitHub release with the wheel, the sdist, `SHA256SUMS` and the notes.
+3. **publish** creates the GitHub release with the wheel, the sdist, `SHA256SUMS` and the notes,
+   which are the version's `CHANGELOG.md` entry as tagged (`curtains ci notes`) plus a compare link.
 4. **homebrew** commits the tested formula to
    [nielsmadan/homebrew-tap](https://github.com/nielsmadan/homebrew-tap), unless the tap already
    holds a newer version.

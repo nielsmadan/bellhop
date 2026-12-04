@@ -33,9 +33,9 @@ dependencies and repository hooks; it does not install `bellhop` globally. `just
 `.cache/typescript` for the Pi extension type-check; it needs npm and the network until that cache
 is filled, and the type-check test skips only where node is missing.
 `just package-check` builds the wheel (uv cache in `.cache/uv`) and checks it carries the Pi
-extension and Claude's MCP config. `just release` cuts a release with curtains and
-`just changelog <version>` regenerates `CHANGELOG.md`; [docs/release.md](docs/release.md) has the
-whole path from tag to Homebrew formula. `scripts/release.py` is the release helper the policy and
+extension and Claude's MCP config. `just release` cuts a release with curtains, which also adds the
+release's `CHANGELOG.md` entry; [docs/release.md](docs/release.md) has the whole path from tag to
+Homebrew formula. `scripts/release.py` is the release helper the policy and
 the workflow call; it is standard-library only and covered by `tests/test_release.py`.
 
 ## Architecture
