@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from bellhop.config import Config
+from bellhop.config import Config, config_path, watched_config
 from bellhop.drain import (
     Deps,
     DrainLock,
@@ -1054,26 +1054,39 @@ def test_a_session_hls_cannot_place_does_not_hold_a_message_open(
     assert get_message(world.conn, message_id).state == "sent"
 
 
-def test_the_drainer_records_whether_hooklinesinker_answers(
-    tmp_path: Path, fake_hls: FakeHls
+def test_the_drainer_reports_the_hooklinesinker_selected_from_current_config(
+    tmp_path: Path, fake_hls: FakeHls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("BELLHOP_HOOKLINESINKER")
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True)
+    config.write_text(f"hooklinesinker_path = {json.dumps(str(fake_hls.path))}\n")
     path = tmp_path / "drain.status.json"
-    first = DrainStatus(4242, "2026-11-14T09:00:00+00:00", str(fake_hls.path))
-    listed = reporting_sessions(os.environ, path, first)
+    first = DrainStatus(4242, "2026-11-14T09:00:00+00:00", None)
+    listed = reporting_sessions(os.environ, watched_config(os.environ), path, first)
     fake_hls.fail(3, "ledger locked")
     with pytest.raises(HlsUnavailable):
         listed()
     failing = json.loads(path.read_text())
+    helper = tmp_path / "replacement-hooklinesinker"
+    helper.symlink_to(fake_hls.path)
+    config.write_text(f"hooklinesinker_path = {json.dumps(str(helper))}\n")
     fake_hls.fail(0, "")
-    fake_hls.respond([])
+    fake_hls.respond([FakeHls.record("claude", "s1")])
 
-    listed()
+    assert [session.session_id for session in listed()] == ["s1"]
 
+    assert failing["hooklinesinker"] == str(fake_hls.path)
     assert (failing["hls_ok"], failing["last_error"]) == (
         False,
         "hooklinesinker sessions --json exited 3: ledger locked",
     )
-    assert json.loads(path.read_text())["hls_ok"] is True
+    healthy = json.loads(path.read_text())
+    assert (healthy["hooklinesinker"], healthy["hls_ok"], healthy["last_error"]) == (
+        str(helper),
+        True,
+        None,
+    )
 
 
 def test_a_status_file_that_cannot_be_written_does_not_stop_the_drainer(

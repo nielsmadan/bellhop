@@ -1,4 +1,5 @@
 import json
+import os
 from functools import partial
 from importlib.metadata import version
 
@@ -7,6 +8,7 @@ import pytest
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.parsing import json_requested
+from bellhop.config import config_path
 from bellhop.hls import list_sessions
 from conftest import FakeHls
 
@@ -168,6 +170,22 @@ def test_sessions_without_hls_exits_5_with_a_diagnostic(
     )
 
 
+def test_sessions_can_run_a_configured_helper_in_a_service_environment(
+    fake_hls: FakeHls, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_hls.respond([FakeHls.record("pi", "p1")])
+    monkeypatch.delenv("BELLHOP_HOOKLINESINKER")
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True)
+    helper = config.parent / "session inventory"
+    helper.symlink_to(fake_hls.path)
+    config.write_text(f"hooklinesinker_path = {json.dumps(str(helper))}\n")
+
+    assert main(["sessions", "--json"]) == 0
+
+    assert [s["session_id"] for s in json.loads(capsys.readouterr().out)["sessions"]] == ["p1"]
+
+
 def test_sessions_succeeds_when_the_retry_follows_a_timeout(
     fake_hls: FakeHls, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -207,10 +225,10 @@ def test_sessions_refuses_a_relative_xdg_data_home(
 def test_interrupt_exits_130(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def interrupted(_env: object) -> None:
+    def interrupted(_env: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("bellhop.cli.context.list_sessions", interrupted)
+    monkeypatch.setattr("bellhop.cli.context.find_binary", interrupted)
 
     assert main(["sessions"]) == 130
     assert capsys.readouterr().err == "bellhop: interrupted\n"
@@ -219,10 +237,10 @@ def test_interrupt_exits_130(
 def test_broken_pipe_exits_quietly(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def broken(_env: object) -> None:
+    def broken(_env: object, **_kwargs: object) -> None:
         raise BrokenPipeError
 
-    monkeypatch.setattr("bellhop.cli.context.list_sessions", broken)
+    monkeypatch.setattr("bellhop.cli.context.find_binary", broken)
 
     assert main(["sessions"]) == 1
     assert capsys.readouterr().err == ""
@@ -231,10 +249,10 @@ def test_broken_pipe_exits_quietly(
 def test_unexpected_failure_with_json_prints_the_internal_error_envelope(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def failing(_env: object) -> None:
+    def failing(_env: object, **_kwargs: object) -> None:
         raise RuntimeError("store exploded")
 
-    monkeypatch.setattr("bellhop.cli.context.list_sessions", failing)
+    monkeypatch.setattr("bellhop.cli.context.find_binary", failing)
 
     assert main(["sessions", "--json"]) == 1
 
@@ -258,10 +276,10 @@ def test_subcommand_option_prefixes_are_not_expanded(
 def test_interrupt_with_json_prints_the_interrupted_envelope(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def interrupted(_env: object) -> None:
+    def interrupted(_env: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr("bellhop.cli.context.list_sessions", interrupted)
+    monkeypatch.setattr("bellhop.cli.context.find_binary", interrupted)
 
     assert main(["sessions", "--json"]) == 130
 

@@ -8,6 +8,7 @@ from bellhop.errors import BellhopError
 FULL = """
 runtime_dir = "/tmp/bellhop-501"
 tmux_socket = "fleet"
+hooklinesinker_path = "/usr/local/bin/hooklinesinker"
 
 [agents.enki]
 harness = "claude"
@@ -36,6 +37,7 @@ def test_every_key_is_read_and_home_is_expanded(tmp_path: Path) -> None:
 
     assert config.runtime_dir == Path("/tmp/bellhop-501")
     assert config.tmux_socket == "fleet"
+    assert config.hooklinesinker_path == Path("/usr/local/bin/hooklinesinker")
     assert config.agents["enki"] == AgentConfig(
         name="enki",
         harness="claude",
@@ -50,6 +52,15 @@ def test_every_key_is_read_and_home_is_expanded(tmp_path: Path) -> None:
     ("text", "message"),
     [
         ("runtime_dir = 'relative'", "runtime_dir: must be an absolute path; got 'relative'"),
+        (
+            "hooklinesinker_path = 'bin/hooklinesinker'",
+            "hooklinesinker_path: must be an absolute path; got 'bin/hooklinesinker'",
+        ),
+        (
+            'hooklinesinker_path = "/bin/hls\\u0000"',
+            "hooklinesinker_path: must be an absolute path",
+        ),
+        ("hooklinesinker_path = 3", "hooklinesinker_path: must be a string"),
         ("colour = 1", "colour: unknown key"),
         ("[agents.Enki]\nharness = 'claude'", "agents.Enki: agent names use lowercase"),
         (

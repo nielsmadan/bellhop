@@ -9,6 +9,7 @@ import pytest
 
 from bellhop.cli import main
 from bellhop.cli.doctor import NEWER_WIRE, inside, remove_if_unchanged, socket_inode
+from bellhop.config import config_path
 from bellhop.drain import DrainLock, DrainStatus, lock_path, status_path, write_status
 from bellhop.identity import Proc
 from bellhop.routes import ENDPOINTS
@@ -53,6 +54,24 @@ def test_a_healthy_setup_passes(bell: Bell, runtime: Path) -> None:
     assert found["state directory"] == (True, str(bell.tmp / "state-home" / "bellhop"))
     assert found["sockets"] == (True, "none dead")
     assert payload["pruned"] is None
+
+
+def test_doctor_names_a_configured_hooklinesinker_it_cannot_execute(
+    bell: Bell, runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BELLHOP_HOOKLINESINKER")
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True)
+    helper = bell.tmp / "non-executable"
+    helper.touch(mode=0o600)
+    config.write_text(f"hooklinesinker_path = {json.dumps(str(helper))}\n")
+
+    code, payload = bell.run("doctor")
+
+    assert code == 1
+    ok, detail = checks(payload)["hooklinesinker"]
+    assert ok is False
+    assert detail.startswith(f"cannot run {helper}: ")
 
 
 def test_an_unsafe_runtime_directory_fails_and_names_the_path(bell: Bell, runtime: Path) -> None:

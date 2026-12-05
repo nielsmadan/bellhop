@@ -56,10 +56,15 @@ def _run(
     )
 
 
-def find_binary(env: Mapping[str, str]) -> Path:
+def find_binary(
+    env: Mapping[str, str], *, configured_path: Callable[[], Path | None] = lambda: None
+) -> Path:
     override = env.get(OVERRIDE)
     if override:
         return Path(override)
+    configured = configured_path()
+    if configured is not None:
+        return configured
     active = data_home(env) / "hooklinesinker" / "bin" / "hooklinesinker"
     if active.is_file() and os.access(active, os.X_OK):
         return active
@@ -99,12 +104,12 @@ def _invoke(
 def list_sessions(
     env: Mapping[str, str],
     *,
+    binary: Path | None = None,
     budget: float = BUDGET_SECONDS,
     run: Runner = _run,
     clock: Clock = time.monotonic,
 ) -> SessionList:
-    binary = find_binary(env)
-    result = _invoke(binary, env, budget, run, clock)
+    result = _invoke(binary or find_binary(env), env, budget, run, clock)
     if result.returncode != 0:
         detail = first_line(result.stderr or result.stdout) or "no output"
         raise HlsUnavailable(f"hooklinesinker sessions --json exited {result.returncode}: {detail}")

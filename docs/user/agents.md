@@ -13,6 +13,7 @@ tmux_socket = "fleet"            # optional; "" (the default) is the default tmu
                                  # a name is `tmux -L <name>`, an absolute path `tmux -S <path>`;
                                  # bellhop never follows the caller's $TMUX
 runtime_dir = "/tmp/bellhop-501" # optional; where endpoint sockets live
+hooklinesinker_path = "/usr/local/bin/hooklinesinker" # optional absolute executable path
 
 [agents.enki]
 harness = "claude"
@@ -33,6 +34,10 @@ cwd = "~/fleet/work/tablets"
 command = ["/opt/ac/bin/fleet-pi"]
 env = { PI_CODING_AGENT_DIR = "~/fleet/harness/pi" }
 ```
+
+Set `hooklinesinker_path` at the top level when a background service needs a specific executable.
+`BELLHOP_HOOKLINESINKER` takes precedence. If the selected executable cannot run, `bellhop doctor`
+reports the failure.
 
 | Key | Meaning |
 |---|---|

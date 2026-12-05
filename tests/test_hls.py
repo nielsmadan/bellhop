@@ -9,7 +9,7 @@ from typing import NoReturn
 import pytest
 
 from bellhop.errors import HlsUnavailable
-from bellhop.hls import list_sessions, parse_sessions
+from bellhop.hls import find_binary, list_sessions, parse_sessions
 from bellhop.models import Session
 from conftest import FAKE_HLS, FakeHls
 
@@ -225,13 +225,29 @@ def test_unreadable_envelopes_are_unavailable(text: str, message: str) -> None:
         parse_sessions(text)
 
 
-def test_env_override_wins_over_path(
+def test_env_override_wins_over_the_configured_path_and_path_lookup(
     fake_hls: FakeHls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_hls.respond([FakeHls.record("pi", "p1")])
+    configured = _failing_hls(tmp_path / "configured") / "hooklinesinker"
     monkeypatch.setenv("PATH", f"{_failing_hls(tmp_path / 'bin')}{os.pathsep}{os.defpath}")
 
-    assert [s.session_id for s in list_sessions(os.environ).sessions] == ["p1"]
+    binary = find_binary(os.environ, configured_path=lambda: configured)
+    assert [s.session_id for s in list_sessions(os.environ, binary=binary).sessions] == ["p1"]
+
+
+def test_configured_path_wins_over_xdg_data_and_path_lookup(
+    fake_hls: FakeHls, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_hls.respond([FakeHls.record("pi", "p1")])
+    monkeypatch.delenv("BELLHOP_HOOKLINESINKER")
+    active = tmp_path / "data-home" / "hooklinesinker" / "bin"
+    active.parent.mkdir(parents=True)
+    _failing_hls(active)
+    monkeypatch.setenv("PATH", f"{_failing_hls(tmp_path / 'bin')}{os.pathsep}{os.defpath}")
+
+    binary = find_binary(os.environ, configured_path=lambda: fake_hls.path)
+    assert [s.session_id for s in list_sessions(os.environ, binary=binary).sessions] == ["p1"]
 
 
 def test_active_binary_under_xdg_data_home_wins_over_path(

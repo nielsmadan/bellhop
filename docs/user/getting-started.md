@@ -9,7 +9,8 @@ files to find sessions and never types into a terminal.
 
 - Python 3.13 or newer, and [uv](https://docs.astral.sh/uv/).
 - hooklinesinker with its hooks installed for every harness you want to reach. bellhop runs the
-  `hooklinesinker` named by `$BELLHOP_HOOKLINESINKER`, else
+  `hooklinesinker` named by `$BELLHOP_HOOKLINESINKER`, else the absolute `hooklinesinker_path`
+  in [config.toml](agents.md#config), else
   `$XDG_DATA_HOME/hooklinesinker/bin/hooklinesinker`, else the one on `PATH`.
 - tmux, only if bellhop should start agents (`bellhop launch`, `send --wake`).
 

@@ -426,7 +426,7 @@ def lock_owner(env: Mapping[str, str]) -> int | None:
 
 
 def reporting_sessions(
-    env: Mapping[str, str], path: Path, first: DrainStatus
+    env: Mapping[str, str], config: Callable[[], Config], path: Path, first: DrainStatus
 ) -> Callable[[], Sequence[Session]]:
     current = [first]
 
@@ -436,22 +436,22 @@ def reporting_sessions(
             current[0] = status
 
     def listed() -> Sequence[Session]:
+        hooklinesinker = None
         try:
-            found = list_sessions(env).sessions
+            binary = find_binary(env, configured_path=lambda: config().hooklinesinker_path)
+            hooklinesinker = str(binary)
+            found = list_sessions(env, binary=binary).sessions
         except HlsUnavailable as error:
-            record(replace(current[0], hls_ok=False, last_error=str(error)))
+            record(
+                replace(
+                    current[0], hooklinesinker=hooklinesinker, hls_ok=False, last_error=str(error)
+                )
+            )
             raise
-        record(replace(current[0], hls_ok=True))
+        record(replace(current[0], hooklinesinker=hooklinesinker, hls_ok=True, last_error=None))
         return found
 
     return listed
-
-
-def resolved_hls(env: Mapping[str, str]) -> str | None:
-    try:
-        return str(find_binary(env))
-    except HlsUnavailable:
-        return None
 
 
 def drainer_running(env: Mapping[str, str]) -> bool:
@@ -556,7 +556,7 @@ def main(env: Mapping[str, str]) -> int:
         lock.close()
         return 0
     lock.record_owner()
-    status = DrainStatus(os.getpid(), datetime.now(UTC).isoformat(), resolved_hls(env))
+    status = DrainStatus(os.getpid(), datetime.now(UTC).isoformat(), None)
     write_status(status_path(env), status)
     conn = open_store(state_dir(env))
     config = watched_config(env, on_error=keeping_config)
@@ -564,7 +564,7 @@ def main(env: Mapping[str, str]) -> int:
     wiring = wire(env, config, trace)
     deps = Deps(
         conn=conn,
-        sessions=reporting_sessions(env, status_path(env), status),
+        sessions=reporting_sessions(env, config, status_path(env), status),
         routes=wiring.routes,
         readers=wiring.readers,
         table=process_table,

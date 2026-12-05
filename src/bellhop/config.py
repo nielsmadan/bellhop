@@ -13,7 +13,7 @@ from bellhop.paths import xdg_home
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 NAME_LIMIT = 64
 VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-TOP_KEYS = frozenset({"runtime_dir", "tmux_socket", "agents"})
+TOP_KEYS = frozenset({"runtime_dir", "tmux_socket", "hooklinesinker_path", "agents"})
 AGENT_KEYS = frozenset({"harness", "cwd", "command", "env", "server_command"})
 
 
@@ -33,6 +33,7 @@ class Config:
     runtime_dir: Path | None = None
     tmux_socket: str = ""
     agents: Mapping[str, AgentConfig] = field(default_factory=dict)
+    hooklinesinker_path: Path | None = None
 
 
 def config_path(env: Mapping[str, str]) -> Path:
@@ -68,6 +69,16 @@ def _text(path: Path, key: str, value: object) -> str:
     if not isinstance(value, str):
         raise _fail(path, key, "must be a string")
     return value
+
+
+def _absolute_path(path: Path, key: str, value: object) -> Path | None:
+    if value is None:
+        return None
+    text = _text(path, key, value)
+    result = Path(text)
+    if not result.is_absolute() or "\0" in text:
+        raise _fail(path, key, f"must be an absolute path; got {text!r}")
+    return result
 
 
 def _unknown(path: Path, prefix: str, keys: object, allowed: frozenset[str]) -> None:
@@ -113,9 +124,8 @@ def parse_config(path: Path, text: str, home: Path) -> Config:
     except tomllib.TOMLDecodeError as error:
         raise _fail(path, "toml", str(error)) from error
     _unknown(path, "", raw, TOP_KEYS)
-    runtime = raw.get("runtime_dir")
-    if runtime is not None and not Path(_text(path, "runtime_dir", runtime)).is_absolute():
-        raise _fail(path, "runtime_dir", f"must be an absolute path; got '{runtime}'")
+    runtime = _absolute_path(path, "runtime_dir", raw.get("runtime_dir"))
+    hooklinesinker = _absolute_path(path, "hooklinesinker_path", raw.get("hooklinesinker_path"))
     socket = _text(path, "tmux_socket", raw.get("tmux_socket", ""))
     if "/" in socket and not Path(socket).is_absolute():
         raise _fail(path, "tmux_socket", f"a socket path must be absolute; got '{socket}'")
@@ -124,9 +134,10 @@ def parse_config(path: Path, text: str, home: Path) -> Config:
         raise _fail(path, "agents", "must be a table")
     return Config(
         path=path,
-        runtime_dir=Path(runtime) if runtime is not None else None,
+        runtime_dir=runtime,
         tmux_socket=socket,
         agents={name: _agent(path, name, value, home) for name, value in agents.items()},
+        hooklinesinker_path=hooklinesinker,
     )
 
 

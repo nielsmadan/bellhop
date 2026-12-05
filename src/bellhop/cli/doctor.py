@@ -242,7 +242,7 @@ def _drainer_health(ctx: Context) -> list[Check]:
             f"): {status.last_error}; stop it; the next bellhop command starts a fresh one"
         )
         return [Check("drainer", False, detail)]
-    found = status.hooklinesinker or "not found at its start"
+    found = status.hooklinesinker or "lookup pending"
     return [Check("drainer", True, f"pid {status.pid}, hooklinesinker {found}")]
 
 

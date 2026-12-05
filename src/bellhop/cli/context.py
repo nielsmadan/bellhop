@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from bellhop.config import Config, load_config
 from bellhop.drain import drain_work, follow_bindings, start_drainer
 from bellhop.errors import BellhopError
-from bellhop.hls import SessionList, list_sessions
+from bellhop.hls import SessionList, find_binary, list_sessions
 from bellhop.identity import ProcessTable, process_table
 from bellhop.models import Binding, Session
 from bellhop.paths import state_dir
@@ -55,7 +55,8 @@ class Context:
     @property
     def sessions(self) -> SessionList:
         if self._sessions is None:
-            self._sessions = list_sessions(self.env)
+            binary = find_binary(self.env, configured_path=lambda: self.config.hooklinesinker_path)
+            self._sessions = list_sessions(self.env, binary=binary)
             self.warnings += self._sessions.warnings
         return self._sessions
 
