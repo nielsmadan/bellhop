@@ -96,7 +96,7 @@ recorded a `read-only` sandbox policy: the saved setting, not the one the resume
 
 - `bellhop codex` inside a nono sandbox. Codex puts the real socket of every app server in
   `/tmp/codex-daemon-<uid>` and leaves a link at the path it was asked to listen on, so the
-  session's sandbox must allow that directory (see `docs/handoff/nono-grants.md`).
+  session's sandbox must allow that directory (see [Running bellhop inside a sandbox](../user/sandboxing.md)).
 - `-c sandbox_mode="danger-full-access"`, the override the user's own wrappers pass, on a new
   session or a resume; checking it runs a real agent with its permission checks off, which is the
   user's call. By the measurement above, a thread resumed through bellhop runs with the sandbox it

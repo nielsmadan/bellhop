@@ -59,6 +59,7 @@ pushes at once, mid-turn included; `idle` (the default) delivers when the curren
 | [Agents](docs/user/agents.md) | naming sessions, configuring agents, `launch` and `--wake` |
 | [JSON output](docs/user/json.md) | every `--json` object and error code |
 | [Known limits](docs/reference/limits.md) | what bellhop does not do, and what you see |
+| [Sandboxing](docs/user/sandboxing.md) | what to grant a sandboxed agent, and what each grant allows |
 | [The bellhop skill](skills/bellhop/SKILL.md) | how an agent should use bellhop |
 
 ## Development

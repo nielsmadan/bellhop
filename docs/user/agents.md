@@ -77,8 +77,7 @@ bellhop adds none of those. The agent's home must be past its first-start screen
 
 The permission mode is the wrapper's choice: bellhop neither sets it nor checks it. A session
 started without permission checks acts on every delivered message without review, so who can
-reach its socket matters more there. Delivery into such a session has not been smoke-tested
-(check 2 in [open checks](../handoff/open-checks.md)).
+reach its socket matters more there. Delivery into such a session has not been smoke-tested.
 
 | Harness | bellhop appends | The wrapper also |
 |---|---|---|

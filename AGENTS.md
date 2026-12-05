@@ -9,7 +9,7 @@ session through that harness's own in-process route. hooklinesinker (hls) is its
 live sessions and their state. `README.md` gives the CLI synopsis and `docs/user/` the public
 contract (`docs/user/json.md` for every `--json` object); the accepted foundations are in
 [ADR 0001](docs/decisions/0001-foundations.md). `skills/bellhop/SKILL.md` is the agent-facing
-skill, shipped in the wheel. `docs/handoff/` holds notes for the user to act on.
+skill, shipped in the wheel. [docs/overview.md](docs/overview.md) maps every doc.
 
 ## Commands
 
@@ -35,12 +35,9 @@ dependencies and repository hooks; it does not install `bellhop` globally. The p
 `.cache/typescript` for the Pi extension type-check; it needs npm and the network until that cache
 is filled, and the type-check test skips only where node is missing.
 `just package-check` builds the wheel (uv cache in `.cache/uv`) and checks it carries the Pi
-extension and Claude's MCP config. `just check-dist` builds the sdist and wheel and smoke-tests each
-in a fresh environment; `just render-formula` and `just check-formula` (CI only) are the Homebrew
-checks. `just release` cuts a release with curtains, which also adds the
-release's `CHANGELOG.md` entry; [docs/release.md](docs/release.md) has the whole path from tag to
-Homebrew formula. `scripts/release.py` is the release helper the policy and
-the workflow call; it is standard-library only and covered by `tests/test_release.py`.
+extension and Claude's MCP config. Release tooling (`just release`, `check-dist`, `render-formula`,
+`check-formula`, the standard-library `scripts/release.py` tested by `tests/test_release.py`) is in
+[docs/release.md](docs/release.md).
 
 ## Architecture
 
@@ -56,7 +53,7 @@ the workflow call; it is standard-library only and covered by `tests/test_releas
 - `jsonout`: the versioned JSON envelopes.
 - `hls`: runs `hooklinesinker sessions --json` and maps protocol 1 records to `Session`. It never
   reads hls state files. An hls that cannot answer is `HlsUnavailable` (exit 5), never an empty
-  list.
+  list. `codex_names` titles a Codex session hls lists untitled from `session_index.jsonl`.
 - `config`, `runtime`: `config.toml` (agents) and the 0700 runtime directory for endpoint sockets.
 - `store`: the SQLite message and binding store (WAL, `BEGIN IMMEDIATE` writes, numbered
   migrations; schema 3 records the transcript file a message's offset was taken in). Only SQL runs
@@ -67,7 +64,8 @@ the workflow call; it is standard-library only and covered by `tests/test_releas
   then `os.replace`) and `drop_planted`. bellhop writes `bellhop.sqlite`, `drain.lock`,
   `drain.log`, `drain.status.json`, `trace.jsonl` and `codex-<agent>.log` through them; the launch
   and relay locks are only locked. The drainer contacts only the tmux server `config.toml` names
-  (`tmux.configured_server`) and runs tmux from its own `PATH` or `tmux.SYSTEM_TMUX`.
+  (`tmux.configured_server`) and runs tmux from its own `PATH` or `tmux.SYSTEM_TMUX`. These are
+  its guarantees to a sandboxed agent ([docs/user/sandboxing.md](docs/user/sandboxing.md)).
 - `trace`: the append-only `trace.jsonl` in the state dir (`tracer(env, source)` gives an `Emit`;
   4 MiB, then one `.1` file; `BELLHOP_TRACE=off` gives `quiet`). An emit never raises. `bellhop log`
   reads it. `wiring.TracedRoute` and `TracedReader` record every probe whose answer changed, every
@@ -80,9 +78,7 @@ the workflow call; it is standard-library only and covered by `tests/test_releas
 - `envelope`, `routes`, `transcripts`, `delivery`: the text a session receives, the `Route` and
   `TranscriptReader` protocols (with a fake route for tests), and the delivery rules: claim, push
   outside any transaction, record the outcome, confirm from the receiver's transcript.
-  `routes/unix` is the endpoint-socket client (wire 2: `ping`, `deliver boundary|interrupt
-  <session-id> <bytes>`, one reply line; connect, write and read share one deadline, 0.5 s for a
-  ping and 2 s for a deliver; the wire is in `docs/reference/routes.md`); `routes/endpoint`
+  `routes/unix` is the endpoint-socket client (wire 2, in `docs/reference/routes.md`); `routes/endpoint`
   (`EndpointRoute`) reaches an inside piece at `<runtime_dir>/<harness>-<pid>.sock` for every
   harness in `routes.ENDPOINTS` (Claude's relay, Pi's extension), sharing one pong per socket per
   second (`Pongs`) between `reachable`, `replaced` and the reader's transcript lookup.
@@ -91,12 +87,8 @@ the workflow call; it is standard-library only and covered by `tests/test_releas
   `ClaudeRoute`, which `route_finder` gives every Claude session: the relay when it answers, else
   the socket route, chosen once per route object when it is first asked and never by the finder
   (its `name` and its `push` share that choice), with `replaced` and `obstacle` drawing on
-  both. The socket route serves only a session whose Claude user settings
-  say `"crossSessionInbound": "accept"`: it reads `settings.json` and `sessions/<pid>.json` in the
-  session's Claude config directory and writes the frame to that entry's `messagingSocketPath`,
-  with the `peerToken` of `sessions/<pid>.*.key` when there is one. It trusts the config directory
-  and `sessions` only when they are the user's and not group- or world-writable, and the socket
-  only through `codex_rpc.owned_socket`
+  both. The socket route serves only a session whose Claude user settings say
+  `"crossSessionInbound": "accept"`, through private directories and `codex_rpc.owned_socket`
   ([ADR 0008](docs/decisions/0008-claude-socket.md)). `Route.replaced` is true when
   the session's process now serves another session; the drainer then fails that session's
   messages. A route may raise `BellhopError` for an unusable runtime dir: `send` lets it fail the
@@ -133,10 +125,8 @@ the workflow call; it is standard-library only and covered by `tests/test_releas
   `thread/read` preview). `tmux` talks only to the configured server and never reuses a session
   name. `codex_session` is `bellhop _codex_session`, which runs a Codex app server and TUI and
   stops the server when the TUI exits; `cli/codex` is the public `bellhop codex`, which does the
-  same for a hand-started session (socket `codex-<pid>.sock`, the caller's `-c`, `--enable` and
-  `--disable` to the server, every argument to the TUI except, on `resume` and `fork`, the
-  permission options, which go to the server as `-c` settings or are dropped with a warning
-  (`for_remote`)) and falls back to plain `codex` when it
+  same for a hand-started session (socket `codex-<pid>.sock`; argument split in `for_remote` and
+  ADR 0007) and falls back to plain `codex` when it
   cannot (`cli/__init__` hands it the arguments before any parsing). Both pass SIGTERM and SIGHUP
   on to the TUI and wait for it. `readiness` mirrors `testing/screens` and is pinned to it
   by a parity test. `cli/waking` holds the CLI side; `store.begin_start`, `finish_start` and
@@ -187,7 +177,8 @@ only (`dependencies = []`).
 
 - Target Python 3.13, Ruff at 100 columns, strict mypy, at least 80% branch coverage.
 - New behavior gets observable tests in the matching `tests/test_<module>.py` file. The autouse
-  fixture in `tests/conftest.py` isolates XDG dirs, HOME and PATH under `tmp_path` and clears the
+  fixture in `tests/conftest.py` isolates XDG dirs, HOME and PATH under `tmp_path`, gives each test
+  its own runtime dir (one reaching `/tmp/bellhop-<uid>` fails), and clears the
   harness session-id variables and `BELLHOP_FAKE_ROUTES`; the autouse `drainer_starts` fixture
   replaces the drainer start with a recorder. Shared helpers (`bell`, `make_message`,
   `make_session`, `check_golden`, the session ids and `NOW`) live in `conftest.py`, never in a test

@@ -43,6 +43,8 @@ claude mcp add --scope user bellhop -- bellhop _relay
 `bellhop` must be on the `PATH` Claude starts MCP servers with. A running Claude keeps the relay
 it started with: restart it after installing or upgrading bellhop. `bellhop integration show
 claude` prints the same instructions and the packaged config file, for `claude --mcp-config`.
+A tool that installs MCP servers for every harness starts the relay in Codex and Pi sessions too;
+there it finds no Claude messaging channel and only idles as an MCP server with no tools.
 
 Without the relay, bellhop can write to a Claude session's own messaging socket instead, when
 Claude's user settings (`~/.claude/settings.json`, or `$CLAUDE_CONFIG_DIR/settings.json`) say:

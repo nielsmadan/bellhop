@@ -43,6 +43,7 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   the tmux server `config.toml` names. A drainer that cannot run
   hooklinesinker shows as a failed `drainer` check in `bellhop doctor`, with its pid: stop it, and
   the next bellhop command starts a fresh one in that command's environment.
+  [Running bellhop inside a sandbox](../user/sandboxing.md) covers what that means for grants.
 
 - **A hard link planted beside the store in the moment before SQLite opens it is not caught.**
   bellhop removes a planted `-wal` or `-shm` and creates each as a private file before SQLite opens
