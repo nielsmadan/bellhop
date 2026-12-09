@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bellhop"
-version = "0.1.2"
+version = "0.2.0"
 description = "Deliver a message into a running coding-agent session."
 readme = "README.md"
 requires-python = ">=3.13"

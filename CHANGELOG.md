@@ -2,6 +2,13 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.2.0 - 2026-12-09
+
+### Features
+
+- Filter live session discovery
+- Configure the hooklinesinker executable
+
 ## 0.1.2 - 2026-11-28
 
 ### Fixes
