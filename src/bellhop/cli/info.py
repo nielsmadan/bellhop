@@ -21,7 +21,7 @@ from bellhop.jsonout import agent_object, ok_payload, session_object, whoami_obj
 from bellhop.launch import agent_lock
 from bellhop.models import Binding, Harness, Session
 from bellhop.routes.codex import daemon_socket
-from bellhop.store import get_binding, pending_count, save_binding_unless
+from bellhop.store import get_binding, save_binding_unless
 from bellhop.targets import agent_names, agent_of, binding_for
 from bellhop.wiring import codex_home
 
@@ -33,8 +33,8 @@ def session_row(session: Session, ctx: Context, *, probe: bool) -> dict[str, obj
     route = ctx.wiring.untraced(session, binding_for(session, ctx.bindings)) if probe else None
     reachable = (route is not None and ctx.reachable(route, session)) if probe else None
     reason = ctx.obstacle(route, session) if reachable is False else None
-    pending = pending_count(ctx.conn, "session", session.session_id) + (
-        pending_count(ctx.conn, "agent", agent) if agent else 0
+    pending = ctx.pending_count("session", session.session_id) + (
+        ctx.pending_count("agent", agent) if agent else 0
     )
     return session_object(
         session,
@@ -69,6 +69,8 @@ def sessions(args: argparse.Namespace, ctx: Context) -> int:
         and (cwd is None or (session.cwd is not None and str(session.cwd) == cwd))
     ]
     if args.json:
+        if listed:
+            ctx.prepare_listing(listed)
         rows, skipped = (
             ([session_row(session, ctx, probe=False) for session in listed], 0)
             if args.no_probe
@@ -127,6 +129,7 @@ def agent_line(row: AgentRow) -> str:
 
 
 def agents(args: argparse.Namespace, ctx: Context) -> int:
+    ctx.prepare_listing()
     rows = agent_rows(ctx)
     if args.json:
         objects = [

@@ -2,6 +2,13 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## Unreleased
+
+### Features
+
+- Add `--read-only` to `agents` and `sessions` for polling without writing Bellhop state or
+  starting the drainer.
+
 ## 0.2.0 - 2026-12-09
 
 ### Features

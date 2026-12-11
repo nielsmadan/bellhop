@@ -1,5 +1,9 @@
 import json
 import os
+import tempfile
+from collections.abc import Sequence
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -7,10 +11,23 @@ import pytest
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.info import probed_rows
+from bellhop.errors import BellhopError
 from bellhop.models import Binding, Session
 from bellhop.routes import Route
-from bellhop.store import connect, get_binding, save_binding_unless
-from conftest import ALPHA, BETA, NOW, Bell, FakeHls, check_golden, pong_line, pong_server
+from bellhop.store import ListingView, connect, get_binding, insert_message, save_binding_unless
+from conftest import (
+    ALPHA,
+    BETA,
+    NOW,
+    Bell,
+    FakeHls,
+    check_golden,
+    make_message,
+    make_session,
+    pong_line,
+    pong_server,
+    snapshot_files,
+)
 from fake_app_server import app_server
 
 
@@ -102,6 +119,139 @@ def test_agents_list_configured_and_bound_names(
     check_golden("agents", payload)
 
 
+@pytest.mark.parametrize("command", ["agents", "sessions"])
+@pytest.mark.parametrize("as_json", [True, False])
+def test_read_only_listings_show_a_refresh_without_persisting_or_kicking(
+    command: str,
+    as_json: bool,
+    bell: Bell,
+    monkeypatch: pytest.MonkeyPatch,
+    drainer_starts: list[str],
+) -> None:
+    monkeypatch.delenv("BELLHOP_TRACE", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    assert bell.run("bind", "enki")[0] == 0
+    process = bell.record("claude", ALPHA, "alpha")["process"]
+    bell.sessions(bell.record("claude", "resumed", "resumed", process=process))
+    state = bell.tmp / "state-home" / "bellhop"
+    monkeypatch.setenv("TMPDIR", str(state))
+    temporary_directory = tempfile.TemporaryDirectory
+
+    def outside_state(*, dir: Path | None = None, prefix: str) -> tempfile.TemporaryDirectory[str]:
+        assert dir is not None and not dir.resolve().is_relative_to(state.resolve())
+        return temporary_directory(dir=dir, prefix=prefix)
+
+    def invoke(*flags: str) -> str:
+        argv = [command, *flags, *(["--json"] if as_json else [])]
+        assert main(argv) == 0
+        captured = bell.capsys.readouterr()
+        assert captured.err == ""
+        return captured.out
+
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        original = get_binding(writer, "enki")
+        assert original is not None and original.session_id == ALPHA
+        insert_message(writer, make_message(1, target="resumed"))
+        insert_message(writer, make_message(2, target_kind="agent", target="enki"))
+        before = snapshot_files(state)
+
+        with monkeypatch.context() as read_only:
+            read_only.setattr(tempfile, "TemporaryDirectory", outside_state)
+            read_only.setattr(
+                "bellhop.store.write", lambda _: pytest.fail("opened a write transaction")
+            )
+            output = invoke("--read-only")
+
+        if as_json:
+            payload = json.loads(output)
+            assert payload["schema_version"] == 1
+            if command == "agents":
+                assert payload["agents"][0]["binding"]["session_id"] == "resumed"
+            else:
+                row = payload["sessions"][0]
+                assert (row["session_id"], row["agent"], row["reachable"], row["pending"]) == (
+                    "resumed",
+                    "enki",
+                    True,
+                    2,
+                )
+        elif command == "agents":
+            assert output == "enki claude bound only live resumed\n"
+        else:
+            assert output.splitlines()[1].split() == ["resumed", "claude", "idle", "resumed"]
+        assert snapshot_files(state) == before
+        assert get_binding(writer, "enki") == original
+        assert drainer_starts == []
+
+        assert invoke() == output
+        persisted = get_binding(writer, "enki")
+        expected = "resumed" if as_json or command == "agents" else ALPHA
+        assert persisted is not None and persisted.session_id == expected
+        assert drainer_starts == [str(state.parent)]
+
+
+@pytest.mark.parametrize("command", ["agents", "sessions"])
+def test_read_only_listings_work_without_creating_a_store(command: str, bell: Bell) -> None:
+    code, payload = bell.run(command, "--read-only")
+
+    assert code == 0
+    assert payload["schema_version"] == 1
+    if command == "agents":
+        assert payload["agents"] == []
+    else:
+        assert {row["session_id"]: row["pending"] for row in payload["sessions"]}[ALPHA] == 0
+    assert not (bell.tmp / "state-home").exists()
+
+
+@pytest.mark.parametrize("location", ["external", "config", "runtime"])
+def test_read_only_listings_use_tmpdir_only_outside_bellhop_directories(
+    location: str, bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    assert bell.run("bind", "enki")[0] == 0
+    config = bell.tmp / "config-home" / "bellhop"
+    runtime = bell.tmp / "runtime"
+    folders = {"external": bell.tmp / "external", "config": config, "runtime": runtime}
+    preference = folders[location]
+    preference.mkdir(mode=0o700, parents=True)
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
+    monkeypatch.setenv("TMPDIR", str(preference))
+    allocated = []
+    temporary_directory = tempfile.TemporaryDirectory
+
+    def observe(*, prefix: str, dir: Path) -> tempfile.TemporaryDirectory[str]:
+        allocated.append(dir)
+        return temporary_directory(prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", observe)
+
+    assert bell.run("agents", "--read-only")[0] == 0
+    expected = preference.resolve() if location == "external" else Path("/tmp").resolve()
+    assert allocated == [expected]
+
+
+def test_read_only_agents_include_a_binding_committed_during_discovery(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    assert bell.run("bind", "enki")[0] == 0
+    path = bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite"
+    with closing(connect(path)) as writer:
+        original = get_binding(writer, "enki")
+        assert original is not None
+        late = replace(original, agent="late")
+
+        def discovery() -> None:
+            save_binding_unless(writer, late, lambda _: False)
+
+        monkeypatch.setattr("bellhop.cli.context.process_table", discovery)
+
+        code, reply = bell.run("agents", "--read-only")
+
+    assert code == 0
+    assert [row["agent"] for row in reply["agents"]] == ["enki", "late"]
+
+
 def test_bind_refuses_a_name_held_by_another_live_session(
     bell: Bell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -162,11 +312,13 @@ def test_whoami_text_escapes_a_title_with_terminal_controls(
     assert capsys.readouterr().out == f"{ALPHA} claude a\\x1b[2Jb -\n"
 
 
+@pytest.mark.parametrize("flags", [[], ["--read-only"]])
 def test_sessions_ping_a_pi_extension_for_reachable_and_route(
     fake_hls: FakeHls,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     short_tmp: Path,
+    flags: list[str],
 ) -> None:
     runtime = short_tmp / "rt"
     runtime.mkdir(mode=0o700)
@@ -176,18 +328,20 @@ def test_sessions_ping_a_pi_extension_for_reachable_and_route(
         [FakeHls.record("pi", "p-live", process=process), FakeHls.record("pi", "p-quiet")]
     )
     with pong_server(runtime / "pi-5150.sock", pong_line("p-live")):
-        assert main(["sessions", "--json"]) == 0
+        assert main(["sessions", "--json", *flags]) == 0
 
     rows = {row["session_id"]: row for row in json.loads(capsys.readouterr().out)["sessions"]}
     assert (rows["p-live"]["reachable"], rows["p-live"]["route"]) == (True, "pi-extension")
     assert (rows["p-quiet"]["reachable"], rows["p-quiet"]["route"]) == (False, None)
 
 
+@pytest.mark.parametrize("flags", [[], ["--read-only"]])
 def test_sessions_list_every_harness_when_the_runtime_dir_is_unsafe(
     fake_hls: FakeHls,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    flags: list[str],
 ) -> None:
     runtime = tmp_path / "rt"
     runtime.mkdir(mode=0o755)
@@ -195,7 +349,7 @@ def test_sessions_list_every_harness_when_the_runtime_dir_is_unsafe(
     monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
     fake_hls.respond([FakeHls.record("pi", "p1"), FakeHls.record("claude", "c1")])
 
-    assert main(["sessions", "--json"]) == 0
+    assert main(["sessions", "--json", *flags]) == 0
 
     payload = json.loads(capsys.readouterr().out)
     assert [(r["session_id"], r["reachable"]) for r in payload["sessions"]] == [
@@ -206,6 +360,49 @@ def test_sessions_list_every_harness_when_the_runtime_dir_is_unsafe(
         f"cannot reach {harness} sessions: runtime directory {runtime} has mode 0755; it must be 0700"
         for harness in ("pi", "claude")
     ]
+
+
+def test_read_only_sessions_probe_without_creating_the_runtime_dir(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    short_tmp: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("XDG_STATE_HOME", str(short_tmp))
+    state = short_tmp / "bellhop"
+    state.mkdir(parents=True)
+    runtime = state / "runtime"
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
+    fake_hls.respond([FakeHls.record("pi", "p1", process={"pid": 5150})])
+
+    assert main(["sessions", "--read-only", "--json"]) == 0
+
+    reply = json.loads(capsys.readouterr().out)
+    row = reply["sessions"][0]
+    assert (row["session_id"], row["reachable"], row["reachability_checked"]) == ("p1", False, True)
+    assert f"no bellhop extension listens at {runtime / 'pi-5150.sock'}" in row["reason"]
+    assert list(state.iterdir()) == []
+
+
+def test_read_only_probe_revalidates_a_directory_that_appears(
+    monkeypatch: pytest.MonkeyPatch, short_tmp: Path
+) -> None:
+    runtime = short_tmp / "rt"
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(
+        "bellhop.routes.endpoint.ping", lambda *a, **k: pytest.fail("unexpected ping")
+    )
+    ctx = Context(os.environ, read_only=True)
+    session = make_session("p1", harness="pi", pid=5150)
+    route = ctx.wiring.untraced(session, None)
+    assert route is not None
+    assert not route.reachable(session)
+
+    runtime.mkdir()
+    runtime.chmod(0o755)
+
+    with pytest.raises(BellhopError, match="it must be 0700"):
+        route.reachable(session)
 
 
 def test_send_to_pi_with_an_unsafe_runtime_dir_is_exit_1(
@@ -302,19 +499,45 @@ def test_session_filters_combine_before_checking_routes(
     assert checked == [ALPHA]
 
 
+@pytest.mark.parametrize("flags", [[], ["--read-only"]])
 def test_sessions_without_probes_return_metadata_without_building_routes(
-    bell: Bell, monkeypatch: pytest.MonkeyPatch
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, flags: list[str]
 ) -> None:
     def routes(_ctx: Context) -> None:
         pytest.fail("metadata-only lookup asked for route wiring")
 
     monkeypatch.setattr(Context, "wiring", property(routes))
-    code, payload = bell.run("sessions", "--session", ALPHA, "--no-probe")
+    code, payload = bell.run("sessions", "--session", ALPHA, "--no-probe", *flags)
 
     assert code == 0
     [row] = payload["sessions"]
     assert (row["session_id"], row["cwd"]) == (ALPHA, "/work/alpha")
     assert (row["reachable"], row["reachability_checked"], row["route"]) == (False, False, None)
+    assert payload["warnings"] == []
+
+
+def test_read_only_snapshot_time_is_not_charged_to_route_probes(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elapsed = 0.0
+
+    def snapshot(*_args: object, **_kw: object) -> ListingView:
+        nonlocal elapsed
+        elapsed += 6.0
+        return ListingView(pending={("session", ALPHA): 6})
+
+    def timed_rows(listed: Sequence[Session], ctx: Context) -> tuple[list[dict[str, object]], int]:
+        return probed_rows(listed, ctx, clock=lambda: elapsed)
+
+    monkeypatch.setattr("bellhop.cli.context.read_listing", snapshot)
+    monkeypatch.setattr("bellhop.cli.info.probed_rows", timed_rows)
+
+    code, payload = bell.run("sessions", "--read-only")
+
+    assert code == 0
+    assert len(payload["sessions"]) == 4
+    assert {row["session_id"]: row["pending"] for row in payload["sessions"]}[ALPHA] == 6
+    assert all(row["reachable"] for row in payload["sessions"])
     assert payload["warnings"] == []
 
 

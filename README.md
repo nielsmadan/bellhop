@@ -32,9 +32,9 @@ bellhop send <target> [TEXT] [--urgency now|idle|hold] [--wake] [--or-hold] [--f
                              [--key KEY] [--confirm SECONDS] [--json]   # TEXT from stdin when omitted
 bellhop status <message-id>... [--json]
 bellhop inbox [--target TARGET] [--peek] [--json]   # hold items for the calling session
-bellhop sessions [--session ID] [--title TITLE] [--cwd PATH] [--no-probe] [--json]
+bellhop sessions [--session ID] [--title TITLE] [--cwd PATH] [--no-probe] [--read-only] [--json]
 bellhop whoami [--json]
-bellhop agents [--json]
+bellhop agents [--read-only] [--json]
 bellhop bind <agent> [--json]                       # bind the calling session to a name
 bellhop launch <agent> [--prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
 bellhop integration show <claude|codex|pi|skill> [--json]   # what to install, and where
@@ -49,6 +49,10 @@ bellhop --version
 characters that matches one live session, or a title that one live session has. Urgency: `now`
 pushes at once, mid-turn included; `idle` (the default) delivers when the current turn ends;
 `hold` is never pushed and is read with `bellhop inbox`.
+
+For polling, add `--read-only` to `agents` or `sessions`, typically with `--json`. The listings
+show refreshed bindings without saving them, writing Bellhop state or trace files, or starting the
+drainer. `sessions --no-probe` still controls whether the JSON listing checks routes.
 
 ## Documentation
 

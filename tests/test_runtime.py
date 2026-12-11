@@ -69,8 +69,11 @@ def test_resolve_uses_the_override(tmp_path: Path) -> None:
     assert resolve_runtime_dir(env, CONFIG) == tmp_path / "rt"
 
 
-def test_a_test_that_reaches_the_real_runtime_dir_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("create", [True, False])
+def test_a_test_that_reaches_the_real_runtime_dir_fails(
+    monkeypatch: pytest.MonkeyPatch, create: bool
+) -> None:
     monkeypatch.delenv("BELLHOP_RUNTIME_DIR")
 
     with pytest.raises(pytest.fail.Exception, match="reached the real runtime dir"):
-        resolve_runtime_dir(os.environ, CONFIG)
+        resolve_runtime_dir(os.environ, CONFIG, create=create)

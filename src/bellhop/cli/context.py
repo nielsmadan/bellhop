@@ -1,17 +1,21 @@
+import os
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 from bellhop.config import Config, load_config
 from bellhop.drain import drain_work, follow_bindings, start_drainer
 from bellhop.errors import BellhopError
 from bellhop.hls import SessionList, find_binary, list_sessions
 from bellhop.identity import ProcessTable, process_table
-from bellhop.models import Binding, Session
+from bellhop.models import Binding, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
-from bellhop.store import FILE_NAME, open_store
+from bellhop.runtime import runtime_dir
+from bellhop.store import FILE_NAME, ListingView, open_store, pending_count, read_listing
+from bellhop.targets import refresh_bindings
 from bellhop.trace import Emit, quiet
 from bellhop.transcripts import ReaderFinder
 from bellhop.wiring import Wiring, why_not, wire
@@ -30,10 +34,12 @@ class Context:
     caller_umask: int = 0o022
     starter: Starter = field(default_factory=lambda: start_drainer)
     trace: Emit = quiet
+    read_only: bool = False
     _config: Config | None = None
     _conn: sqlite3.Connection | None = None
     _sessions: SessionList | None = None
     _bindings: list[Binding] | None = None
+    _listing: ListingView | None = None
     _table: ProcessTable | None = None
     _table_read: bool = False
     _wiring: Wiring | None = None
@@ -48,9 +54,36 @@ class Context:
 
     @property
     def conn(self) -> sqlite3.Connection:
+        if self.read_only:
+            raise RuntimeError("read-only listings cannot open the writable store")
         if self._conn is None:
             self._conn = open_store(state_dir(self.env))
         return self._conn
+
+    def _scratch_settings(self) -> tuple[str | None, tuple[Path, ...]]:
+        try:
+            config = self.config
+            runtime = runtime_dir(self.env, config, os.getuid())
+        except BellhopError:
+            return None, ()
+        return self.env.get("TMPDIR"), (config.path.parent, runtime)
+
+    def prepare_listing(self, listed: Sequence[Session] = ()) -> None:
+        if self.read_only:
+            sessions, table = self.sessions.sessions, self.table
+            preferred, protected = self._scratch_settings()
+            self._listing = read_listing(
+                state_dir(self.env),
+                temp_dir=preferred,
+                protected=protected,
+                session_ids=tuple(session.session_id for session in listed),
+            )
+            self._bindings = refresh_bindings(self._listing.bindings, sessions, table, self.now())
+
+    def pending_count(self, kind: TargetKind, target: str) -> int:
+        if self._listing is not None:
+            return self._listing.pending.get((kind, target), 0)
+        return pending_count(self.conn, kind, target)
 
     @property
     def sessions(self) -> SessionList:
@@ -96,7 +129,7 @@ class Context:
     @property
     def wiring(self) -> Wiring:
         if self._wiring is None:
-            self._wiring = wire(self.env, lambda: self.config, self.trace)
+            self._wiring = wire(self.env, lambda: self.config, self.trace, read_only=self.read_only)
         return self._wiring
 
     @property
@@ -108,7 +141,7 @@ class Context:
         return self.wiring.readers
 
     def kick(self, *, again: bool = False) -> None:
-        if self._kicked and not again:
+        if self.read_only or (self._kicked and not again):
             return
         try:
             if not (state_dir(self.env) / FILE_NAME).exists():

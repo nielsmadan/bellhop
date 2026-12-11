@@ -35,14 +35,15 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   drainer; `bellhop status <id>` still checks the transcript each time it is asked.
 
 - **The drainer keeps the environment and the sandbox of whichever session first needed it, until
-  it exits.** Any bellhop command that finds work can start it: a `send` from a sandboxed agent,
-  a `status`, a `doctor`. It then delivers and confirms for every harness with that session's
-  `PATH`, variables and sandbox. It finds `tmux` on its own `PATH`, else at
+  it exits.** Ordinary bellhop commands that find work can start it, including `send`, `status`
+  and `doctor`. Listings with `--read-only` never start it. The drainer then delivers and confirms
+  for every harness with that session's `PATH`, variables and sandbox. It finds `tmux` on its own
+  `PATH`, else at
   `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux` or `/usr/bin/tmux`; it never runs a program named
   by the store or by a file in the state or runtime directory, and it finishes a start only on
   the tmux server `config.toml` names. A drainer that cannot run
   hooklinesinker shows as a failed `drainer` check in `bellhop doctor`, with its pid: stop it, and
-  the next bellhop command starts a fresh one in that command's environment.
+  the next ordinary bellhop command starts a fresh one in that command's environment.
   [Running bellhop inside a sandbox](../user/sandboxing.md) covers what that means for grants.
 
 - **A hard link planted beside the store in the moment before SQLite opens it is not caught.**

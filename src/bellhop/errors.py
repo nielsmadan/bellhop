@@ -1,4 +1,5 @@
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from bellhop.codes import HLS_UNAVAILABLE, Code, exit_code_for
 from bellhop.models import Message
@@ -25,3 +26,9 @@ class BellhopError(Exception):
 class HlsUnavailable(BellhopError):
     def __init__(self, message: str) -> None:
         super().__init__(message, code=HLS_UNAVAILABLE)
+
+
+class RuntimeDirAbsent(FileNotFoundError):
+    def __init__(self, path: Path) -> None:
+        super().__init__(str(path))
+        self.path = path

@@ -2,6 +2,7 @@ import json
 import os
 from functools import partial
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
@@ -16,6 +17,29 @@ from conftest import FakeHls
 def test_version_prints_the_installed_version(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--version"]) == 0
     assert capsys.readouterr().out == f"bellhop {version('bellhop')}\n"
+
+
+def test_read_only_with_a_root_option_does_not_trace(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BELLHOP_TRACE", raising=False)
+
+    assert main(["--version", "agents", "--read-only"]) == 0
+
+    assert capsys.readouterr().out == f"bellhop {version('bellhop')}\n"
+    assert not (tmp_path / "state-home").exists()
+
+
+def test_a_malformed_read_only_flag_does_not_trace(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("BELLHOP_TRACE", raising=False)
+
+    assert main(["sessions", "--read-only=maybe", "--json"]) == 2
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "usage"
+    assert not (tmp_path / "state-home").exists()
 
 
 def test_option_prefixes_are_not_expanded(capsys: pytest.CaptureFixture[str]) -> None:

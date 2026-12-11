@@ -1,9 +1,12 @@
 import os
+import shutil
 import sqlite3
+import stat
+import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -23,6 +26,8 @@ from bellhop.models import (
 SCHEMA_VERSION = 3
 BUSY_TIMEOUT_SECONDS = 30.0
 WAL_RETRY_SECONDS = 0.05
+SNAPSHOT_ATTEMPTS = 3
+COPY_CHUNK_BYTES = 1024 * 1024
 FILE_NAME = "bellhop.sqlite"
 EXPIRED_DETAIL = "expired"
 GONE_DETAIL = "session gone"
@@ -126,6 +131,15 @@ def _store_error(path: Path, error: Exception) -> BellhopError:
     return BellhopError(f"cannot use the store at {path}: {error}", code=STORE_ERROR)
 
 
+def _check_schema_version(path: Path, version: int) -> None:
+    if version > SCHEMA_VERSION:
+        raise BellhopError(
+            f"the store at {path} has schema version {version}; this bellhop reads up to "
+            f"{SCHEMA_VERSION}; upgrade bellhop",
+            code=STORE_ERROR,
+        )
+
+
 def enable_wal(
     conn: sqlite3.Connection,
     *,
@@ -176,6 +190,177 @@ def open_store(state_dir: Path) -> sqlite3.Connection:
     return connect(state_dir / FILE_NAME)
 
 
+@dataclass(frozen=True)
+class ListingView:
+    bindings: Sequence[Binding] = ()
+    pending: Mapping[tuple[TargetKind, str], int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _FileStamp:
+    device: int
+    inode: int
+    size: int
+    modified: int
+    changed: int
+
+
+def _stamp(info: os.stat_result) -> _FileStamp:
+    return _FileStamp(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _file_stamp(path: Path) -> _FileStamp | None:
+    try:
+        return _stamp(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+def _copy_file(src: Path, dest: Path, expected: _FileStamp | None) -> bool:
+    if expected is None:
+        dest.unlink(missing_ok=True)
+        return True
+    try:
+        descriptor = open_private(src, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(descriptor, "rb") as reader:
+        if _stamp(os.fstat(descriptor)) != expected:
+            return False
+        remaining = expected.size
+        dest.unlink(missing_ok=True)
+        destination = open_private(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        with os.fdopen(destination, "wb") as writer:
+            if remaining > shutil.disk_usage(dest.parent).free:
+                raise OSError("not enough temporary space for the read-only snapshot")
+            while remaining:
+                chunk = reader.read(min(remaining, COPY_CHUNK_BYTES))
+                if not chunk:
+                    return False
+                writer.write(chunk)
+                remaining -= len(chunk)
+        return _stamp(os.fstat(descriptor)) == expected
+
+
+def _snapshot_sources(path: Path) -> tuple[Path, ...]:
+    return tuple(path.with_name(path.name + suffix) for suffix in ("", "-wal", "-journal"))
+
+
+def _copy_snapshot(path: Path, directory: Path) -> None:
+    sources = _snapshot_sources(path)
+    copied: dict[Path, _FileStamp | None] = {}
+    for attempt in range(SNAPSHOT_ATTEMPTS):
+        before = {source: _file_stamp(source) for source in sources}
+        if before[path] is not None:
+            for source, stamp in before.items():
+                if source in copied and copied[source] == stamp:
+                    continue
+                copied.pop(source, None)
+                if not _copy_file(source, directory / source.name, stamp):
+                    break
+                copied[source] = stamp
+            else:
+                if before == {source: _file_stamp(source) for source in sources}:
+                    return
+        if attempt + 1 < SNAPSHOT_ATTEMPTS:
+            time.sleep(WAL_RETRY_SECONDS)
+    raise OSError("the store changed while taking a read-only snapshot; try again")
+
+
+def _query_snapshot(
+    copy: Path, source: Path, *, session_ids: Sequence[str], mode: str = "ro"
+) -> ListingView:
+    with closing(sqlite3.connect(f"{copy.as_uri()}?mode={mode}", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        version = schema_version(conn)
+        _check_schema_version(source, version)
+        if version <= 0:
+            if conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None:
+                return ListingView()
+            raise OSError("missing or invalid store schema version")
+        current = bindings(conn)
+        if not session_ids:
+            return ListingView(current)
+        pending: dict[tuple[TargetKind, str], int] = {
+            ("session", name): count
+            for name in session_ids
+            if (count := pending_count(conn, "session", name))
+        }
+        pending.update(
+            {
+                ("agent", binding.agent): count
+                for binding in current
+                if (count := pending_count(conn, "agent", binding.agent))
+            }
+        )
+        return ListingView(current, pending)
+
+
+def _read_snapshot(copy: Path, source: Path, *, session_ids: Sequence[str]) -> ListingView:
+    try:
+        return _query_snapshot(copy, source, session_ids=session_ids)
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
+            raise
+    return _query_snapshot(copy, source, session_ids=session_ids, mode="rw")
+
+
+def _trusted_scratch(directory: Path, uid: int) -> bool:
+    return all(
+        stat.S_ISDIR(info.st_mode)
+        and info.st_uid in {0, uid}
+        and (not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX)
+        for info in (path.lstat() for path in reversed((directory, *directory.parents)))
+    )
+
+
+def _snapshot_dir(
+    protected: Sequence[Path], preferred: str | None, needed: int
+) -> tempfile.TemporaryDirectory[str]:
+    blocked = tuple(path.resolve() for path in protected)
+    last_error = OSError("no safe temporary directory for the read-only snapshot")
+    for option in (preferred, "/tmp", "/var/tmp"):  # noqa: S108
+        if not option:
+            continue
+        try:
+            directory = Path(option).resolve()
+            if any(directory.is_relative_to(path) for path in blocked):
+                continue
+            if not _trusted_scratch(directory, os.getuid()):
+                continue
+            if needed > shutil.disk_usage(directory).free:
+                last_error = OSError("not enough temporary space for the read-only snapshot")
+                continue
+            return tempfile.TemporaryDirectory(prefix="bellhop-read-", dir=directory)
+        except OSError as error:
+            last_error = error
+    raise last_error
+
+
+def read_listing(
+    state_dir: Path,
+    *,
+    temp_dir: str | None = None,
+    protected: Sequence[Path] = (),
+    session_ids: Sequence[str] = (),
+) -> ListingView:
+    path = state_dir / FILE_NAME
+    try:
+        if _file_stamp(path) is None:
+            return ListingView()
+        stamps = map(_file_stamp, _snapshot_sources(path))
+        needed = sum(stamp.size for stamp in stamps if stamp is not None)
+        # SQLite can create or change WAL sidecars even on a read-only connection.
+        with _snapshot_dir((state_dir, *protected), temp_dir, needed) as temporary:
+            directory = Path(temporary)
+            _copy_snapshot(path, directory)
+            return _read_snapshot(directory / FILE_NAME, path, session_ids=session_ids)
+    except (OSError, sqlite3.Error) as error:
+        raise _store_error(path, error) from error
+
+
 @contextmanager
 def write(conn: sqlite3.Connection) -> Iterator[None]:
     conn.execute("BEGIN IMMEDIATE")
@@ -203,12 +388,7 @@ def migrate(conn: sqlite3.Connection, path: Path) -> None:
     for version, statements in enumerate(MIGRATIONS, start=1):
         with write(conn):
             current = schema_version(conn)
-            if current > SCHEMA_VERSION:
-                raise BellhopError(
-                    f"the store at {path} has schema version {current}; this bellhop reads up to "
-                    f"{SCHEMA_VERSION}; upgrade bellhop",
-                    code=STORE_ERROR,
-                )
+            _check_schema_version(path, current)
             if current >= version:
                 continue
             for statement in statements:

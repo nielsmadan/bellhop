@@ -5,7 +5,7 @@ from pathlib import Path
 
 from bellhop.codes import INVALID_ENVIRONMENT, RUNTIME_DIR_UNSAFE
 from bellhop.config import Config
-from bellhop.errors import BellhopError
+from bellhop.errors import BellhopError, RuntimeDirAbsent
 
 ENV = "BELLHOP_RUNTIME_DIR"
 PRIVATE_MODE = 0o700
@@ -34,7 +34,10 @@ def ensure_runtime_dir(path: Path, uid: int) -> Path:
         pass
     except OSError as error:
         raise _unsafe(path, f"cannot be created: {error.strerror or error}") from error
-    info = path.lstat()
+    return _validate(path, uid, path.lstat())
+
+
+def _validate(path: Path, uid: int, info: os.stat_result) -> Path:
     if not stat.S_ISDIR(info.st_mode):
         raise _unsafe(path, "is not a directory")
     if info.st_uid != uid:
@@ -45,6 +48,15 @@ def ensure_runtime_dir(path: Path, uid: int) -> Path:
     return path
 
 
-def resolve_runtime_dir(env: Mapping[str, str], config: Config) -> Path:
+def resolve_runtime_dir(env: Mapping[str, str], config: Config, *, create: bool = True) -> Path:
     owner = os.getuid()
-    return ensure_runtime_dir(runtime_dir(env, config, owner), owner)
+    path = runtime_dir(env, config, owner)
+    if create:
+        return ensure_runtime_dir(path, owner)
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise RuntimeDirAbsent(path) from error
+    except OSError as error:
+        raise _unsafe(path, f"cannot be checked: {error.strerror or error}") from error
+    return _validate(path, owner, info)

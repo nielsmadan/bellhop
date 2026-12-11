@@ -105,6 +105,20 @@ and a working directory with `--cwd`. Selectors combine, and relative paths reso
 the current directory. JSON route checks run only for matches. Use `--no-probe` to list
 metadata without route checks.
 
+Use the read-only listings for dashboards and other polling callers.
+
+```sh
+bellhop agents --read-only --json
+bellhop sessions --read-only --json
+```
+
+These commands show the usual view without saving binding changes, writing traces, or waking the
+drainer. Route checks still run unless you pass `--no-probe`. Live discovery still runs
+hooklinesinker, which manages its own state lock. Bellhop reads existing bindings and pending
+counts from a private copy that needs temporary space for the database and its journal files. If
+concurrent writes keep invalidating that copy across retries, the listing returns `store_error` and
+can be retried on the next poll.
+
 Every command takes `--json` and then prints exactly one JSON object
 ([JSON output](json.md)). Diagnostics go to stderr, prefixed `bellhop:`.
 

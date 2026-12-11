@@ -1,16 +1,22 @@
 import multiprocessing
 import os
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
+from bellhop import store
 from bellhop.errors import BellhopError
 from bellhop.models import Binding, PushResult
 from bellhop.store import (
@@ -45,6 +51,7 @@ from bellhop.store import (
     open_start,
     pending_targets,
     prune,
+    read_listing,
     record_outcome,
     save_binding_unless,
     schema_version,
@@ -52,7 +59,7 @@ from bellhop.store import (
     take_inbox,
 )
 from bellhop.store import connect as open_connection
-from conftest import NOW, make_message
+from conftest import NOW, make_message, snapshot_files
 
 OPENED: list[sqlite3.Connection] = []
 
@@ -322,6 +329,153 @@ def test_a_version_1_store_gains_finish_times_on_open(tmp_path: Path) -> None:
 
     assert schema_version(conn) == SCHEMA_VERSION
     assert prune(conn, NOW - timedelta(days=30)) == 0
+
+
+def test_read_listing_preserves_a_closed_store_and_counts_only_pending(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    path = state / "bellhop.sqlite"
+    binding = binding_named("enki")
+    with closing(open_connection(path)) as writer:
+        save_binding_unless(writer, binding, never)
+        insert_message(writer, make_message(1))
+        insert_message(writer, make_message(2, state="sent"))
+        insert_message(writer, make_message(3, target_kind="agent", target="enki", urgency="hold"))
+        insert_message(writer, make_message(4, target="unlisted"))
+    before = snapshot_files(state)
+
+    listing = read_listing(state, session_ids=("s1",))
+
+    assert listing.bindings == [binding]
+    assert listing.pending == {("session", "s1"): 1, ("agent", "enki"): 1}
+    assert snapshot_files(state) == before
+
+
+def test_read_listing_reads_a_version_1_store_without_migrating(tmp_path: Path) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    binding = binding_named("enki")
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        for statement in V1:
+            writer.execute(statement)
+        writer.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+        save_binding_unless(writer, binding, never)
+    before = path.read_bytes()
+
+    assert read_listing(tmp_path).bindings == [binding]
+    assert path.read_bytes() == before
+
+
+def test_read_listing_recovers_a_hot_journal_only_on_the_copy(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    path = state / "bellhop.sqlite"
+    binding = binding_named("enki")
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        for statement in V1:
+            writer.execute(statement)
+        writer.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+        save_binding_unless(writer, binding, never)
+    script = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('PRAGMA cache_size=2')
+conn.execute('BEGIN IMMEDIATE')
+conn.execute("UPDATE bindings SET state = 'failed'")
+conn.execute('CREATE TABLE spill(body TEXT)')
+conn.executemany('INSERT INTO spill VALUES (?)', [('x' * 4000,)] * 40)
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-c", script, str(path)], timeout=5, check=True)
+    before = snapshot_files(state)
+
+    assert Path("bellhop.sqlite-journal") in before
+    assert read_listing(state).bindings == [binding]
+    assert snapshot_files(state) == before
+
+
+@pytest.mark.parametrize("preference", ["private", "untrusted", "too-small"])
+def test_read_listing_uses_a_trusted_temporary_directory_with_room(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preference: str
+) -> None:
+    state = tmp_path / "state"
+    scratch = tmp_path / "preferred" / "scratch"
+    scratch.mkdir(parents=True)
+    if preference == "untrusted":
+        scratch.parent.chmod(0o777)
+    if preference == "too-small":
+        disk_usage = shutil.disk_usage
+        monkeypatch.setattr(
+            shutil,
+            "disk_usage",
+            lambda path: disk_usage(path)._replace(free=0) if path == scratch else disk_usage(path),
+        )
+    writer = connect(state / "bellhop.sqlite")
+    binding = binding_named("enki")
+    save_binding_unless(writer, binding, never)
+    used = []
+    temporary_directory = tempfile.TemporaryDirectory
+
+    def record(*, prefix: str, dir: Path) -> tempfile.TemporaryDirectory[str]:
+        used.append(dir)
+        return temporary_directory(prefix=prefix, dir=dir)
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", record)
+
+    assert read_listing(state, temp_dir=str(scratch)).bindings == [binding]
+    expected = scratch if preference == "private" else Path("/tmp").resolve()
+    assert used == [expected]
+    assert list(scratch.iterdir()) == []
+
+
+def test_read_listing_reports_insufficient_scratch_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    connect(state / "bellhop.sqlite").close()
+    before = snapshot_files(state)
+    full = shutil.disk_usage(tmp_path)._replace(free=0)
+    monkeypatch.setattr(shutil, "disk_usage", lambda _path: full)
+
+    with pytest.raises(BellhopError, match="not enough temporary space") as caught:
+        read_listing(state)
+
+    assert caught.value.code == "store_error"
+    assert snapshot_files(state) == before
+
+
+def test_read_listing_retries_a_commit_during_the_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    writer = connect(path)
+    insert_message(writer, make_message(1))
+    copy_file = store._copy_file
+    main_copies = 0
+
+    def commit_after_copy(src: Path, dest: Path, stamp: store._FileStamp | None) -> bool:
+        nonlocal main_copies
+        copied = copy_file(src, dest, stamp)
+        if src == path:
+            main_copies += 1
+            if main_copies == 1:
+                insert_message(writer, make_message(2))
+        return copied
+
+    monkeypatch.setattr(store, "_copy_file", commit_after_copy)
+
+    assert read_listing(tmp_path, session_ids=("s1",)).pending == {("session", "s1"): 2}
+    assert main_copies == 1
+
+
+def test_read_listing_fails_if_the_store_keeps_changing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connect(tmp_path / "bellhop.sqlite")
+    monkeypatch.setattr(store, "_copy_file", lambda *_: False)
+
+    with pytest.raises(BellhopError, match="changed while taking a read-only snapshot") as caught:
+        read_listing(tmp_path)
+
+    assert caught.value.code == "store_error"
 
 
 def test_opening_a_current_store_does_not_wait_for_the_write_lock(tmp_path: Path) -> None:
@@ -607,4 +761,23 @@ def test_opening_the_store_drops_a_planted_link_and_leaves_its_target(
     conn = connect(tmp_path / "bellhop.sqlite")
     insert_message(conn, make_message(1))
 
+    assert target.read_text() == "mine\n"
+
+
+@pytest.mark.parametrize("hard", [False, True])
+def test_read_listing_refuses_a_planted_wal_without_removing_it(tmp_path: Path, hard: bool) -> None:
+    connect(tmp_path / "bellhop.sqlite").close()
+    target = tmp_path / "keep"
+    target.write_text("mine\n")
+    wal = tmp_path / "bellhop.sqlite-wal"
+    if hard:
+        os.link(target, wal)
+    else:
+        wal.symlink_to(target)
+
+    with pytest.raises(BellhopError) as caught:
+        read_listing(tmp_path)
+
+    assert caught.value.code == "store_error"
+    assert wal.samefile(target)
     assert target.read_text() == "mine\n"

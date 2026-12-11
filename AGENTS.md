@@ -160,10 +160,12 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   `launching`, `info`, `integration`, `doctor`, `log`), wired in `dispatch`; `command` parses and reports
   errors. `cli/__init__.py` holds only `main`, which imports lazily so `_relay`, `_drain` and
   `_codex_session` start without loading the command modules. `dispatch` starts the
-  drainer (at most once per command, and not before `doctor`, which checks for it itself) before
-  every command when the store has deliverable work (`store.DELIVERABLE`: messages to an agent without a
-  live or starting binding are not), `send` and `bind` again after they add work; a failed start
-  is a warning, never an error. Text output passes untrusted text through `escape_controls`.
+  drainer (at most once per command) when the store has deliverable work (`store.DELIVERABLE`,
+  which requires a live or starting binding for pending agent messages), except before `doctor`,
+  which checks for it itself, and `agents` or `sessions` with `--read-only`.
+  `send` and `bind` check again after they add work. A failed drainer start is a warning. Read-only
+  listings suppress traces, refresh bindings in memory from a private store snapshot, and never
+  create the runtime directory. Text output passes untrusted text through `escape_controls`.
 - `testing`: the live-smoke isolation helper (also used by callboard's smoke tests); the package
   exports `drainer_running`, a lock probe that imports nothing from the core. `SmokeRun`
   builds isolated homes under `.cache/smoke/<run>/`, installs an isolated hls consumer and hooks,

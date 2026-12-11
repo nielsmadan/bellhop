@@ -12,6 +12,7 @@ MISSING_COMMAND = "missing command; see 'bellhop --help'"
 HARNESS_NAMES = tuple(HARNESSES)
 INTEGRATIONS = (*HARNESS_NAMES, "skill")
 EXPORTS = ("claude", "pi", "skill")
+READ_ONLY = "--read-only"
 
 
 DASHED = re.compile(r"unrecognized arguments: -[^-]")
@@ -72,7 +73,13 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument("--cwd", metavar="PATH", help="match an exact working directory")
     sessions.add_argument("--no-probe", action="store_true", help="skip route checks in JSON")
     _command(commands, "whoami", "show the session this command runs in")
-    _command(commands, "agents", "list configured and bound agents")
+    agents = _command(commands, "agents", "list configured and bound agents")
+    for listing in (agents, sessions):
+        listing.add_argument(
+            READ_ONLY,
+            action="store_true",
+            help="list without writing bellhop state or starting the drainer",
+        )
     bind = _command(commands, "bind", "bind this session to an agent name")
     bind.add_argument("agent", help="lowercase letters, digits, '_' and '-'")
     launch = _command(commands, "launch", "start a configured agent unless it is running")
@@ -149,6 +156,17 @@ def parse(argv: Sequence[str]) -> argparse.Namespace:
     return build_parser().parse_args(argv)
 
 
+def _options(argv: Sequence[str]) -> Sequence[str]:
+    return argv[: argv.index("--")] if "--" in argv else argv
+
+
 def json_requested(argv: Sequence[str]) -> bool:
-    options = argv[: argv.index("--")] if "--" in argv else argv
-    return "--json" in options
+    return "--json" in _options(argv)
+
+
+def read_only_requested(argv: Sequence[str]) -> bool:
+    options = _options(argv)
+    command = next((arg for arg in options if not arg.startswith("-")), None)
+    return command in {"agents", "sessions"} and any(
+        arg.partition("=")[0] == READ_ONLY for arg in options
+    )

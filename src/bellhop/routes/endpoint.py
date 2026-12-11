@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from bellhop.errors import RuntimeDirAbsent
 from bellhop.models import PushResult, Session
 from bellhop.routes.unix import Pong, deliver_header, endpoint_path, exchange, ping
 
@@ -56,10 +57,18 @@ class EndpointRoute:
     can_interrupt: bool = field(default=True, init=False)
     queues_until_idle: bool = field(default=True, init=False)
 
-    def socket(self, session: Session) -> Path | None:
+    def _candidate(self, session: Session) -> tuple[Path | None, bool]:
         if session.pid is None:
-            return None
-        return endpoint_path(self.runtime_dir(), self.harness, session.pid)
+            return None, False
+        try:
+            directory = self.runtime_dir()
+        except RuntimeDirAbsent as error:
+            return endpoint_path(error.path, self.harness, session.pid), False
+        return endpoint_path(directory, self.harness, session.pid), True
+
+    def socket(self, session: Session) -> Path | None:
+        path, available = self._candidate(session)
+        return path if available else None
 
     def pong(self, session: Session) -> Pong | None:
         path = self.socket(session)
@@ -69,11 +78,11 @@ class EndpointRoute:
         return serves(self.pong(session), session)
 
     def obstacle(self, session: Session) -> str:
-        path = self.socket(session)
+        path, available = self._candidate(session)
         piece = self.kind.piece if self.kind is not None else "endpoint"
         if path is None:
             return f"hooklinesinker reports no pid for this {self.harness} session"
-        if not path.exists():
+        if not available or not path.exists():
             setup = f"; {self.kind.setup}" if self.kind is not None and self.kind.setup else ""
             return f"no bellhop {piece} listens at {path}{setup}"
         pong = self.pongs.ask(path)

@@ -223,8 +223,14 @@ def fake_routes(env: Mapping[str, str]) -> str | None:
     return fake if fake and not default_state(env) else None
 
 
-def wire(env: Mapping[str, str], config: Callable[[], Config], emit: Emit = quiet) -> Wiring:
-    runtime = cache(lambda: resolve_runtime_dir(env, config()))
+def wire(
+    env: Mapping[str, str],
+    config: Callable[[], Config],
+    emit: Emit = quiet,
+    *,
+    read_only: bool = False,
+) -> Wiring:
+    runtime = cache(lambda: resolve_runtime_dir(env, config(), create=not read_only))
     fake = fake_routes(env)
     pongs = Pongs()
     endpoints = endpoint_routes(runtime, pongs)

@@ -20,9 +20,10 @@ import pytest
 
 from bellhop import runtime
 from bellhop.cli import main
+from bellhop.config import Config
 from bellhop.identity import Proc
 from bellhop.models import Message, Session
-from bellhop.runtime import ensure_runtime_dir
+from bellhop.runtime import runtime_dir
 from bellhop.store import connect, get_messages
 
 FAKE_HLS = Path(__file__).resolve().parent / "fakes" / "hooklinesinker"
@@ -138,7 +139,7 @@ def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
     for name in [name for name in os.environ if name.startswith("FAKE_HLS_")]:
         monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(runtime, "ensure_runtime_dir", refuse_real_runtime_dir)
+    monkeypatch.setattr(runtime, "runtime_dir", refuse_real_runtime_dir)
     yield
     shutil.rmtree(runtime_home, ignore_errors=True)
 
@@ -148,10 +149,11 @@ def real_runtime_dirs() -> set[Path]:
     return {default, default.resolve()}
 
 
-def refuse_real_runtime_dir(path: Path, uid: int) -> Path:
+def refuse_real_runtime_dir(env: Mapping[str, str], config: Config, uid: int) -> Path:
+    path = runtime_dir(env, config, uid)
     if path in real_runtime_dirs() or path.resolve() in real_runtime_dirs():
         pytest.fail(f"a test reached the real runtime dir {path}")
-    return ensure_runtime_dir(path, uid)
+    return path
 
 
 @pytest.fixture
@@ -299,6 +301,13 @@ BETA = "2e20ffff-0000-4000-8000-000000000002"
 DUP1 = "7f00aa11-0000-4000-8000-000000000003"
 DUP2 = "7f00bb22-0000-4000-8000-000000000004"
 BELL_PIDS = {ALPHA: 4242, BETA: 4343, DUP1: 4444, DUP2: 4545}
+
+
+def snapshot_files(directory: Path) -> dict[Path, bytes | None]:
+    return {
+        path.relative_to(directory): path.read_bytes() if path.is_file() else None
+        for path in directory.rglob("*")
+    }
 
 
 @dataclass

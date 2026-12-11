@@ -39,9 +39,10 @@ def run(
     command = COMMANDS.get(name or "")
     if command is None:
         raise BellhopError(MISSING_COMMAND, code=USAGE)
-    ctx = Context(env, caller_umask=caller_umask, trace=trace)
+    read_only = bool(getattr(args, "read_only", False))
+    ctx = Context(env, caller_umask=caller_umask, trace=trace, read_only=read_only)
     try:
-        if args.command not in OWN_DRAINER_CHECK:
+        if not read_only and args.command not in OWN_DRAINER_CHECK:
             ctx.kick()
         return command(args, ctx)
     finally:
