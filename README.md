@@ -54,6 +54,10 @@ For polling, add `--read-only` to `agents` or `sessions`, typically with `--json
 show refreshed bindings without saving them, writing Bellhop state or trace files, or starting the
 drainer. `sessions --no-probe` still controls whether the JSON listing checks routes.
 
+A launched agent inherits only an allowlist of the caller's environment (home, user, `PATH`,
+shell, locale, `TMPDIR`, the SOPS and bellhop location variables), plus `TERM` and the agent's
+configured `env`; tokens and harness variables are dropped ([details](docs/user/agents.md#what-bellhop-runs)).
+
 ## Documentation
 
 | | |
