@@ -104,9 +104,10 @@ and `bellhop send <agent> TEXT --wake`, under one lock per agent:
 - The agent's binding is `live`: nothing is started. `launch --prompt` sends the prompt as an
   `idle` message; `send --wake` is a plain send.
 - The binding is `starting`: the message is stored `pending` behind the start and delivered, in
-  order, once the agent is live. Messages sent close together make one start. `launch` starts
-  the agent again when a binding has been `starting` for more than two minutes; the old start's
-  first message is then settled like an abandoned one (below) and the new start has its own.
+  order, once the agent is live. Concurrent requests share one start: each checks the binding
+  and live sessions after taking the lock. `launch` starts the agent again when a binding has
+  been `starting` for more than two minutes; the old start's first message is then settled like
+  an abandoned one (below) and the new start has its own.
 - No binding, a binding whose process is gone, or a failed start that `launch` retries: bellhop
   writes a `starting` binding (with `cause`: `--cause`, `launch`, or `send --wake from <sender>`)
   and the first message (route `launch`, state `pending`) in one step, then opens the tmux

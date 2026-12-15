@@ -15,7 +15,8 @@ from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
 from bellhop.runtime import runtime_dir
 from bellhop.store import FILE_NAME, ListingView, open_store, pending_count, read_listing
-from bellhop.targets import refresh_bindings
+from bellhop.store import bindings as stored_bindings
+from bellhop.targets import Target, refresh_bindings, resolve
 from bellhop.trace import Emit, quiet
 from bellhop.transcripts import ReaderFinder
 from bellhop.wiring import Wiring, why_not, wire
@@ -96,10 +97,15 @@ class Context:
     @property
     def bindings(self) -> list[Binding]:
         if self._bindings is None:
+            observed = stored_bindings(self.conn)
             self._bindings = follow_bindings(
-                self.conn, self.sessions.sessions, self.table, self.now()
+                self.conn, observed, self.sessions.sessions, self.table, self.now()
             )
         return self._bindings
+
+    def resolve_target(self, name: str) -> Target:
+        current = self.bindings
+        return resolve(name, self.sessions.sessions, self.config, current)
 
     @property
     def table(self) -> ProcessTable | None:

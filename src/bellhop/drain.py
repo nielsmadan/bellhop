@@ -138,11 +138,15 @@ class View:
 
 def follow_bindings(
     conn: sqlite3.Connection,
+    observed: Sequence[Binding],
     sessions: Sequence[Session],
     table: ProcessTable | None,
     now: datetime,
 ) -> list[Binding]:
-    return update_bindings(conn, lambda before: refresh_bindings(before, sessions, table, now))
+    refreshed = dict(zip(observed, refresh_bindings(observed, sessions, table, now), strict=True))
+    return update_bindings(
+        conn, lambda current: [refreshed.get(binding, binding) for binding in current]
+    )
 
 
 def drain_work(conn: sqlite3.Connection, now: datetime) -> bool:
@@ -306,6 +310,7 @@ def tick(deps: Deps, state: State) -> None:
     now = deps.now()
     sweep_sending(deps.conn, now - STALE_CLAIM)
     expire_sessions(deps.conn, now - EXPIRY, now)
+    observed = bindings(deps.conn)
     try:
         sessions = deps.sessions()
     except HlsUnavailable:
@@ -314,8 +319,8 @@ def tick(deps: Deps, state: State) -> None:
     present = {session.session_id: session for session in sessions}
     targets = pending_targets(deps.conn)
     state.absent = absences(targets, present, state)
-    table = deps.table() if needs_table(bindings(deps.conn), state.absent) else None
-    current = follow_bindings(deps.conn, sessions, table, now)
+    table = deps.table() if needs_table(observed, state.absent) else None
+    current = follow_bindings(deps.conn, observed, sessions, table, now)
     starting = starting_bindings(current)
     _complete_starts(deps, state, starting, sessions, now)
     if starting:
