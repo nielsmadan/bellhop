@@ -10,7 +10,6 @@ from bellhop.identity import ProcessTable, alive
 from bellhop.launch import (
     CannotLaunch,
     StartSetup,
-    agent_lock,
     begin,
     cannot_launch,
     decide,
@@ -34,11 +33,6 @@ def server_alive(binding: Binding | None, table: ProcessTable | None) -> bool:
     if binding is None or binding.app_server_pid is None or table is None:
         return False
     return alive(binding.app_server_pid, binding.process_started_at, table)
-
-
-def current_binding(ctx: Context, agent: str) -> Binding | None:
-    ctx.forget_bindings()
-    return next((binding for binding in ctx.bindings if binding.agent == agent), None)
 
 
 def replay_warnings(asked: Message, stored: Message) -> list[str]:
@@ -82,42 +76,41 @@ def refuse(agent: str, binding: Binding, message: Message | None, ctx: Context) 
     )
 
 
-def wake(agent: str, message: Message | None, cause: str, ctx: Context, *, retry: bool) -> Woken:
+def wake_locked(
+    agent: str, message: Message | None, cause: str, ctx: Context, *, retry: bool
+) -> Woken:
     configured = ctx.config.agents.get(agent)
-    with agent_lock(ctx.env, agent):
-        binding = current_binding(ctx, agent)
-        server = server_alive(binding, ctx.table)
-        decision = decide(binding, retry=retry, server_alive=server, now=ctx.now())
-        if decision == "fail" and binding is not None:
-            raise refuse(agent, binding, message, ctx)
-        if decision == "send":
-            if binding is not None and binding.state == "failed":
-                ctx.warnings.append(
-                    f"'{agent}' has a running codex app server whose thread hooklinesinker no "
-                    "longer lists; messages wait until it is listed again"
-                )
-            return Woken("send", None, binding)
-        if decision == "queue":
-            return Woken("queue", store(ctx, message), binding)
-        reason = cannot_launch(configured, ctx.env)
-        if (reason is not None or configured is None) and retry:
-            raise BellhopError(
-                f"cannot launch '{agent}': {reason} ({ctx.config.path})", code=INVALID_CONFIG
+    binding = next((b for b in ctx.bindings if b.agent == agent), None)
+    server = server_alive(binding, ctx.table)
+    decision = decide(binding, retry=retry, server_alive=server, now=ctx.now())
+    if decision == "fail" and binding is not None:
+        raise refuse(agent, binding, message, ctx)
+    if decision == "send":
+        if binding is not None and binding.state == "failed":
+            ctx.warnings.append(
+                f"'{agent}' has a running codex app server whose thread hooklinesinker no "
+                "longer lists; messages wait until it is listed again"
             )
-        if reason is not None or configured is None:
-            ctx.warnings.append(f"cannot launch '{agent}': {reason}; the message waits")
-            return Woken("stored", store(ctx, message), binding)
-        try:
-            stored, started = begin(
-                ctx.conn, configured, message, cause=cause, setup=setup(ctx), now=ctx.now()
-            )
-            if message is not None and stored is not None and stored.id != message.id:
-                ctx.warnings += replay_warnings(message, stored)
-        except CannotLaunch as error:
-            if retry:
-                raise
-            ctx.warnings.append(f"cannot launch '{agent}': {error}; the message waits")
-            return Woken("stored", store(ctx, message), binding)
-    ctx.forget_bindings()
-    ctx.kick(again=True)
+        return Woken("send", None, binding)
+    if decision == "queue":
+        return Woken("queue", store(ctx, message), binding)
+    reason = cannot_launch(configured, ctx.env)
+    if (reason is not None or configured is None) and retry:
+        raise BellhopError(
+            f"cannot launch '{agent}': {reason} ({ctx.config.path})", code=INVALID_CONFIG
+        )
+    if reason is not None or configured is None:
+        ctx.warnings.append(f"cannot launch '{agent}': {reason}; the message waits")
+        return Woken("stored", store(ctx, message), binding)
+    try:
+        stored, started = begin(
+            ctx.conn, configured, message, cause=cause, setup=setup(ctx), now=ctx.now()
+        )
+        if message is not None and stored is not None and stored.id != message.id:
+            ctx.warnings += replay_warnings(message, stored)
+    except CannotLaunch as error:
+        if retry:
+            raise
+        ctx.warnings.append(f"cannot launch '{agent}': {error}; the message waits")
+        return Woken("stored", store(ctx, message), binding)
     return Woken("start" if started is not None else "stored", stored, started or binding)

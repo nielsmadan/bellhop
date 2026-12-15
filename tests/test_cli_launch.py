@@ -1,9 +1,11 @@
+import fcntl
 import os
 import sqlite3
 import sys
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -410,6 +412,70 @@ def test_a_wake_waits_for_the_agents_lock(agents: Bell, fake_tmux: FakeTmux) -> 
     assert (during, fake_tmux.sessions()) == ((True, []), ["enki"])
 
 
+@pytest.mark.parametrize(
+    "second",
+    [
+        ("launch", "enki", "--prompt", "second", "--no-wait", "--from", "ops"),
+        ("send", "enki", "second", "--wake", "--from", "ops"),
+    ],
+)
+def test_a_wake_reuses_the_start_that_finished_while_it_waited_for_the_lock(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch, second: tuple[str, ...]
+) -> None:
+    agents.sessions()
+    table: dict[int, Proc] = {}
+    monkeypatch.setattr("bellhop.cli.context.process_table", lambda: dict(table))
+    flock = fcntl.flock
+
+    def finish_first_launch(fd: int, operation: int) -> None:
+        monkeypatch.setattr(fcntl, "flock", flock)
+        code, _ = agents.run("launch", "enki", "--no-wait")
+        assert code == 0
+        session = finish_enki_start(agents)
+        agents.sessions(agents.record("claude", session, "enki"))
+        table[4242] = Proc(4242, 1, STARTED)
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", finish_first_launch)
+
+    code, payload = agents.run(*second)
+
+    assert fake_tmux.sessions() == ["enki"]
+    message = payload_message(payload)
+    binding = stored_binding(agents)
+    assert binding is not None and binding.state == "live"
+    assert (code, message["state"], message["route"]) == (0, "sent", "fake")
+    assert agents.pushes() == [
+        {
+            "session_id": binding.session_id,
+            "text": f"[bellhop {message['id']} from ops] second",
+            "interrupt": False,
+        }
+    ]
+
+
+def test_a_wake_keeps_the_binding_that_went_live_during_its_snapshot(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents.sessions()
+    code, _ = agents.run("launch", "enki", "--no-wait")
+    assert code == 0
+
+    def snapshot_before_agent_went_live() -> dict[int, Proc]:
+        finish_enki_start(agents)
+        return {}
+
+    monkeypatch.setattr("bellhop.cli.context.process_table", snapshot_before_agent_went_live)
+
+    code, payload = agents.run("send", "enki", "second", "--wake")
+
+    assert fake_tmux.sessions() == ["enki"]
+    message = payload_message(payload)
+    binding = stored_binding(agents)
+    assert binding is not None and binding.state == "live"
+    assert (code, message["state"], message["route"]) == (0, "pending", "none")
+
+
 def test_a_held_message_never_starts_the_agent(agents: Bell, fake_tmux: FakeTmux) -> None:
     code, payload = agents.run("send", "enki", "later", "--urgency", "hold", "--wake")
 
@@ -555,6 +621,15 @@ def test_a_tmux_client_never_follows_the_callers_tmux(
 
 def database(bell: Bell) -> sqlite3.Connection:
     return connect(bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite")
+
+
+def finish_enki_start(bell: Bell) -> str:
+    with closing(database(bell)) as conn:
+        starting = get_binding(conn, "enki")
+        assert starting is not None and starting.session_id is not None
+        live = replace(starting, state="live", pid=4242, process_started_at=STARTED)
+        assert finish_start(conn, starting, live, datetime.now(UTC))
+        return starting.session_id
 
 
 def stale_start(bell: Bell, agent: str, harness: Harness, *, opened: bool) -> str:

@@ -2,6 +2,7 @@ import argparse
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -13,14 +14,14 @@ from bellhop.cli.presentation import (
     print_lines,
     print_warnings,
 )
-from bellhop.cli.waking import key_reused, replay_warnings, wake
+from bellhop.cli.waking import key_reused, replay_warnings, wake_locked
 from bellhop.codes import INTERNAL_ERROR, INTERRUPTED, LAUNCH_FAILED, NO_ROUTE, PUSH_REJECTED, USAGE
 from bellhop.delivery import Channel, confirm_if_seen, new_id, plan_send, push
 from bellhop.envelope import BODY_LIMIT, check_body, check_controls, clean_sender, render
 from bellhop.errors import BellhopError
 from bellhop.identity import whoami
 from bellhop.jsonout import message_object, ok_payload
-from bellhop.launch import START_FAILED
+from bellhop.launch import START_FAILED, agent_lock
 from bellhop.models import Message, Session, TargetKind, Urgency
 from bellhop.routes import Route
 from bellhop.store import (
@@ -29,6 +30,7 @@ from bellhop.store import (
     GONE_DETAIL,
     REPLACED_DETAIL,
     find_by_key,
+    get_binding,
     get_message,
     get_messages,
     insert_message,
@@ -42,7 +44,6 @@ from bellhop.targets import (
     agent_of,
     binding_for,
     live_session,
-    resolve,
 )
 
 CONFIRM_POLL_SECONDS = 0.2
@@ -263,17 +264,20 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
             if not asked_for(existing, args.target, body):
                 ctx.warnings.append(key_reused(args.key, existing))
             return emit_message(existing, args, ctx)
-    target = resolve(args.target, ctx.sessions.sessions, ctx.config, ctx.bindings)
-    sender = clean_sender(explicit or default_sender(ctx))
-    draft = Draft(body, sender, args.key, bool(args.wake))
-    if args.wake and wakeable(target, args.urgency):
-        unsent = build(target, unrouted(args.urgency), draft, new_id(), ctx.now())
-        woken = wake(str(target.agent), unsent, f"send --wake from {sender}", ctx, retry=False)
-        if woken.outcome != "send" and woken.message is not None:
-            if args.confirm and woken.outcome in ("start", "queue"):
-                ctx.warnings.append("--confirm does not wait for a message that starts its agent")
-            ctx.kick()
-            return emit_message(woken.message, args, ctx)
+    waking = wake_requested(args, ctx)
+    with agent_lock(ctx.env, args.target) if waking else nullcontext():
+        target = ctx.resolve_target(args.target)
+        sender = clean_sender(explicit or default_sender(ctx))
+        draft = Draft(body, sender, args.key, bool(args.wake))
+        woken = None
+        if waking and target.kind == "agent" and target.session is None:
+            unsent = build(target, unrouted(args.urgency), draft, new_id(), ctx.now())
+            woken = wake_locked(target.name, unsent, f"send --wake from {sender}", ctx, retry=False)
+    if woken is not None and woken.outcome != "send" and woken.message is not None:
+        if args.confirm and woken.outcome in ("start", "queue"):
+            ctx.warnings.append("--confirm does not wait for a message that starts its agent")
+        ctx.kick(again=woken.outcome == "start")
+        return emit_message(woken.message, args, ctx)
     sent = send_message(
         target, draft, args.urgency, ctx, or_hold=args.or_hold, confirm=args.confirm
     )
@@ -307,8 +311,12 @@ def waits_for_agent(target: Target, sent: Message, ctx: Context) -> bool:
     )
 
 
-def wakeable(target: Target, urgency: Urgency) -> bool:
-    return target.kind == "agent" and target.session is None and urgency != "hold"
+def wake_requested(args: argparse.Namespace, ctx: Context) -> bool:
+    return bool(
+        args.wake
+        and args.urgency != "hold"
+        and (args.target in ctx.config.agents or get_binding(ctx.conn, args.target) is not None)
+    )
 
 
 def send_message(
@@ -361,7 +369,7 @@ def status(args: argparse.Namespace, ctx: Context) -> int:
 
 def inbox_targets(ctx: Context, target_text: str | None) -> list[tuple[TargetKind, str]]:
     if target_text is not None:
-        target = resolve(target_text, ctx.sessions.sessions, ctx.config, ctx.bindings)
+        target = ctx.resolve_target(target_text)
         session_key: list[tuple[TargetKind, str]] = (
             [("session", target.session.session_id)] if target.session else []
         )
