@@ -2,6 +2,16 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.3.0 - 2026-12-15
+
+### Features
+
+- Add read-only listings
+
+### Fixes
+
+- Prevent duplicate concurrent agent launches
+
 ## 0.2.0 - 2026-12-09
 
 ### Features
