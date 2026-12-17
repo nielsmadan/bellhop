@@ -56,10 +56,11 @@ def test_the_body_comes_from_stdin_when_omitted(bell: Bell) -> None:
     )
 
 
-def test_a_send_that_must_wait_is_stored_pending(bell: Bell) -> None:
+@pytest.mark.parametrize("selector", [(), ("--session-only",)])
+def test_a_send_that_must_wait_is_stored_pending(bell: Bell, selector: tuple[str, ...]) -> None:
     bell.route(BETA, queues_until_idle=False, busy=True)
 
-    code, payload = bell.run("send", BETA, "later", "--from", "enki")
+    code, payload = bell.run("send", *selector, BETA, "later", "--from", "enki")
 
     assert code == 0
     assert payload_message(payload)["state"] == "pending"
@@ -85,10 +86,13 @@ def test_confirm_times_out_with_a_warning(bell: Bell) -> None:
     assert payload["warnings"] == ["not confirmed within 0.3s"]
 
 
-def test_a_rejected_push_is_exit_1_and_carries_the_stored_message(bell: Bell) -> None:
+@pytest.mark.parametrize("selector", [(), ("--session-only",)])
+def test_a_rejected_push_is_exit_1_and_carries_the_stored_message(
+    bell: Bell, selector: tuple[str, ...]
+) -> None:
     bell.route(ALPHA, outcomes=["rejected"])
 
-    code, payload = bell.run("send", ALPHA, "no", "--from", "enki")
+    code, payload = bell.run("send", *selector, ALPHA, "no", "--from", "enki")
 
     assert code == 1
     assert payload["error"] == {
@@ -143,10 +147,11 @@ def test_hold_stores_and_pushes_nothing(bell: Bell) -> None:
     assert bell.pushes() == []
 
 
-def test_no_route_is_exit_4_and_stores_nothing(bell: Bell) -> None:
+@pytest.mark.parametrize("selector", [(), ("--session-only",)])
+def test_no_route_is_exit_4_and_stores_nothing(bell: Bell, selector: tuple[str, ...]) -> None:
     bell.route(ALPHA, none=True)
 
-    code, payload = bell.run("send", ALPHA, "x", "--from", "enki")
+    code, payload = bell.run("send", *selector, ALPHA, "x", "--from", "enki")
 
     assert code == 4
     assert payload["error"] == {
@@ -204,6 +209,134 @@ def test_a_repeated_key_returns_the_same_message_and_pushes_once(bell: Bell) -> 
 
     assert payload_message(second) == payload_message(first)
     assert len(bell.pushes()) == 1
+
+
+def test_session_only_sends_to_the_id_even_when_an_agent_has_that_name(bell: Bell) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"[agents.{ALPHA}]\nharness = 'codex'\n")
+
+    code, payload = bell.run("send", "--session-only", ALPHA, "hello", "--from", "ops")
+
+    sent = payload_message(payload)
+    assert (code, sent["state"], sent["target"]) == (
+        0,
+        "sent",
+        {
+            "kind": "session",
+            "agent": None,
+            "session_id": ALPHA,
+            "harness": "claude",
+            "title": "alpha",
+        },
+    )
+    assert bell.pushes() == [
+        {"session_id": ALPHA, "text": f"[bellhop {sent['id']} from ops] hello", "interrupt": False}
+    ]
+
+
+@pytest.mark.parametrize("target", [ALPHA, BETA[:8], "nanna"], ids=["title", "prefix", "agent"])
+def test_session_only_does_not_fall_back_to_an_alias(bell: Bell, target: str) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[agents.nanna]\nharness = 'codex'\n")
+    bell.sessions(bell.record("pi", BETA, ALPHA))
+
+    code, payload = bell.run("send", "--session-only", target, "hello", "--from", "ops")
+
+    assert (code, payload["error"]) == (
+        3,
+        {
+            "code": "target_not_found",
+            "message": f"no live session has id '{target}'",
+            "candidates": [],
+        },
+    )
+    assert bell.stored() == []
+    assert bell.pushes() == []
+
+
+@pytest.mark.parametrize("options", [("--wake",), ("--or-hold",), ("--urgency", "hold")])
+def test_session_only_refuses_wake_and_hold_options(bell: Bell, options: tuple[str, ...]) -> None:
+    code, payload = bell.run("send", "--session-only", ALPHA, "hello", *options)
+
+    assert (code, payload["error"]["code"]) == (2, "usage")
+    assert "--session-only cannot be combined" in payload["error"]["message"]
+    assert bell.hls.calls() == []
+    assert bell.stored() == []
+
+
+def test_session_only_key_replay_returns_the_receipt_even_after_the_session_leaves(
+    bell: Bell,
+) -> None:
+    args = ("send", "--session-only", ALPHA, "hello", "--key", "notice", "--from", "ops")
+    code, first = bell.run(*args)
+    assert code == 0
+    bell.sessions(bell.record("pi", BETA, ALPHA))
+
+    replay_code, replay = bell.run(*args)
+
+    assert (replay_code, replay) == (0, first)
+    assert [push["session_id"] for push in bell.pushes()] == [ALPHA]
+
+
+def test_session_only_key_replay_warns_when_the_key_is_for_an_agent_with_that_name(
+    bell: Bell,
+) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(f"[agents.{ALPHA}]\nharness = 'codex'\n")
+    _, first = bell.run("send", ALPHA, "hello", "--key", "notice", "--from", "ops")
+    stored = payload_message(first)
+    assert stored["target"] == {
+        "kind": "agent",
+        "agent": ALPHA,
+        "session_id": None,
+        "harness": "codex",
+        "title": None,
+    }
+
+    code, replay = bell.run(
+        "send", "--session-only", ALPHA, "hello", "--key", "notice", "--from", "ops"
+    )
+
+    assert (code, payload_message(replay), replay["warnings"]) == (
+        0,
+        stored,
+        [f"key 'notice' is already stored for {stored['id']} with another target or text"],
+    )
+    assert bell.pushes() == []
+
+
+@pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+def test_session_only_failed_key_replay_warns_for_a_different_target(
+    bell: Bell, as_json: bool
+) -> None:
+    bell.route(ALPHA, outcomes=["rejected"])
+    key = ("--key", "notice", "--from", "ops")
+    code, first = bell.run("send", "--session-only", ALPHA, "hello", *key)
+    assert code == 1
+    stored = payload_message(first)
+    warning = f"key 'notice' is already stored for {stored['id']} with another target or text"
+    args = ("send", "--session-only", BETA, "hello", *key)
+
+    if as_json:
+        replay_code, replay = bell.run(*args)
+
+        assert (replay_code, replay["error"], payload_message(replay), replay["warnings"]) == (
+            1,
+            first["error"],
+            stored,
+            [warning],
+        )
+    else:
+        replay_code = main(args)
+
+        assert (replay_code, bell.capsys.readouterr().err.splitlines()) == (
+            1,
+            [f"bellhop: warning: {warning}", f"bellhop: {first['error']['message']}"],
+        )
+    assert [push["session_id"] for push in bell.pushes()] == [ALPHA]
 
 
 def test_a_body_over_the_limit_is_usage(bell: Bell) -> None:

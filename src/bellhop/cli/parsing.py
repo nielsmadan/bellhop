@@ -46,6 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("target", help="agent name, session id, id prefix (4+) or title")
     send.add_argument("text", nargs="?", help="the message; read from stdin when omitted")
     send.add_argument(
+        "--session-only", action="store_true", help="match only a full, exact live session id"
+    )
+    send.add_argument(
         "--urgency",
         choices=tuple(URGENCIES),
         default="idle",
@@ -153,7 +156,17 @@ def _count(text: str) -> int:
 def parse(argv: Sequence[str]) -> argparse.Namespace:
     if argv[:1] == ["codex"]:
         return argparse.Namespace(command="codex", arguments=list(argv[1:]), version=False)
-    return build_parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
+    if (
+        args.command == "send"
+        and args.session_only
+        and (args.wake or args.or_hold or args.urgency == "hold")
+    ):
+        raise BellhopError(
+            "--session-only cannot be combined with --wake, --or-hold or --urgency hold",
+            code=USAGE,
+        )
+    return args
 
 
 def _options(argv: Sequence[str]) -> Sequence[str]:

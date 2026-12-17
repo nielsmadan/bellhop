@@ -168,15 +168,22 @@ def wait_for_confirmation(
 
 def emit_message(stored: Message, args: argparse.Namespace, ctx: Context) -> int:
     ctx.trace("message", **message_object(stored))
-    if stored.state == "failed" and failed_start_detail(stored.detail):
-        raise BellhopError(
-            f"the start for {stored.id} failed: {stored.detail}", code=LAUNCH_FAILED, stored=stored
-        )
     if stored.state == "failed" and stored.detail not in NEVER_PUSHED:
+        if not args.json:
+            print_warnings(ctx.warnings)
+        fields = {"warnings": ctx.warnings} if ctx.warnings else None
+        if failed_start_detail(stored.detail):
+            raise BellhopError(
+                f"the start for {stored.id} failed: {stored.detail}",
+                code=LAUNCH_FAILED,
+                stored=stored,
+                fields=fields,
+            )
         raise BellhopError(
             f"the receiver rejected {stored.id}: {stored.detail or 'no detail'}",
             code=PUSH_REJECTED,
             stored=stored,
+            fields=fields,
         )
     if args.json:
         print_json(ok_payload(ctx.warnings, {"message": message_object(stored)}))
@@ -244,11 +251,14 @@ def finish(
     return stored
 
 
-def asked_for(stored: Message, target_text: str, body: str) -> bool:
-    named = target_text in (stored.target, stored.title) or (
+def asked_for(stored: Message, target_text: str, body: str, *, session_only: bool = False) -> bool:
+    if stored.body != body:
+        return False
+    if session_only:
+        return stored.target_kind == "session" and stored.target == target_text
+    return target_text in (stored.target, stored.title) or (
         len(target_text) >= PREFIX_MINIMUM and stored.target.startswith(target_text)
     )
-    return named and stored.body == body
 
 
 def unrouted(urgency: Urgency) -> Delivery:
@@ -261,12 +271,12 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
     if args.key is not None:
         existing = find_by_key(ctx.conn, args.key)
         if existing is not None:
-            if not asked_for(existing, args.target, body):
+            if not asked_for(existing, args.target, body, session_only=args.session_only):
                 ctx.warnings.append(key_reused(args.key, existing))
             return emit_message(existing, args, ctx)
     waking = wake_requested(args, ctx)
     with agent_lock(ctx.env, args.target) if waking else nullcontext():
-        target = ctx.resolve_target(args.target)
+        target = ctx.resolve_target(args.target, session_only=args.session_only)
         sender = clean_sender(explicit or default_sender(ctx))
         draft = Draft(body, sender, args.key, bool(args.wake))
         woken = None

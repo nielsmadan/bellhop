@@ -28,8 +28,8 @@ harness needs. Changes are listed in the [changelog](CHANGELOG.md).
 ## Usage
 
 ```sh
-bellhop send <target> [TEXT] [--urgency now|idle|hold] [--wake] [--or-hold] [--from NAME]
-                             [--key KEY] [--confirm SECONDS] [--json]   # TEXT from stdin when omitted
+bellhop send [--session-only] <target> [TEXT] [--urgency now|idle|hold] [--wake] [--or-hold]
+                                             [--from NAME] [--key KEY] [--confirm SECONDS] [--json]
 bellhop status <message-id>... [--json]
 bellhop inbox [--target TARGET] [--peek] [--json]   # hold items for the calling session
 bellhop sessions [--session ID] [--title TITLE] [--cwd PATH] [--no-probe] [--read-only] [--json]
@@ -48,7 +48,8 @@ bellhop --version
 `<target>` is an agent name (configured or bound), an exact session id, a session-id prefix of 4+
 characters that matches one live session, or a title that one live session has. Urgency: `now`
 pushes at once, mid-turn included; `idle` (the default) delivers when the current turn ends;
-`hold` is never pushed and is read with `bellhop inbox`.
+`hold` is never pushed and is read with `bellhop inbox`. TEXT is read from stdin when omitted.
+Use [`--session-only`](docs/user/sending.md#targets) to require an exact live session id.
 
 For polling, add `--read-only` to `agents` or `sessions`, typically with `--json`. The listings
 show refreshed bindings without saving them, writing Bellhop state or trace files, or starting the

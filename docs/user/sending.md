@@ -1,8 +1,8 @@
 # Sending and reading messages
 
 ```text
-bellhop send <target> [TEXT] [--urgency now|idle|hold] [--from NAME] [--key KEY]
-                             [--confirm SECONDS] [--or-hold] [--wake] [--json]
+bellhop send [--session-only] <target> [TEXT] [--urgency now|idle|hold] [--from NAME] [--key KEY]
+                                             [--confirm SECONDS] [--or-hold] [--wake] [--json]
 ```
 
 TEXT is read from stdin when it is left out (8,000 characters at most). Put `--` before a TEXT
@@ -24,6 +24,20 @@ A Codex session's title is its thread name: the one Codex generated, or the one 
 
 No match, or more than one, is exit 3 with the candidates listed. `bellhop sessions` and
 `bellhop agents` show what can be addressed.
+
+For exact addressing, get the full `session_id` from
+`bellhop sessions --read-only --no-probe --json` and use:
+
+```sh
+bellhop send --session-only "$session_id" "the check passed" --json
+```
+
+Bellhop matches the id in its own live listing. If the id is missing, a new send returns
+`target_not_found` (exit 3) without storing the message. `--wake`, `--or-hold` and
+`--urgency hold` are usage errors in this mode. If the message waits to be pushed, it stays
+addressed to that id, even if a different session takes over its agent name. This controls
+target resolution, not the harness's delivery behavior; Claude's messaging frame, for example,
+[does not name a session](../decisions/0008-claude-socket.md#not-measured).
 
 ## Urgency
 
@@ -81,7 +95,10 @@ A message is pushed at most once: bellhop never repeats a push whose outcome it 
 - `--key KEY` makes a send idempotent: a second send with the same key returns the stored message
   and pushes nothing. When that second send names another target or text, it still returns the
   stored message and warns `key '<KEY>' is already stored for <id> with another target or text`.
-  An empty key is `usage`.
+  An empty key is `usage`. A replay does not check whether the session is still live. With
+  `--session-only`, a row stored to a different session or to an agent counts as another target
+  even if its title or name matches. Check `target.kind` and `target.session_id` in the receipt
+  before counting a replay as a message to the requested session.
 - `--or-hold` stores a `hold` when the receiver is live but has no usable route, instead of
   failing with `no_route` (exit 4).
 - `--from NAME` sets the sender; by default it is the caller's bound agent name, else its session
