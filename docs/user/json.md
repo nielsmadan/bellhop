@@ -44,6 +44,8 @@ A failed command:
 same candidates follow the error line on stderr, one per line. `message` is present
 whenever `send` had already stored the message: `push_rejected`, and an `interrupted` or
 `internal_error` that happens after the store (during the push or the `--confirm` wait).
+A `push_rejected` or `launch_failed` error with a stored message can also carry `warnings`,
+such as a hooklinesinker warning or a key reused for another target or text.
 
 ## The message object
 
@@ -107,9 +109,9 @@ Nothing is stored when one of these is returned (except `interrupted` and `inter
 
 | `code` | Exit | When |
 |---|---|---|
-| `usage` | 2 | bad arguments (a TEXT starting with `-` needs `--` before it), an empty body, a body over 8,000 characters (on stdin too), a body, `--from` or `--cause` with a control character other than tab and newline (C1 included), stdin that is not UTF-8, an empty `--key`, an invalid agent name (lowercase letters, digits, `_` and `-`, at most 64 characters), a Codex `launch` without `--prompt`, `bind` to a name configured for another harness |
+| `usage` | 2 | bad arguments (a TEXT starting with `-` needs `--` before it), an empty body, a body over 8,000 characters (on stdin too), a body, `--from` or `--cause` with a control character other than tab and newline (C1 included), stdin that is not UTF-8, an empty `--key`, an invalid agent name (lowercase letters, digits, `_` and `-`, at most 64 characters), `send --session-only` with `--wake`, `--or-hold` or `--urgency hold`, a Codex `launch` without `--prompt`, `bind` to a name configured for another harness |
 | `invalid_config` | 2 | `config.toml` cannot be read or has a wrong key or value; `launch` of an agent without `command`, one whose `cwd` is not a directory, with no tmux on `PATH` or at `/opt/homebrew/bin`, `/usr/local/bin` or `/usr/bin`, or with an environment variable name the agent cannot be given |
-| `target_not_found` | 3 | no agent or live session matches; `candidates` holds close names |
+| `target_not_found` | 3 | no agent or live session matches (`candidates` holds close names), or no live session has the exact id with `send --session-only` (`candidates` is empty) |
 | `target_ambiguous` | 3 | an id prefix or a title matches more than one live session; `candidates` lists them |
 | `caller_unknown` | 3 | `whoami`, `inbox` or `bind` cannot place the caller in exactly one live session |
 | `no_route` | 4 | the target is live but has no usable route (and no `--or-hold`); the message ends with the reason |

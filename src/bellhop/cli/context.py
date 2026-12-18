@@ -103,9 +103,11 @@ class Context:
             )
         return self._bindings
 
-    def resolve_target(self, name: str) -> Target:
+    def resolve_target(self, name: str, *, session_only: bool = False) -> Target:
         current = self.bindings
-        return resolve(name, self.sessions.sessions, self.config, current)
+        return resolve(
+            name, self.sessions.sessions, self.config, current, session_only=session_only
+        )
 
     @property
     def table(self) -> ProcessTable | None:

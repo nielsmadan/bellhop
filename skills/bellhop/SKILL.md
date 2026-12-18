@@ -13,13 +13,15 @@ user's instruction.
 ## Sending
 
 ```sh
-bellhop send <target> "text" [--urgency now|idle|hold] [--from NAME]
+bellhop send [--session-only] <target> "text" [--urgency now|idle|hold] [--from NAME]
 ```
 
 - **`<target>`** is an agent name (`bellhop agents` lists them), a session id, a session-id prefix
   of 4 or more characters, or a title that exactly one live session has. Prefer an agent name or
   a full session id; a title can match more than one session and is then refused. `bellhop
-  sessions` lists the live sessions.
+  sessions` lists the live sessions. Use `--session-only` to require an exact live session id,
+  with no alias lookup, wake or hold. Get the full `session_id` from
+  `bellhop sessions --read-only --no-probe --json`.
 - **Pick the urgency by what the receiver should do with it:**
   - `idle` (the default): the receiver should act on it after its current turn. Use this for
     almost everything: results, handovers, questions that can wait a minute.
@@ -72,8 +74,9 @@ transcript. Do not resend a `sent` message: a repeat would arrive twice.
 
 - Never type or paste into another session's terminal (`tmux send-keys`, AppleScript, or any
   other keystroke route) to deliver a message. Use `bellhop send`; when it answers `no_route`,
-  tell the user the reason the error ends with, or send with `--or-hold` so it waits in the
-  receiver's inbox. `bellhop log <message-id>` shows what happened to a message.
+  tell the user the reason the error ends with. If an inbox fallback is acceptable and you
+  are not using `--session-only`, send with `--or-hold`. `bellhop log <message-id>` shows what
+  happened to a message.
 - Never change Claude's `crossSessionInbound` setting, or any other harness setting, to make a
   session reachable. When a reason says a `settings.json` does not accept peer messages, tell the
   user; that setting lets any process running as them prompt their sessions unreviewed.

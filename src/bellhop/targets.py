@@ -88,14 +88,21 @@ def _not_found(text: str, names: Sequence[str], sessions: Sequence[Session]) -> 
 
 
 def resolve(
-    text: str, sessions: Sequence[Session], config: Config, bindings: Sequence[Binding]
+    text: str,
+    sessions: Sequence[Session],
+    config: Config,
+    bindings: Sequence[Binding],
+    *,
+    session_only: bool = False,
 ) -> Target:
-    names = agent_names(config, bindings)
+    names = [] if session_only else agent_names(config, bindings)
     if text in names:
         return _agent_target(text, config, bindings, sessions)
-    exact = [s for s in sessions if s.session_id == text]
-    if exact:
-        return _session_target(exact[0], bindings)
+    exact = next((s for s in sessions if s.session_id == text), None)
+    if exact is not None:
+        return _session_target(exact, bindings)
+    if session_only:
+        raise BellhopError(f"no live session has id '{text}'", code=TARGET_NOT_FOUND, candidates=[])
     if len(text) >= PREFIX_MINIMUM:
         prefixed = [s for s in sessions if s.session_id.startswith(text)]
         if len(prefixed) == 1:
