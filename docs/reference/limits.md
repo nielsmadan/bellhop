@@ -103,7 +103,8 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 ## Pi
 
-- **hooklinesinker lists a Pi session only when Pi runs as an executable named `pi`.**
+- **hooklinesinker before 1.5.3 lists a Pi session only when Pi runs as an executable named
+  `pi`.** hooklinesinker 1.5.3 or newer recognizes Pi when it retitles its `node` process.
 - **A Pi killed in the middle of a turn can leave its socket** in the runtime dir.
   `bellhop doctor` names it and `bellhop doctor --prune` removes it.
 

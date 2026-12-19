@@ -68,7 +68,7 @@ bellhop integration export pi --to ~/.pi/agent/extensions
 ```
 
 Pi loads it at start (`/reload` in a running Pi). Export it again after upgrading bellhop.
-hooklinesinker lists a Pi session only when Pi runs as an executable named `pi`.
+hooklinesinker 1.5.3 or newer lists Pi automatically once its Pi hooks are installed (versions before 1.5.3 need an executable named `pi`).
 
 **Codex.** Nothing to install, but start Codex through bellhop:
 

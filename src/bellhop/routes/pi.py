@@ -1,4 +1,5 @@
 NAME = "pi-extension"
 UNLISTED_PI = (
-    "hooklinesinker 1.5.1 lists Pi only when it runs through an executable named pi (ADR 0002)"
+    "Pi requires hooklinesinker 1.5.3 or newer with its Pi hooks installed"
+    " (hooklinesinker hooks install --agent pi)"
 )

@@ -88,7 +88,7 @@ reach its socket matters more there. Delivery into such a session has not been s
 |---|---|---|
 | Claude | `--session-id <uuid> --mcp-config <bellhop-mcp.json> -- <prompt>` (no `--` and prompt without one) | keeps its own flags before `"$@"`, since `--` ends Claude's options; `bellhop` must be on `PATH`, because the MCP config starts `bellhop _relay` |
 | Codex | bellhop runs `python -I -m bellhop _codex_session`, which starts `server_command --listen unix://<socket>` and then `command --remote unix://<socket> <prompt>`, both with the agent's environment | `server_command` must start `codex app-server` with the arguments it is given; `CODEX_HOME` belongs in `env`, since both processes need it |
-| Pi | `--session-id <uuid> <prompt>` | `exec`s an executable named `pi` (hooklinesinker lists a Pi session only then); bellhop's Pi extension is installed in the agent's `PI_CODING_AGENT_DIR` |
+| Pi | `--session-id <uuid> <prompt>` | hooklinesinker 1.5.3 or newer lists Pi automatically once its Pi hooks are installed (versions before 1.5.3 need `exec` of an executable named `pi`); bellhop's Pi extension is installed in the agent's `PI_CODING_AGENT_DIR` |
 
 `_codex_session` stops the app server when the Codex TUI exits (or when its tmux pane is closed)
 and removes the socket; the app server's output goes to `$XDG_STATE_HOME/bellhop/codex-<agent>.log`,
