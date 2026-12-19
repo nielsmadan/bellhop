@@ -70,7 +70,9 @@ def build_parser() -> argparse.ArgumentParser:
     inbox = _command(commands, "inbox", "read hold messages for this session and its agent")
     inbox.add_argument("--target", help="read another target's hold messages")
     inbox.add_argument("--peek", action="store_true", help="leave the messages unread")
-    sessions = _command(commands, "sessions", "list live Claude, Codex and Pi sessions")
+    sessions = _command(
+        commands, "sessions", "list live Claude, Codex, Pi and Antigravity sessions"
+    )
     sessions.add_argument("--session", metavar="ID", help="match an exact session id")
     sessions.add_argument("--title", help="match an exact session title")
     sessions.add_argument("--cwd", metavar="PATH", help="match an exact working directory")

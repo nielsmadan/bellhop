@@ -20,6 +20,7 @@ def _four_harness_records() -> list[object]:
         FakeHls.record("claude", "c2", phase="working"),
         FakeHls.record("codex", "x1", phase="permission"),
         FakeHls.record("pi", "p1", phase="compacting"),
+        FakeHls.record("antigravity", "a1", phase="working"),
         FakeHls.record("cursor", "u1"),
     ]
 
@@ -32,7 +33,7 @@ def _failing_hls(directory: Path) -> Path:
     return directory
 
 
-def test_maps_claude_codex_and_pi_sessions_and_skips_other_agents(fake_hls: FakeHls) -> None:
+def test_maps_the_four_harnesses_and_skips_other_agents(fake_hls: FakeHls) -> None:
     fake_hls.respond(_four_harness_records())
 
     result = list_sessions(os.environ)
@@ -42,6 +43,7 @@ def test_maps_claude_codex_and_pi_sessions_and_skips_other_agents(fake_hls: Fake
         ("claude", "c2", "working"),
         ("codex", "x1", "permission"),
         ("pi", "p1", "compacting"),
+        ("antigravity", "a1", "working"),
     ]
     assert result.warnings == ()
     assert fake_hls.calls() == ["sessions --json"]

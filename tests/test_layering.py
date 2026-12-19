@@ -9,8 +9,8 @@ PACKAGE_ROOT = SOURCE_ROOT / "bellhop"
 PACKAGE = "bellhop"
 
 LAYERS: tuple[tuple[str, ...], ...] = (
-    ("__init__", "codes", "models", "allowlist", "files"),
-    ("errors", "codex_rpc"),
+    ("__init__", "codes", "models", "allowlist", "files", "text"),
+    ("errors", "codex_rpc", "antigravity_rpc"),
     ("paths", "jsonout", "store", "envelope", "transcripts", "routes", "readiness", "codex_names"),
     ("config", "identity", "hls", "tmux", "trace"),
     ("runtime", "targets", "codex_session"),
@@ -28,14 +28,16 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "__init__": frozenset(),
     "codes": frozenset(),
     "errors": frozenset({"codes", "models"}),
-    "codex_rpc": frozenset(),
+    "codex_rpc": frozenset({"text"}),
+    "antigravity_rpc": frozenset({"files", "text"}),
+    "text": frozenset(),
     "models": frozenset(),
     "paths": frozenset({"codes", "errors"}),
     "jsonout": frozenset({"errors", "models"}),
     "store": frozenset({"codes", "errors", "files", "models"}),
     "envelope": frozenset({"codes", "errors"}),
     "transcripts": frozenset({"models"}),
-    "routes": frozenset({"codes", "codex_rpc", "errors", "models"}),
+    "routes": frozenset({"antigravity_rpc", "codes", "codex_rpc", "errors", "models", "text"}),
     "delivery": frozenset({"envelope", "models", "routes", "store", "transcripts"}),
     "wiring": frozenset(
         {
@@ -101,7 +103,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "runtime": frozenset({"codes", "config", "errors"}),
     "identity": frozenset({"codes", "errors", "models"}),
     "targets": frozenset({"codes", "config", "errors", "identity", "models"}),
-    "hls": frozenset({"codex_names", "errors", "models", "paths"}),
+    "hls": frozenset({"codex_names", "errors", "models", "paths", "text"}),
     "codex_names": frozenset({"models"}),
     "cli": frozenset(
         {
@@ -159,7 +161,8 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "pi": frozenset(),
         "claude": frozenset({"unix"}),
         "codex": frozenset(),
-        "__init__": frozenset({"claude", "codex", "endpoint", "fake", "pi"}),
+        "antigravity": frozenset(),
+        "__init__": frozenset({"antigravity", "claude", "codex", "endpoint", "fake", "pi"}),
     },
     "transcripts": {
         "common": frozenset(),

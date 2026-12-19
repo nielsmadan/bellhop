@@ -6,6 +6,7 @@ from typing import Protocol
 
 from bellhop.errors import BellhopError
 from bellhop.models import Binding, Harness, PushResult, Session
+from bellhop.routes.antigravity import AntigravityRoute, Lookups
 from bellhop.routes.claude import RELAY_ROUTE, ClaudeRoute, ClaudeSocketRoute
 from bellhop.routes.codex import SESSION_SOCKETS, CodexRoute, Probes, daemon_socket
 from bellhop.routes.endpoint import EndpointKind, EndpointRoute, Pongs
@@ -47,6 +48,8 @@ class RouteSetup:
     endpoints: Mapping[str, EndpointRoute] | None = None
     codex_probes: Probes = field(default_factory=Probes)
     claude_dir: Callable[[Session, Binding | None], Path | None] = lambda session, binding: None
+    antigravity_daemon_dir: Callable[[Session], Path | None] = lambda session: None
+    antigravity_lookups: Lookups = field(default_factory=Lookups)
 
 
 ENDPOINTS: Mapping[Harness, EndpointKind] = {
@@ -108,6 +111,10 @@ def route_finder(setup: RouteSetup) -> RouteFinder:
                 else daemon_socket(setup.codex_home(session, binding))
             )
             return CodexRoute(known, setup.codex_probes, lambda: session_sockets(setup.runtime_dir))
+        if session.harness == "antigravity":
+            return AntigravityRoute(
+                setup.antigravity_daemon_dir(session), setup.antigravity_lookups
+            )
         return None
 
     return find

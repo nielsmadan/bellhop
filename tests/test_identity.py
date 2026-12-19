@@ -89,6 +89,13 @@ def test_the_harness_variable_wins_when_hls_lists_it() -> None:
     assert identify({"CLAUDE_CODE_SESSION_ID": "c1"}, [session], TABLE, 6000) == session
 
 
+def test_an_antigravity_conversation_variable_names_its_session() -> None:
+    session = make_session("a1", harness="antigravity", pid=999)
+    env = {"ANTIGRAVITY_CONVERSATION_ID": "a1"}
+
+    assert identify(env, [make_session("a1"), session], TABLE, 6000) == session
+
+
 def test_a_variable_hls_does_not_list_is_exit_3() -> None:
     with pytest.raises(BellhopError) as caught:
         identify({"CODEX_THREAD_ID": "x9"}, [make_session("c1")], TABLE, 6000)

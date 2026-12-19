@@ -1,6 +1,6 @@
 ---
 name: bellhop
-description: Send a short message into another running Claude Code, Codex or Pi session, or read the messages waiting for this one. Use when the user asks to tell, ping, notify, hand over to, or message another agent or session; when a message in your conversation starts with "[bellhop bh_… from …]"; or when a line says "run `bellhop inbox`".
+description: Send a short message into another running Claude Code, Codex, Pi or Antigravity session, or read the messages waiting for this one. Use when the user asks to tell, ping, notify, hand over to, or message another agent or session; when a message in your conversation starts with "[bellhop bh_… from …]"; or when a line says "run `bellhop inbox`".
 ---
 
 # bellhop

@@ -17,7 +17,7 @@ from bellhop.codex_session import session_argv
 from bellhop.config import VARIABLE, AgentConfig
 from bellhop.envelope import prefix, render
 from bellhop.errors import BellhopError
-from bellhop.models import Binding, Message, Session
+from bellhop.models import AGENT_HARNESSES, Binding, Message, Session
 from bellhop.paths import state_dir
 from bellhop.readiness import Screen, classify
 from bellhop.routes import RouteFinder
@@ -328,7 +328,10 @@ def check_start(binding: Binding, look: Look, now: datetime) -> Progress:
         ready = ready_binding(known, listed, now)
         if look.reachable(listed, ready):
             return Progress("ready", "", ready)
-    screen = classify(binding.harness, look.pane)
+    harness = AGENT_HARNESSES.get(binding.harness)
+    if harness is None:
+        return failure(binding, f"bellhop cannot start {binding.harness} sessions", now)
+    screen = classify(harness, look.pane)
     stuck = screen_failure(screen, look.hint) if listed is None else None
     if stuck is not None:
         return failure(binding, stuck, now)

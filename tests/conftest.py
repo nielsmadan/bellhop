@@ -134,6 +134,7 @@ def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CODEX_THREAD_ID",
         "PI_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
     ):
         monkeypatch.delenv(name, raising=False)
     for name in [name for name in os.environ if name.startswith("FAKE_HLS_")]:
@@ -469,6 +470,8 @@ def peer_frames(received: list[bytes], seconds: float = 5.0) -> list[dict[str, o
 
 CLAUDE_SESSION = "c1a0de00-0000-4000-8000-00000000c1de"
 CLAUDE_PID = 4242
+ANTIGRAVITY_SESSION = "ec6cd418-25bd-4bc1-a160-3e884ed7664b"
+ANTIGRAVITY_PID = 76041
 
 
 def accepting_claude(

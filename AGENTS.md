@@ -4,8 +4,8 @@ This file is the canonical coding-agent guidance for bellhop.
 
 ## Project
 
-bellhop is a Python 3.13 CLI that delivers a short text into a running Claude Code, Codex or Pi
-session through that harness's own in-process route. hooklinesinker (hls) is its only source of
+bellhop is a Python 3.13 CLI that delivers a short text into a running Claude Code, Codex, Pi or
+Antigravity session through that harness's own in-process route. hooklinesinker (hls) is its only source of
 live sessions and their state. `README.md` gives the CLI synopsis and `docs/user/` the public
 contract (`docs/user/json.md` for every `--json` object); the accepted foundations are in
 [ADR 0001](docs/decisions/0001-foundations.md). `skills/bellhop/SKILL.md` is the agent-facing
@@ -43,7 +43,10 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
 
 - `codes`, `errors`: error codes and their exit codes; `BellhopError` carries both, plus the
   `candidates`, the `stored` message and any extra JSON `fields` its error envelope prints.
-- `models`: the shared types (`Session`, `Message`, `Binding`, `PushResult` and their literals)
+- `text` (layer 0): `first_line` (an error body's first line, cut at 200 characters) and `reason`
+  (an `OSError`'s `strerror`), shared by `hls`, `codex_rpc` and `antigravity_rpc`.
+- `models`: the shared types (`Session`, `Message`, `Binding`, `PushResult` and their literals;
+  `Harness` covers every harness hls lists, `AgentHarness` the ones bellhop can configure and start)
   and `BELLHOP_FAKE_ROUTES`, which swaps every route for the JSON-configured fake route and every
   transcript reader for the plain-file reader. It is a test seam: `wiring.fake_routes` honours it
   only when the state dir is not the default `~/.local/state/bellhop`, and `doctor` reports it
@@ -110,6 +113,16 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   `$CODEX_HOME/sessions`, only in the thread's UUIDv7 creation day and the days either side. A Codex binding is keyed by its
   thread: it fails while hls does not list the thread (or the app-server pid hls reports is gone)
   and comes back to `live` when hls lists the thread again.
+  `routes/antigravity` (`antigravity-language-server`) reaches an interactive agy through
+  `antigravity_rpc` (layer 1): ConnectRPC JSON over loopback HTTP to the language server whose
+  `cli_<port>.json` in the daemon directory names the pid hls reports
+  (`wiring.antigravity_daemon_dir`: `daemon` next to `brain` in the transcript path, else
+  `$HOME/.gemini/antigravity-cli/daemon`). `Lookups`, shared through `RouteSetup`, remembers each
+  server-and-`GetConversation` lookup for a second, so reachability, obstacle and push probe once.
+  It queues until idle (`WHEN_IDLE`), interrupts with `NEXT_INVOCATION`, has no transcript reader
+  (messages stay `sent`) and never reports `replaced` ([ADR 0009](docs/decisions/0009-antigravity-route.md)).
+  `doctor` fails for an Antigravity session whose directory cannot be listed or whose server
+  does not answer, and counts those that publish no server.
 - `wiring`: the one place that turns env and config into the route and reader setups
   (`wire(env, config) -> Wiring`), used by `cli/context` and the drainer. Both finders take the
   session and its live binding (`targets.binding_for`; the agent's binding for an agent target);
@@ -186,7 +199,7 @@ only (`dependencies = []`).
   `make_session`, `check_golden`, the session ids and `NOW`) live in `conftest.py`, never in a test
   module.
 - Unit tests use fakes (`tests/fakes/hooklinesinker`, the Codex app server in
-  `tests/fake_app_server.py`) and never spend inference credits. Live tests
+  `tests/fake_app_server.py`, agy's language server in `tests/fake_antigravity_server.py`) and never spend inference credits. Live tests
   are marked `smoke` and run only through `just smoke`.
 - New code normally needs no comments or docstrings. Use names and small typed functions. No
   `logging` module.

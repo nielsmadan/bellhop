@@ -3,12 +3,12 @@ import re
 import pytest
 
 from bellhop import readiness
-from bellhop.models import Harness
+from bellhop.models import AgentHarness
 from bellhop.readiness import Screen, classify
 from bellhop.testing import screens
 from test_testing_screens import CLAUDE_READY, CODEX_HOOKS, CODEX_READY, PI_READY
 
-SAMPLES: list[tuple[Harness, str]] = [
+SAMPLES: list[tuple[AgentHarness, str]] = [
     ("claude", CLAUDE_READY),
     ("codex", CODEX_READY),
     ("pi", PI_READY),
@@ -44,13 +44,13 @@ def test_ready_screens_are_ready() -> None:
         ("pi", "", Screen("starting")),
     ],
 )
-def test_screens_are_classified(harness: Harness, pane: str, expected: Screen) -> None:
+def test_screens_are_classified(harness: AgentHarness, pane: str, expected: Screen) -> None:
     assert classify(harness, pane) == expected
 
 
 @pytest.mark.parametrize(("harness", "pane"), SAMPLES)
 def test_the_launcher_reads_startup_screens_as_the_smoke_helper_does(
-    harness: Harness, pane: str
+    harness: AgentHarness, pane: str
 ) -> None:
     product = classify(harness, pane)
     smoke = screens.classify(harness, pane)
@@ -63,7 +63,7 @@ def shape(pattern: re.Pattern[str]) -> tuple[str, int]:
 
 
 def test_the_launcher_and_the_smoke_helper_share_every_startup_pattern() -> None:
-    harnesses: tuple[Harness, ...] = ("claude", "codex", "pi")
+    harnesses: tuple[AgentHarness, ...] = ("claude", "codex", "pi")
     product = {
         h: (
             [(label, shape(p)) for label, p in readiness.DIALOGS[h]],

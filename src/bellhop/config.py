@@ -6,7 +6,7 @@ from pathlib import Path
 
 from bellhop.codes import INVALID_CONFIG
 from bellhop.errors import BellhopError
-from bellhop.models import HARNESSES, Harness
+from bellhop.models import AGENT_HARNESSES, AgentHarness
 from bellhop.paths import home as home_dir
 from bellhop.paths import xdg_home
 
@@ -20,7 +20,7 @@ AGENT_KEYS = frozenset({"harness", "cwd", "command", "env", "server_command"})
 @dataclass(frozen=True)
 class AgentConfig:
     name: str
-    harness: Harness
+    harness: AgentHarness
     cwd: Path | None = None
     command: tuple[str, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
@@ -98,9 +98,9 @@ def _agent(path: Path, name: str, raw: object, home: Path) -> AgentConfig:
     if not isinstance(raw, dict):
         raise _fail(path, key, "must be a table")
     _unknown(path, f"{key}.", raw, AGENT_KEYS)
-    harness = HARNESSES.get(str(raw.get("harness")))
+    harness = AGENT_HARNESSES.get(str(raw.get("harness")))
     if harness is None:
-        raise _fail(path, f"{key}.harness", f"must be one of {', '.join(HARNESSES)}")
+        raise _fail(path, f"{key}.harness", f"must be one of {', '.join(AGENT_HARNESSES)}")
     env = raw.get("env", {})
     if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
         raise _fail(path, f"{key}.env", "must be a table of strings")

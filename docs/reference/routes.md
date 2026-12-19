@@ -361,6 +361,25 @@ For a session whose relay does not answer and whose Claude user settings say
   that its session has a key file, so it measures the frame with one), a wrong token, and more
   than one key file for a pid.
 
+### Antigravity, as built
+
+Measured on 2026-12-19 against agy 1.6.1 with hooklinesinker 1.7.1, one interactive TUI in tmux
+(QA cases A1–A13; [ADR 0009](../decisions/0009-antigravity-route.md)).
+
+- **Server file.** The TUI wrote `~/.gemini/antigravity-cli/daemon/cli_<port>.json` (`pid`,
+  `httpPort`, `csrfToken`) while it ran and removed it on exit; hls then stopped listing the
+  session and `send` exited 3. A `stream-json` session wrote none and was listed unreachable;
+  `send` to it exited 4.
+- **Wrong server.** A `SendUserCascadeMessage` to the server in `cli-server.json` never reached
+  the TUI.
+- **`idle`** (`WHEN_IDLE`) sent while the TUI ran a 24 s command was shown only after the task
+  ended; sent to an idle TUI it started a turn at once.
+- **`now`** (`NEXT_INVOCATION`) sent during the same command joined the running turn.
+- **Identity.** A command agy ran had `ANTIGRAVITY_CONVERSATION_ID` set to the session id, and
+  `bellhop whoami` named the session.
+- **Not measured:** a hung server (a stopped TUI under tmux never stopped its server), a TUI that
+  switches conversations, and which HTTP statuses agy answers for a refused send.
+
 ## Known limits found
 
 - **After a Codex TUI quits, its thread stays loaded in the daemon and listed by hls**, and a message

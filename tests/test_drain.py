@@ -596,6 +596,7 @@ def test_the_drainer_drops_the_callers_session_identity() -> None:
         "CLAUDE_CODE_SESSION_ID": "c1",
         "CODEX_THREAD_ID": "t1",
         "PI_SESSION_ID": "p1",
+        "ANTIGRAVITY_CONVERSATION_ID": "a1",
         "CLAUDE_CODE_MESSAGING_TOKEN": "secret",
         "CODEX_HOME": "/c",
     }

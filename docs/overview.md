@@ -28,6 +28,7 @@ The [README](../README.md) is the entry page and the CLI synopsis; the user manu
 | [0006](decisions/0006-launching-agents.md) | How bellhop starts an agent |
 | [0007](decisions/0007-codex-session-servers.md) | An app server per Codex session, and a trace file |
 | [0008](decisions/0008-claude-socket.md) | Claude without a relay, when it accepts peer messages |
+| [0009](decisions/0009-antigravity-route.md) | Antigravity through the TUI's own language server |
 
 ## Maintenance
 

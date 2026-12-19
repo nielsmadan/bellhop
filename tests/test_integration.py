@@ -442,6 +442,17 @@ def test_show_codex_says_there_is_nothing_to_install(capsys: pytest.CaptureFixtu
     assert integration["lines"][0].startswith("Codex needs nothing installed")
 
 
+def test_show_antigravity_says_only_interactive_sessions_are_reachable(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["integration", "show", "antigravity", "--json"]) == 0
+
+    integration = json.loads(capsys.readouterr().out)["integration"]
+    assert (integration["harness"], integration["file"]) == ("antigravity", None)
+    assert integration["lines"][0].startswith("Antigravity needs nothing installed in agy")
+    assert "--no-server sessions publish no such file" in integration["lines"][2]
+
+
 def test_export_lists_what_it_accepts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["integration", "export", "codex", "--to", str(tmp_path)]) == 2
 

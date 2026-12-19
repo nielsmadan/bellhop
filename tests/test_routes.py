@@ -7,6 +7,7 @@ from pathlib import Path
 from bellhop.errors import BellhopError
 from bellhop.models import Binding
 from bellhop.routes import RouteSetup, route_finder, session_sockets
+from bellhop.routes.antigravity import AntigravityRoute
 from bellhop.routes.claude import ClaudeRoute
 from bellhop.routes.codex import CodexRoute
 from bellhop.routes.endpoint import EndpointRoute
@@ -50,6 +51,21 @@ def test_the_real_finder_routes_every_harness(tmp_path: Path, short_tmp: Path) -
     assert find(make_session("x1", harness="codex"), bound) == CodexRoute(
         Path("/tmp/per-session.sock")
     )
+    antigravity = find(make_session("a1", harness="antigravity"), None)
+    assert antigravity == AntigravityRoute(None)
+
+
+def test_antigravity_routes_from_one_finder_share_their_lookups(tmp_path: Path) -> None:
+    setup = RouteSetup(
+        runtime_dir=lambda: tmp_path, antigravity_daemon_dir=lambda session: tmp_path / "daemon"
+    )
+    find = route_finder(setup)
+    first = find(make_session("a1", harness="antigravity"), None)
+    second = find(make_session("a2", harness="antigravity"), None)
+
+    assert isinstance(first, AntigravityRoute)
+    assert isinstance(second, AntigravityRoute)
+    assert first.lookups is second.lookups is setup.antigravity_lookups
 
 
 def test_the_fake_route_takes_outcomes_in_order_and_logs_pushes(tmp_path: Path) -> None:

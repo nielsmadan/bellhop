@@ -12,6 +12,7 @@ SESSION_VARS: Mapping[str, str] = {
     "CLAUDE_CODE_SESSION_ID": "claude",
     "CODEX_THREAD_ID": "codex",
     "PI_SESSION_ID": "pi",
+    "ANTIGRAVITY_CONVERSATION_ID": "antigravity",
 }
 START_TOLERANCE = timedelta(seconds=1)
 LSTART = "%a %b %d %H:%M:%S %Y"

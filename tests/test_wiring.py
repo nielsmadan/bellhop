@@ -19,6 +19,7 @@ from bellhop.transcripts import PlainTranscripts
 from bellhop.wiring import (
     TracedReader,
     TracedRoute,
+    antigravity_daemon_dir,
     claude_dir,
     endpoint_transcript,
     fake_routes,
@@ -34,6 +35,7 @@ from conftest import (
     make_session,
     pong_line,
 )
+from fake_antigravity_server import FakeAntigravity, antigravity_server, publish
 
 
 @pytest.mark.parametrize(
@@ -119,6 +121,46 @@ def test_a_configured_agents_codex_home_comes_from_its_config_not_the_caller(
     assert reader is not None
     assert reader.path(session) == found
     assert route == CodexRoute(agent_home / CONTROL_SOCKET)
+
+
+def antigravity_session(transcript: Path | None) -> Session:
+    return make_session("a1", harness="antigravity", transcript_path=transcript)
+
+
+@pytest.mark.parametrize(
+    ("transcript", "home", "expected"),
+    [
+        (
+            "other/.gemini/antigravity-cli/brain/a1/.system_generated/logs/transcript.jsonl",
+            "home",
+            "other/.gemini/antigravity-cli/daemon",
+        ),
+        ("a/b/c/d/e/transcript.jsonl", "home", "home/.gemini/antigravity-cli/daemon"),
+        (None, "home", "home/.gemini/antigravity-cli/daemon"),
+    ],
+)
+def test_the_antigravity_daemon_comes_from_the_transcript_path_or_home(
+    tmp_path: Path, transcript: str | None, home: str, expected: str
+) -> None:
+    session = antigravity_session(tmp_path / transcript if transcript is not None else None)
+
+    assert antigravity_daemon_dir({"HOME": str(tmp_path / home)}, session) == tmp_path / expected
+
+
+def test_a_relative_home_gives_no_antigravity_daemon_dir() -> None:
+    assert antigravity_daemon_dir({"HOME": "relative"}, antigravity_session(None)) is None
+
+
+def test_wired_antigravity_routes_look_in_the_session_daemon_directory(tmp_path: Path) -> None:
+    wiring = wire({"HOME": str(tmp_path)}, lambda: Config(Path("/c")))
+    session = make_session("a1", harness="antigravity", pid=4242)
+    with antigravity_server(FakeAntigravity(conversations=frozenset({"a1"}))) as fake:
+        publish(tmp_path / ".gemini" / "antigravity-cli" / "daemon", 4242, fake.port)
+        route = wiring.routes(session, None)
+        assert route is not None
+        reason = route.obstacle(session)
+
+    assert reason == f"agy's language server at 127.0.0.1:{fake.port} answers for this session"
 
 
 def test_an_unconfigured_targets_codex_home_is_the_callers(tmp_path: Path) -> None:

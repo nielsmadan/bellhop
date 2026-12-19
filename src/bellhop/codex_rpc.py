@@ -12,6 +12,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Literal, Self
 
+from bellhop.text import reason
+
 CLIENT_INFO = {"name": "bellhop", "title": "bellhop", "version": "1"}
 STARTING_ERRORS = ("is empty", "not materialized")
 MESSAGE_LIMIT = 4 << 20
@@ -39,10 +41,6 @@ class Turn:
 
 IDLE, STARTING = Turn("idle"), Turn("starting")
 WAITING_FLAGS = frozenset({"waitingOnApproval", "waitingOnUserInput"})
-
-
-def reason(error: BaseException) -> str:
-    return str(error.strerror or error) if isinstance(error, OSError) else str(error)
 
 
 def masked(data: bytes, mask: bytes) -> bytes:

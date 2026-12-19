@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from bellhop.models import Harness
+from bellhop.models import AgentHarness
 
 type ScreenState = Literal["ready", "dialog", "auth", "permission", "starting"]
 
@@ -14,7 +14,7 @@ class Screen:
     detail: str = ""
 
 
-DIALOGS: Mapping[Harness, tuple[tuple[str, re.Pattern[str]], ...]] = {
+DIALOGS: Mapping[AgentHarness, tuple[tuple[str, re.Pattern[str]], ...]] = {
     "claude": (
         ("trust-folder", re.compile(r"trust (the files in )?this folder", re.IGNORECASE)),
         ("theme", re.compile(r"Choose the text style", re.IGNORECASE)),
@@ -47,12 +47,12 @@ DIALOGS: Mapping[Harness, tuple[tuple[str, re.Pattern[str]], ...]] = {
     "pi": (),
 }
 
-PERMISSION: Mapping[Harness, re.Pattern[str]] = {
+PERMISSION: Mapping[AgentHarness, re.Pattern[str]] = {
     "claude": re.compile(r"Do you want to (proceed|make this edit|create)", re.IGNORECASE),
     "codex": re.compile(r"Would you like to (run|make)", re.IGNORECASE),
 }
 
-AUTH: Mapping[Harness, re.Pattern[str]] = {
+AUTH: Mapping[AgentHarness, re.Pattern[str]] = {
     "claude": re.compile(
         r"(Select login method|Please run /login|Invalid API key|OAuth token (has )?expired)",
         re.IGNORECASE,
@@ -63,7 +63,7 @@ AUTH: Mapping[Harness, re.Pattern[str]] = {
     "pi": re.compile(r"No API key (found|configured)", re.IGNORECASE),
 }
 
-READY: Mapping[Harness, tuple[re.Pattern[str], ...]] = {
+READY: Mapping[AgentHarness, tuple[re.Pattern[str], ...]] = {
     "claude": (
         re.compile(r"^❯", re.MULTILINE),
         re.compile(r"(\? for shortcuts|permissions on|mode on)"),
@@ -76,12 +76,12 @@ READY: Mapping[Harness, tuple[re.Pattern[str], ...]] = {
     "pi": (re.compile(r"^─{20,}$", re.MULTILINE), re.compile(r"\S+ • thinking \w+")),
 }
 
-STARTING: Mapping[Harness, re.Pattern[str]] = {
+STARTING: Mapping[AgentHarness, re.Pattern[str]] = {
     "codex": re.compile(r"Waiting for startup|OpenAI Codex \(v[\d.]+\)\s+loading"),
 }
 
 
-def classify(harness: Harness, pane: str) -> Screen:
+def classify(harness: AgentHarness, pane: str) -> Screen:
     auth = AUTH[harness].search(pane)
     if auth:
         return Screen("auth", auth.group(0))

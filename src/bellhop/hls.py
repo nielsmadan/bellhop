@@ -12,11 +12,11 @@ from bellhop.codex_names import named
 from bellhop.errors import HlsUnavailable
 from bellhop.models import HARNESSES, PHASES, Harness, Session
 from bellhop.paths import configured_dir, data_home
+from bellhop.text import first_line
 
 PROTOCOL = 1
 BUDGET_SECONDS = 5.0
 ATTEMPTS = 2
-DETAIL_LIMIT = 200
 FIRST_ATTEMPT_SHARE = 0.8
 OVERRIDE = "BELLHOP_HOOKLINESINKER"
 NOT_FOUND = f"hooklinesinker not found; install it or set {OVERRIDE}"
@@ -33,12 +33,6 @@ class SessionList:
 
 class _Malformed(ValueError):
     pass
-
-
-def first_line(text: str) -> str:
-    stripped = text.strip()
-    line = stripped.splitlines()[0].strip() if stripped else ""
-    return line if len(line) <= DETAIL_LIMIT else f"{line[:DETAIL_LIMIT]}…"
 
 
 def _run(

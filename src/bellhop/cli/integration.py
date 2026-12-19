@@ -12,6 +12,8 @@ from bellhop.cli.presentation import print_json, print_lines, print_warnings
 from bellhop.codes import EXPORT_FAILED, USAGE
 from bellhop.errors import BellhopError
 from bellhop.jsonout import integration_object, ok_payload
+from bellhop.routes.antigravity import APP_DIR as ANTIGRAVITY_APP_DIR
+from bellhop.routes.antigravity import DAEMON as ANTIGRAVITY_DAEMON
 from bellhop.routes.claude import (
     CONFIG_DIR_ENV,
     DEFAULT_CONFIG_DIR,
@@ -125,9 +127,38 @@ CODEX_LINES = [
 ]
 
 
+ANTIGRAVITY_LINES = [
+    (
+        "Antigravity needs nothing installed in agy: bellhop reaches an interactive agy session "
+        "through the language server that session runs on 127.0.0.1."
+    ),
+    (
+        "each interactive agy publishes that server in "
+        f"~/{ANTIGRAVITY_APP_DIR}/{ANTIGRAVITY_DAEMON}/cli_<port>.json with its pid and CSRF "
+        "token; bellhop "
+        "picks the file whose pid hooklinesinker reports for the session, and needs to read that "
+        "directory and connect to 127.0.0.1."
+    ),
+    (
+        "agy -p (print mode), --input-format stream-json and --no-server sessions publish no "
+        "such file, so they have no route."
+    ),
+    (
+        "hooklinesinker lists agy sessions once its antigravity hooks are installed: "
+        "hooklinesinker hooks install --agent antigravity (1.7.1 or later)."
+    ),
+]
+
+
+STATIC_LINES: Mapping[str, list[str]] = {
+    "codex": CODEX_LINES,
+    "antigravity": ANTIGRAVITY_LINES,
+}
+
+
 def show(args: argparse.Namespace, ctx: Context) -> int:
-    if args.harness == "codex":
-        return show_lines("codex", None, CODEX_LINES, args, ctx)
+    if args.harness in STATIC_LINES:
+        return show_lines(args.harness, None, STATIC_LINES[args.harness], args, ctx)
     resource = packaged(args.harness)
     target = install_dir(args.harness, ctx)
     with as_file(resource) as source:

@@ -3,8 +3,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bellhop.codex_rpc import Client, RpcError, Turn, Unwritten, connect, reason
+from bellhop.codex_rpc import Client, RpcError, Turn, Unwritten, connect
 from bellhop.models import PushResult, Session
+from bellhop.text import reason
 
 NAME = "codex-app-server"
 PROBE_SECONDS = 0.5

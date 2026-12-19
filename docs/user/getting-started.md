@@ -93,6 +93,12 @@ A plain `codex` is reachable only while it is attached to Codex's shared daemon 
 then says "Running without the shared background server" and has no route. See
 [ADR 0007](../decisions/0007-codex-session-servers.md).
 
+**Antigravity.** Nothing to install. bellhop reaches an interactive `agy` through the language
+server it runs on 127.0.0.1, found by the file agy publishes for it in
+`~/.gemini/antigravity-cli/daemon`. A session started with `--print`, `stream-json` output or
+`--no-server` publishes none and cannot be reached. bellhop cannot launch agy, and it cannot
+confirm a message there: it stays `sent`. See [ADR 0009](../decisions/0009-antigravity-route.md).
+
 ## 4. Check
 
 ```sh
@@ -101,7 +107,8 @@ bellhop sessions
 ```
 
 `doctor` checks hooklinesinker, the state and runtime directories, the store, each answering
-relay and extension, and each Claude session that accepts peer messages. `sessions` lists the live sessions bellhop can see, for example:
+relay and extension, each Claude session that accepts peer messages, and each Antigravity
+session. `sessions` lists the live sessions bellhop can see, for example:
 
 ```
 ID        HARNESS  PHASE    TITLE

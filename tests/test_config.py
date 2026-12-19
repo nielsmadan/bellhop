@@ -68,6 +68,10 @@ def test_every_key_is_read_and_home_is_expanded(tmp_path: Path) -> None:
             "agents.enki.harness: must be one of claude, codex, pi",
         ),
         (
+            "[agents.enki]\nharness = 'antigravity'",
+            "agents.enki.harness: must be one of claude, codex, pi",
+        ),
+        (
             "[agents.enki]\nharness = 'pi'\ncommand = 'pi'",
             "agents.enki.command: must be a list of strings",
         ),

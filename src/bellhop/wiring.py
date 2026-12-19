@@ -9,8 +9,11 @@ from bellhop.config import Config
 from bellhop.envelope import message_id
 from bellhop.errors import BellhopError
 from bellhop.models import FAKE_ROUTES_ENV, Binding, PushResult, Session
-from bellhop.paths import configured_dir, default_state
+from bellhop.paths import configured_dir, default_state, home
 from bellhop.routes import Route, RouteFinder, RouteSetup, endpoint_routes, route_finder
+from bellhop.routes.antigravity import APP_DIR as ANTIGRAVITY_APP_DIR
+from bellhop.routes.antigravity import BRAIN as ANTIGRAVITY_BRAIN
+from bellhop.routes.antigravity import DAEMON as ANTIGRAVITY_DAEMON
 from bellhop.routes.claude import CONFIG_DIR_ENV as CLAUDE_DIR_ENV
 from bellhop.routes.claude import DEFAULT_CONFIG_DIR as CLAUDE_DEFAULT_DIR
 from bellhop.routes.endpoint import EndpointRoute, Pongs
@@ -23,6 +26,7 @@ PI_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR"
 CODEX_HOME_ENV = "CODEX_HOME"
 PI_DEPTH = 2
 CLAUDE_DEPTH = 2
+ANTIGRAVITY_DEPTH = 4
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,16 @@ def claude_dir(env: Mapping[str, str]) -> Path | None:
     return configured_dir(env, CLAUDE_DIR_ENV, CLAUDE_DEFAULT_DIR)
 
 
+def antigravity_daemon_dir(env: Mapping[str, str], session: Session) -> Path | None:
+    path = session.transcript_path
+    parents = path.parents if path is not None else ()
+    brain = parents[ANTIGRAVITY_DEPTH - 1] if len(parents) > ANTIGRAVITY_DEPTH else None
+    if brain is not None and brain.name == ANTIGRAVITY_BRAIN:
+        return parents[ANTIGRAVITY_DEPTH] / ANTIGRAVITY_DAEMON
+    found = home(env)
+    return found / ANTIGRAVITY_APP_DIR / ANTIGRAVITY_DAEMON if found.is_absolute() else None
+
+
 def endpoint_transcript(routes: Mapping[str, EndpointRoute]) -> Reported:
     def reported(session: Session) -> Path | None:
         route = routes.get(session.harness)
@@ -246,6 +260,7 @@ def wire(
             claude_dir=lambda session, binding: claude_dir(
                 homes_env(env, config, session, binding)
             ),
+            antigravity_daemon_dir=lambda session: antigravity_daemon_dir(env, session),
         )
     )
     reported = endpoint_transcript(endpoints)

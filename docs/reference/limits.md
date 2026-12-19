@@ -108,6 +108,16 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 - **A Pi killed in the middle of a turn can leave its socket** in the runtime dir.
   `bellhop doctor` names it and `bellhop doctor --prune` removes it.
 
+## Antigravity
+
+- **Messages stay `sent`.** bellhop reads no agy transcript, so `--confirm` always times out.
+- **Only an interactive agy is reachable.** `--print`, `stream-json` and `--no-server` sessions
+  publish no server file.
+- **An agy that switches conversations in-process is not noticed** (not measured): a message for
+  the old conversation would go to one the TUI no longer shows.
+- **bellhop cannot configure or launch an Antigravity agent.**
+- **hooklinesinker's Antigravity support is new** (1.7.1) and may change what it reports.
+
 ## Launching agents
 
 - **The first message and the agent's `env` values are process arguments.** The prompt is

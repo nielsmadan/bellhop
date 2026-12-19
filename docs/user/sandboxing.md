@@ -92,6 +92,19 @@ delivers waiting messages. A sandboxed `bellhop codex` cannot open its socket ei
 and starts plain `codex`, which nothing can reach. `~/.codex/app-server-control` matters only for
 plain `codex` sessions on the shared daemon.
 
+## The Antigravity daemon directory: reaching agy sessions
+
+| Path | Access | Why |
+|---|---|---|
+| `~/.gemini/antigravity-cli/daemon` | read | the `cli_<port>.json` file each interactive agy publishes: its pid, port and CSRF token |
+| 127.0.0.1, the ports those files name | connect | agy's language server |
+
+**What it allows:** ConnectRPC calls to every interactive agy session of yours: reading its
+conversation and adding messages to it, which agy then acts on with its own permissions.
+
+**Without it:** an Antigravity session is listed but unreachable, and `reason` names the directory
+bellhop could not list; a drainer running outside the sandbox still delivers waiting messages.
+
 ## Transcripts: confirming delivery
 
 | Path | Access | Why |
@@ -110,5 +123,5 @@ and anything else waiting for `confirmed` does not see them.
 ## Checking
 
 Run `bellhop doctor` inside a sandboxed session: it reports the state and runtime directories,
-hooklinesinker, the store and each reachable relay and extension. A failure that names a path
+hooklinesinker, the store, each reachable relay and extension, and each Antigravity session. A failure that names a path
 points at the missing grant.

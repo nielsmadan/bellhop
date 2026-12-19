@@ -58,6 +58,7 @@ CALLER_SECRETS = {
     "CODEX_THREAD_ID": "caller-thread",
     "PI_CODING_AGENT_DIR": "/caller/pi",
     "PI_SESSION_ID": "caller-pi",
+    "ANTIGRAVITY_CONVERSATION_ID": "caller-agy",
     "ANTHROPIC_API_KEY": "sk-1",
     "OPENAI_API_KEY": "sk-2",
     "GH_TOKEN": "gh-1",

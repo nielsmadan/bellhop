@@ -20,6 +20,8 @@ from bellhop.jsonout import check_object, ok_payload
 from bellhop.models import FAKE_ROUTES_ENV, Harness
 from bellhop.paths import state_dir
 from bellhop.routes import ENDPOINTS
+from bellhop.routes.antigravity import NAME as ANTIGRAVITY_ROUTE
+from bellhop.routes.antigravity import UNREACHABLE_KINDS, AntigravityRoute
 from bellhop.routes.claude import SOCKET_ROUTE, ClaudeRoute
 from bellhop.routes.codex import SESSION_SOCKETS
 from bellhop.routes.endpoint import PING_SECONDS, EndpointKind
@@ -190,6 +192,34 @@ def _peer_sockets(ctx: Context) -> Check | None:
     return Check(name, True, f"accepting claude sessions: {len(accepting)}, every socket usable")
 
 
+def _antigravity(ctx: Context) -> Check | None:
+    try:
+        listed = [s for s in ctx.sessions.sessions if s.harness == "antigravity"]
+    except BellhopError:
+        return None
+    if not listed:
+        return None
+    name = f"{ANTIGRAVITY_ROUTE} sessions"
+    try:
+        routes = [(s, ctx.wiring.untraced(s, None)) for s in listed]
+        found = [
+            (session, route.lookup(session))
+            for session, route in routes
+            if isinstance(route, AntigravityRoute)
+        ]
+    except BellhopError as error:
+        return Check(name, False, str(error))
+    problems = [f"{s.session_id}: {hit.detail}" for s, hit in found if hit.state == "broken"]
+    if problems:
+        return Check(name, False, "; ".join(problems))
+    reachable = sum(hit.state == "answers" for _, hit in found)
+    detail = f"antigravity sessions: {len(found)}, reachable: {reachable}"
+    unpublished = len(found) - reachable
+    if unpublished:
+        detail += f"; {unpublished} publish no server ({UNREACHABLE_KINDS})"
+    return Check(name, True, detail)
+
+
 def _hls(ctx: Context) -> Check:
     try:
         count = len(ctx.sessions.sessions)
@@ -281,7 +311,9 @@ def run_checks(ctx: Context) -> tuple[list[Check], Path | None]:
         found = [_endpoint(ctx, runtime_path, harness) for harness in ENDPOINTS]
         checks += [check for check in found if check is not None]
     peers = _peer_sockets(ctx) if store.ok else None
-    return [*checks, *([peers] if peers is not None else [])], runtime_path
+    antigravity = _antigravity(ctx)
+    extra = (check for check in (peers, antigravity) if check is not None)
+    return [*checks, *extra], runtime_path
 
 
 def prune_all(ctx: Context, runtime: Path | None) -> dict[str, int]:

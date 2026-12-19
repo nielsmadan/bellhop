@@ -4,10 +4,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-type Harness = Literal["claude", "codex", "pi"]
+type AgentHarness = Literal["claude", "codex", "pi"]
+type Harness = AgentHarness | Literal["antigravity"]
 type Phase = Literal["idle", "working", "permission", "compacting", "unknown"]
 
-HARNESSES: Mapping[str, Harness] = {"claude": "claude", "codex": "codex", "pi": "pi"}
+AGENT_HARNESSES: Mapping[str, AgentHarness] = {"claude": "claude", "codex": "codex", "pi": "pi"}
+HARNESSES: Mapping[str, Harness] = {**AGENT_HARNESSES, "antigravity": "antigravity"}
 PHASES: Mapping[str, Phase] = {
     "idle": "idle",
     "working": "working",

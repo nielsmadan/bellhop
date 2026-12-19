@@ -17,6 +17,8 @@ from bellhop.routes.pi import UNLISTED_PI
 from bellhop.store import SCHEMA_VERSION, connect, insert_message
 from conftest import (
     ALPHA,
+    ANTIGRAVITY_PID,
+    ANTIGRAVITY_SESSION,
     STARTED,
     Bell,
     FakeHls,
@@ -27,6 +29,7 @@ from conftest import (
     pong_line,
     pong_server,
 )
+from fake_antigravity_server import FakeAntigravity, antigravity_server, publish
 
 
 def checks(payload: dict[str, object]) -> dict[str, tuple[bool, str]]:
@@ -498,3 +501,55 @@ def test_doctor_reads_a_bound_agents_own_claude_directory(
     assert (code, found) == (0, (True, "accepting claude sessions: 1, every socket usable"))
     assert (broken, after[0]) == (1, False)
     assert str(config) in after[1]
+
+
+def test_doctor_fails_only_for_an_antigravity_server_that_does_not_answer(
+    fake_hls: FakeHls, capsys: pytest.CaptureFixture[str], runtime: Path
+) -> None:
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                "antigravity",
+                ANTIGRAVITY_SESSION,
+                process={"pid": ANTIGRAVITY_PID, "startedAt": STARTED_AT},
+            )
+        ]
+    )
+    daemon = Path(os.environ["HOME"]) / ".gemini" / "antigravity-cli" / "daemon"
+    name = "antigravity-language-server sessions"
+
+    def doctor() -> tuple[int, tuple[bool, str]]:
+        code = main(["doctor", "--json"])
+        return code, checks(json.loads(capsys.readouterr().out))[name]
+
+    unpublished = doctor()
+    known = frozenset({ANTIGRAVITY_SESSION})
+    with antigravity_server(FakeAntigravity(conversations=known)) as fake:
+        published = publish(daemon, ANTIGRAVITY_PID, fake.port)
+        answering = doctor()
+    published.unlink()
+    with antigravity_server(FakeAntigravity(conversations=known, token="other")) as refusing:  # noqa: S106
+        publish(daemon, ANTIGRAVITY_PID, refusing.port)
+        refused = doctor()
+
+    assert unpublished == (
+        0,
+        (
+            True,
+            (
+                "antigravity sessions: 1, reachable: 0; 1 publish no server "
+                "(print, stream-json and --no-server sessions publish none)"
+            ),
+        ),
+    )
+    assert answering == (0, (True, "antigravity sessions: 1, reachable: 1"))
+    assert refused == (
+        1,
+        (
+            False,
+            (
+                f"{ANTIGRAVITY_SESSION}: agy's language server at 127.0.0.1:{refusing.port} "
+                "refused: GetConversation answered HTTP 401: invalid CSRF token"
+            ),
+        ),
+    )

@@ -1,7 +1,7 @@
 # bellhop
 
-Deliver a short message into a running coding-agent session (Claude Code, Codex, Pi) through that
-harness's own in-process route, at one of three urgency levels, and start a stopped agent when
+Deliver a short message into a running coding-agent session (Claude Code, Codex, Pi,
+Antigravity) through that harness's own in-process route, at one of three urgency levels, and start a stopped agent when
 asked.
 
 - **Claude Code** through bellhop's relay, an MCP server you add once, or with no relay when
@@ -10,6 +10,8 @@ asked.
   runs one for it. A plain `codex` is reachable only while it is attached to Codex's shared
   daemon, which it is not when started with `-c` overrides or `--no-daemon`.
 - **Pi** through bellhop's Pi extension.
+- **Antigravity** (`agy`) through the language server an interactive agy session runs; nothing
+  to install. bellhop cannot confirm these messages, so they stay `sent`.
 
 bellhop learns which sessions are live from
 [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), confirms delivery from the
@@ -37,7 +39,7 @@ bellhop whoami [--json]
 bellhop agents [--read-only] [--json]
 bellhop bind <agent> [--json]                       # bind the calling session to a name
 bellhop launch <agent> [--prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
-bellhop integration show <claude|codex|pi|skill> [--json]   # what to install, and where
+bellhop integration show <claude|codex|pi|antigravity|skill> [--json]   # what to install, and where
 bellhop integration export <claude|pi|skill> --to DIR   # copy the Pi extension, Claude's MCP config or the skill to DIR
 bellhop codex [CODEX ARGUMENTS...]                  # start codex so that bellhop can reach the session
 bellhop doctor [--prune] [--json]

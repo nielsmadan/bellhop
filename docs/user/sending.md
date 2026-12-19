@@ -44,7 +44,7 @@ target resolution, not the harness's delivery behavior; Claude's messaging frame
 | `--urgency` | What happens |
 |---|---|
 | `idle` (default) | delivered when the receiver's current turn ends; at once when it is idle |
-| `now` | pushed at once, into a running turn too (Codex steers the turn; Claude and Pi take it at their next step); a route that cannot interrupt delivers it as `idle` and the receipt says `degraded from now` |
+| `now` | pushed at once, into a running turn too (Codex steers the turn; Claude, Pi and Antigravity take it at their next step); a route that cannot interrupt delivers it as `idle` and the receipt says `degraded from now` |
 | `hold` | never pushed; kept until the receiver runs `bellhop inbox` |
 
 Messages of one urgency to one receiver are delivered in the order they were sent. A `now` does
@@ -85,7 +85,7 @@ bellhop inbox --peek   # shows them and leaves them
 | `pending` | stored, not pushed yet |
 | `sending` | a push is in flight |
 | `sent` | the route took it, or the outcome is unknown (`detail` says which); never pushed again. bellhop keeps checking for `confirmed` while the receiver works and for 10 minutes after; `bellhop status` checks again when asked |
-| `confirmed` | it appeared in the receiver's own transcript |
+| `confirmed` | it appeared in the receiver's own transcript; never for Antigravity, whose messages stay `sent` |
 | `read` | a `hold` taken by `bellhop inbox` |
 | `failed` | not delivered; `detail` says why |
 

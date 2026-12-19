@@ -69,6 +69,7 @@ CALLER = {
     "CODEX_THREAD_ID": "caller-thread",
     "PI_CODING_AGENT_DIR": "/caller/pi",
     "PI_SESSION_ID": "caller-pi",
+    "ANTIGRAVITY_CONVERSATION_ID": "caller-agy",
     "ANTHROPIC_API_KEY": "sk-1",
     "OPENAI_API_KEY": "sk-2",
     "GH_TOKEN": "gh-1",
@@ -510,3 +511,14 @@ def test_tmux_on_path_wins_over_the_system_locations(
     monkeypatch.setattr("bellhop.tmux.SYSTEM_TMUX", (str(system),))
 
     assert tmux_executable({"PATH": str(on_path.parent)}) == str(on_path)
+
+
+def test_a_start_bellhop_cannot_make_fails() -> None:
+    binding = starting(harness="antigravity")
+
+    progress = check_start(binding, look(sessions=[]), NOW)
+
+    assert (progress.state, progress.binding.detail) == (
+        "failed",
+        f"{START_FAILED}: bellhop cannot start antigravity sessions",
+    )
