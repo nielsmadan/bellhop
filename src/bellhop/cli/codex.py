@@ -20,7 +20,6 @@ PROGRAM = "codex"
 INTERACTIVE = frozenset({"resume", "fork"})
 SUBCOMMANDS = frozenset(
     {
-        "agents",
         "exec",
         "e",
         "review",
@@ -50,9 +49,11 @@ SUBCOMMANDS = frozenset(
         "help",
     }
 )
-SERVER_OPTIONS = frozenset({"-c", "--config", "--enable", "--disable"})
-VALUE_OPTIONS = SERVER_OPTIONS | {
+SERVER_VALUE_OPTIONS = frozenset({"-c", "--config", "--enable", "--disable"})
+SERVER_OPTIONS = SERVER_VALUE_OPTIONS | {"--strict-config"}
+VALUE_OPTIONS = SERVER_VALUE_OPTIONS | {
     "--remote-auth-token-env",
+    "--env",
     "-i",
     "--image",
     "-m",
@@ -97,7 +98,18 @@ SERVER_FLAGS = {
 }
 UNSUPPORTED = frozenset({"--add-dir"})
 OWN_SERVER = frozenset(
-    {"-h", "--help", "-V", "--version", "--remote", "--no-daemon", "--oss", "-p", "--profile"}
+    {
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "--remote",
+        "--no-daemon",
+        "--oss",
+        "-p",
+        "--profile",
+        "--cloud",
+    }
 )
 SHORT = 2
 
