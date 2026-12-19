@@ -2,6 +2,12 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.4.0 - 2026-12-19
+
+### Features
+
+- Send to an exact session id (#9)
+
 ## 0.3.0 - 2026-12-15
 
 ### Features
