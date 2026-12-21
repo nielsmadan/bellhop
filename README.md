@@ -58,8 +58,9 @@ show refreshed bindings without saving them, writing Bellhop state or trace file
 drainer. `sessions --no-probe` still controls whether the JSON listing checks routes.
 
 A launched agent inherits only an allowlist of the caller's environment (home, user, `PATH`,
-shell, locale, `TMPDIR`, the SOPS and bellhop location variables), plus `TERM` and the agent's
-configured `env`; tokens and harness variables are dropped ([details](docs/user/agents.md#what-bellhop-runs)).
+shell, locale, `TMPDIR`, the SOPS and bellhop location variables), plus `TERM`, the agent's
+configured `env`, and, where supported, the new tmux pane's `TMUX` and `TMUX_PANE`; tokens and harness variables
+are dropped ([details](docs/user/agents.md#what-bellhop-runs)).
 
 ## Documentation
 
