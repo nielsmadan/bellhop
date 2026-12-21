@@ -78,15 +78,15 @@ def supports_pane_env(python: str) -> bool:
         result = subprocess.run(
             scrubbed({}, [ENV_PROGRAM], python=python, pane_env=True),
             env=synthetic,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             check=False,
             timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0 and set(result.stdout.splitlines()) == {
-        f"{name}={value}" for name, value in synthetic.items()
+        f"{name}={value}".encode() for name, value in synthetic.items()
     }
 
 

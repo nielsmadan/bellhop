@@ -148,6 +148,20 @@ def test_the_installed_env_supports_pane_substitution() -> None:
         pytest.skip("installed env lacks pane substitution")
 
 
+def test_probe_with_non_text_diagnostic_uses_clean_fallback(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    python.write_bytes(b"#!/bin/sh\nprintf '\\377' >&2\nexit 1\n")
+    python.chmod(0o755)
+    supported = supports_pane_env(str(python))
+    assert supported is False
+    assert scrubbed(
+        {"TMUX": "configured", "TMUX_PANE": "configured", "KEPT": "ok"},
+        ["/bin/agent", "$(literal)"],
+        python=str(python),
+        pane_env=supported,
+    ) == ["/usr/bin/env", "-i", "KEPT=ok", "/bin/agent", "$(literal)"]
+
+
 def test_probe_falls_back_when_the_python_path_contains_an_equals_sign(tmp_path: Path) -> None:
     directory = tmp_path / "python=location"
     directory.mkdir()
