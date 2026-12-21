@@ -2,6 +2,7 @@ import fcntl
 import os
 import secrets
 import sqlite3
+import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -36,6 +37,8 @@ STARTUP = timedelta(seconds=90)
 STALE_START = STARTUP + timedelta(seconds=30)
 START_FAILED = "start failed"
 ENV_PROGRAM = "/usr/bin/env"
+PANE_NAMES = frozenset({"TMUX", "TMUX_PANE"})
+PANE_SPLIT = "TMUX=${TMUX} TMUX_PANE=${TMUX_PANE}"
 TERM = "tmux-256color"
 DEFAULT_SERVER = ("codex", "app-server")
 CLAUDE_MCP = ("_integrations", "claude", "bellhop-mcp.json")
@@ -64,13 +67,34 @@ def child_env(caller: Mapping[str, str], agent: AgentConfig) -> dict[str, str]:
     return passed(caller) | {"TERM": TERM} | dict(agent.env)
 
 
-def scrubbed(env: Mapping[str, str], argv: Sequence[str]) -> list[str]:
+def supports_pane_env() -> bool:
+    synthetic = {"TMUX": "socket with spaces,$();'\\,1,0", "TMUX_PANE": "%7"}
+    try:
+        result = subprocess.run(
+            scrubbed({}, [ENV_PROGRAM], pane_env=True),
+            env=synthetic,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and set(result.stdout.splitlines()) == {
+        f"{name}={value}".encode() for name, value in synthetic.items()
+    }
+
+
+def scrubbed(env: Mapping[str, str], argv: Sequence[str], *, pane_env: bool) -> list[str]:
     bad = [name for name in env if not VARIABLE.fullmatch(name)]
     if bad:
         raise BellhopError(f"'{bad[0]}' is not an environment variable name", code=INVALID_CONFIG)
     if not argv or "=" in argv[0]:
         raise BellhopError("an agent's command must start with a program path", code=INVALID_CONFIG)
-    return [ENV_PROGRAM, "-i", *(f"{name}={env[name]}" for name in sorted(env)), *argv]
+    clean = [*(f"{name}={env[name]}" for name in sorted(env) if name not in PANE_NAMES), *argv]
+    if not pane_env:
+        return [ENV_PROGRAM, "-i", *clean]
+    return [ENV_PROGRAM, "-i", "-S", PANE_SPLIT, *clean]
 
 
 def claude_mcp_config() -> Path:
@@ -213,7 +237,7 @@ def begin(
             python=setup.python,
             new_id=setup.new_id,
         )
-        argv = scrubbed(child_env(setup.env, agent), start.argv)
+        argv = scrubbed(child_env(setup.env, agent), start.argv, pane_env=supports_pane_env())
         name = tmux.free_name(agent.name)
     except BellhopError as error:
         raise CannotLaunch(str(error), code=error.code) from error

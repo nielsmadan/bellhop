@@ -150,9 +150,11 @@ def test_a_wake_starts_a_stopped_agent_in_its_own_tmux_session_and_returns_at_on
     check_golden("send-wake", payload)
 
 
+@pytest.mark.parametrize("pane_env", [True, False])
 def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
-    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch, pane_env: bool
 ) -> None:
+    monkeypatch.setattr("bellhop.launch.supports_pane_env", lambda: pane_env)
     own = ("HOME", "PATH", "XDG_", "BELLHOP_", "FAKE_")
     for name in [name for name in os.environ if not name.startswith(own)]:
         monkeypatch.delenv(name)
@@ -162,7 +164,8 @@ def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
     agents.run("send", "enki", "hi", "--wake")
 
     argv = fake_tmux.argv("enki")
-    names = {arg.split("=", 1)[0] for arg in argv[2 : argv.index("/opt/fleet/claude")]}
+    start = 4 if pane_env else 2
+    names = {arg.split("=", 1)[0] for arg in argv[start : argv.index("/opt/fleet/claude")]}
     assert argv[:2] == ["/usr/bin/env", "-i"]
     assert names == {
         "HOME",
@@ -181,6 +184,18 @@ def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
     assert "CLAUDE_CONFIG_DIR=/fleet/cc" in argv
     secrets = set(CALLER_SECRETS) - {"LANG", "LC_CTYPE", "TMPDIR"}
     assert secrets.isdisjoint(fake_tmux.client_env())
+
+
+def test_wake_without_env_split_still_starts_cleanly(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bellhop.launch.supports_pane_env", lambda: False)
+    code, payload = agents.run("send", "enki", "hi", "--wake", "--from", "x")
+    argv = fake_tmux.argv("enki")
+    assert (code, payload_message(payload)["route"]) == (0, "launch")
+    assert argv[:2] == ["/usr/bin/env", "-i"]
+    assert argv[2].startswith("BELLHOP_")
+    assert argv[argv.index("/opt/fleet/claude") + 1] == "--session-id"
 
 
 def test_a_live_agent_is_not_started_again(
@@ -494,7 +509,7 @@ def test_a_codex_wake_runs_the_session_wrapper_and_records_its_app_server(
     _, payload = agents.run("send", "nanna", "hi", "--wake", "--from", "x")
 
     argv = fake_tmux.argv("nanna")
-    wrapper = argv.index(sys.executable)
+    wrapper = argv.index("_codex_session") - 4
     conn = connect(agents.tmp / "state-home" / "bellhop" / "bellhop.sqlite")
     binding = get_binding(conn, "nanna")
     conn.close()

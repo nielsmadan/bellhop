@@ -50,9 +50,10 @@ reports the failure.
 ## What bellhop runs
 
 bellhop starts the agent in a new detached tmux session on the configured server, named after
-the agent (`enki`, or `enki-2` … `enki-9` when that name is taken), in `cwd`. It never runs a
-shell: tmux gets the argv `/usr/bin/env -i NAME=value … <command> <appended arguments>`, so the
-agent's environment is exactly:
+the agent (`enki`, or `enki-2` … `enki-9` when that name is taken), in `cwd`. It uses
+`/usr/bin/env -i` to pass the agent's environment and arguments literally, without evaluating
+them. The agent's
+environment is exactly:
 
 - `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_*`, `TMPDIR`, `SOPS_SECRETS` and
   `SOPS_AGE_KEY_FILE` from the caller;
@@ -60,9 +61,14 @@ agent's environment is exactly:
   `XDG_CACHE_HOME`, `BELLHOP_RUNTIME_DIR`, `BELLHOP_HOOKLINESINKER`), so the agent's bellhop and
   hooks use the same store;
 - `TERM=tmux-256color`;
-- the agent's `env`.
+- the agent's `env`, except `TMUX` and `TMUX_PANE`;
+- the new pane's `TMUX` and `TMUX_PANE`; either is an empty string when missing in the pane.
 
-Nothing else reaches it: not the tmux server's environment, not the caller's `CLAUDE*`, `CODEX*`
+When `/usr/bin/env` lacks the necessary `-S` substitution, bellhop keeps the clean launch but
+omits both pane identity variables. It checks substitution with a synthetic environment before
+launch. Configured values for these names are ignored in both cases.
+
+Nothing else reaches it: not the rest of the tmux server's environment, not the caller's `CLAUDE*`, `CODEX*`
 or `PI_*` variables, messaging sockets or tokens, and no API key. Credentials come from the
 wrapper (for example through `sops exec-env`), never from `env`: the `NAME=value` pairs are
 arguments of `/usr/bin/env`, and tmux keeps them as the pane's start command for as long as the
