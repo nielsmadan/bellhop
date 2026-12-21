@@ -154,7 +154,7 @@ def test_a_wake_starts_a_stopped_agent_in_its_own_tmux_session_and_returns_at_on
 def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
     agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch, pane_env: bool
 ) -> None:
-    monkeypatch.setattr("bellhop.launch.supports_pane_env", lambda python: pane_env)
+    monkeypatch.setattr("bellhop.launch.supports_pane_env", lambda: pane_env)
     own = ("HOME", "PATH", "XDG_", "BELLHOP_", "FAKE_")
     for name in [name for name in os.environ if not name.startswith(own)]:
         monkeypatch.delenv(name)
@@ -164,7 +164,7 @@ def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
     agents.run("send", "enki", "hi", "--wake")
 
     argv = fake_tmux.argv("enki")
-    start = 9 if pane_env else 2
+    start = 4 if pane_env else 2
     names = {arg.split("=", 1)[0] for arg in argv[start : argv.index("/opt/fleet/claude")]}
     assert argv[:2] == ["/usr/bin/env", "-i"]
     assert names == {
@@ -189,7 +189,7 @@ def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
 def test_wake_without_env_split_still_starts_cleanly(
     agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("bellhop.launch.supports_pane_env", lambda python: False)
+    monkeypatch.setattr("bellhop.launch.supports_pane_env", lambda: False)
     code, payload = agents.run("send", "enki", "hi", "--wake", "--from", "x")
     argv = fake_tmux.argv("enki")
     assert (code, payload_message(payload)["route"]) == (0, "launch")

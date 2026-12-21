@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -117,12 +118,31 @@ def test_the_child_runs_under_env_minus_i_so_no_shell_or_server_environment_appl
     argv = scrubbed(
         {"B": "two words", "A": "$(touch x)"},
         ["/opt/a b", "'quoted' ; rm -rf ~"],
-        python=sys.executable,
         pane_env=True,
     )
 
-    assert argv[:3] == ["/usr/bin/env", "-i", "-S"]
-    assert argv[-4:] == ["A=$(touch x)", "B=two words", "/opt/a b", "'quoted' ; rm -rf ~"]
+    assert argv == [
+        "/usr/bin/env",
+        "-i",
+        "-S",
+        "TMUX=${TMUX} TMUX_PANE=${TMUX_PANE}",
+        "A=$(touch x)",
+        "B=two words",
+        "/opt/a b",
+        "'quoted' ; rm -rf ~",
+    ]
+
+
+def env_split_available() -> bool:
+    result = subprocess.run(
+        ["/usr/bin/env", "-i", "-S", "X=${X}", "/usr/bin/env"],
+        env={"X": "a b"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+        timeout=5,
+    )
+    return result.returncode == 0 and result.stdout == b"X=a b\n"
 
 
 def test_unsupported_env_uses_the_original_clean_launch(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -130,48 +150,36 @@ def test_unsupported_env_uses_the_original_clean_launch(monkeypatch: pytest.Monk
         "bellhop.launch.subprocess.run",
         lambda *args, **kwargs: subprocess.CompletedProcess(args, 1, "", "unsupported"),
     )
-    supported = supports_pane_env(sys.executable)
+    supported = supports_pane_env()
     assert supported is False
     assert scrubbed(
         {"TMUX": "configured", "TMUX_PANE": "configured", "KEPT": "ok"},
         ["/bin/agent", "$(literal)"],
-        python=sys.executable,
         pane_env=supported,
     ) == ["/usr/bin/env", "-i", "KEPT=ok", "/bin/agent", "$(literal)"]
 
 
 def test_the_installed_env_supports_pane_substitution() -> None:
-    supported = supports_pane_env(sys.executable)
-    if os.environ.get("GITHUB_ACTIONS") == "true":
-        assert supported
-    if not supported:
+    if not env_split_available() and os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("installed env lacks pane substitution")
+    assert supports_pane_env()
 
 
-def test_probe_with_non_text_diagnostic_uses_clean_fallback(tmp_path: Path) -> None:
-    python = tmp_path / "python"
-    python.write_bytes(b"#!/bin/sh\nprintf '\\377' >&2\nexit 1\n")
-    python.chmod(0o755)
-    supported = supports_pane_env(str(python))
+def test_probe_with_non_text_diagnostic_uses_clean_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_env = tmp_path / "env"
+    fake_env.write_bytes(b"#!/bin/sh\nprintf '\\377' >&2\nexit 1\n")
+    fake_env.chmod(0o755)
+    with monkeypatch.context() as patch:
+        patch.setattr("bellhop.launch.ENV_PROGRAM", str(fake_env))
+        supported = supports_pane_env()
     assert supported is False
     assert scrubbed(
         {"TMUX": "configured", "TMUX_PANE": "configured", "KEPT": "ok"},
         ["/bin/agent", "$(literal)"],
-        python=str(python),
         pane_env=supported,
     ) == ["/usr/bin/env", "-i", "KEPT=ok", "/bin/agent", "$(literal)"]
-
-
-def test_probe_falls_back_when_the_python_path_contains_an_equals_sign(tmp_path: Path) -> None:
-    directory = tmp_path / "python=location"
-    directory.mkdir()
-    python = directory / "python"
-    python.symlink_to(sys.executable)
-    assert (
-        subprocess.run([str(python), "-I", "-S", "-c", "pass"], check=False, timeout=5).returncode
-        == 0
-    )
-    assert supports_pane_env(str(python)) is False
 
 
 @pytest.mark.parametrize(
@@ -186,7 +194,7 @@ def test_probe_falls_back_when_the_python_path_contains_an_equals_sign(tmp_path:
     ],
 )
 def test_pane_identity_is_taken_only_from_the_new_pane(pane: dict[str, str]) -> None:
-    if not supports_pane_env(sys.executable):
+    if not env_split_available():
         pytest.skip("installed env lacks pane substitution")
     code = "import json,os,sys; print(json.dumps([dict(os.environ),sys.argv[1:]]))"
     env = {
@@ -198,7 +206,7 @@ def test_pane_identity_is_taken_only_from_the_new_pane(pane: dict[str, str]) -> 
     }
     args = [sys.executable, "-I", "-S", "-c", code, "$(literal)", "two words", "semi;"]
     result = subprocess.run(
-        scrubbed(env, args, python=sys.executable, pane_env=True),
+        scrubbed(env, args, pane_env=True),
         env=pane | {"UNWANTED": "sentinel", "ENV": "bad"},
         text=True,
         capture_output=True,
@@ -207,13 +215,13 @@ def test_pane_identity_is_taken_only_from_the_new_pane(pane: dict[str, str]) -> 
     )
     child, argv = json.loads(result.stdout)
     expected = {"PATH": "/bin", "KEPT": "a b", "ENV": "configured"} | {
-        k: v for k, v in pane.items() if v
+        k: pane.get(k, "") for k in ("TMUX", "TMUX_PANE")
     }
     assert {k: child[k] for k in expected} == expected
-    assert {k for k in ("TMUX", "TMUX_PANE", "UNWANTED") if k in child} == set(pane) & set(expected)
+    assert {k for k in ("TMUX", "TMUX_PANE", "UNWANTED") if k in child} == {"TMUX", "TMUX_PANE"}
     assert argv == ["$(literal)", "two words", "semi;"]
     raw = subprocess.run(
-        scrubbed(env, ["/usr/bin/env"], python=sys.executable, pane_env=True),
+        scrubbed(env, ["/usr/bin/env"], pane_env=True),
         env=pane | {"UNWANTED": "sentinel", "ENV": "bad"},
         text=True,
         capture_output=True,
@@ -223,8 +231,32 @@ def test_pane_identity_is_taken_only_from_the_new_pane(pane: dict[str, str]) -> 
     assert dict(line.split("=", 1) for line in raw.stdout.splitlines()) == expected
 
 
+@pytest.mark.parametrize("disposition", [signal.SIG_DFL, signal.SIG_IGN])
+def test_pane_launch_preserves_inherited_sigpipe(disposition: signal.Handlers) -> None:
+    if not env_split_available():
+        pytest.skip("installed env lacks pane substitution")
+    command = ["/bin/sh", "-c", 'kill -s PIPE "$$"; printf survived']
+
+    def run(pane_env: bool) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            scrubbed({}, command, pane_env=pane_env),
+            env={"TMUX": "synthetic,1,0", "TMUX_PANE": "%7"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5,
+            restore_signals=False,
+            preexec_fn=lambda: signal.signal(signal.SIGPIPE, disposition),
+        )
+
+    original, pane = run(False), run(True)
+    expected = (-signal.SIGPIPE, b"") if disposition == signal.SIG_DFL else (0, b"survived")
+    assert (original.returncode, original.stdout) == expected
+    assert (pane.returncode, pane.stdout) == expected
+
+
 def test_pane_identity_comes_from_a_disposable_tmux_server(tmp_path: Path, short_tmp: Path) -> None:
-    if not supports_pane_env(sys.executable):
+    if not env_split_available():
         pytest.skip("installed env lacks pane substitution")
     tmux = shutil.which("tmux", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
     if tmux is None:
@@ -239,7 +271,6 @@ def test_pane_identity_comes_from_a_disposable_tmux_server(tmp_path: Path, short
     argv = scrubbed(
         {"TMUX": "configured", "TMUX_PANE": "configured"},
         [sys.executable, "-I", "-S", "-c", code, str(output)],
-        python=sys.executable,
         pane_env=True,
     )
     base = [tmux, "-S", str(socket), "-f", "/dev/null"]
@@ -276,7 +307,7 @@ def test_pane_identity_comes_from_a_disposable_tmux_server(tmp_path: Path, short
 
 def test_a_command_that_starts_with_an_assignment_is_refused() -> None:
     with pytest.raises(BellhopError) as raised:
-        scrubbed({}, ["X=1", "/bin/claude"], python=sys.executable, pane_env=True)
+        scrubbed({}, ["X=1", "/bin/claude"], pane_env=True)
 
     assert raised.value.code == INVALID_CONFIG
 

@@ -50,9 +50,9 @@ reports the failure.
 ## What bellhop runs
 
 bellhop starts the agent in a new detached tmux session on the configured server, named after
-the agent (`enki`, or `enki-2` … `enki-9` when that name is taken), in `cwd`. An isolated Python
-bootstrap runs after `/usr/bin/env -i` has retained only the new pane's `TMUX` and `TMUX_PANE`.
-It passes the agent's environment and arguments literally, without evaluating them. The agent's
+the agent (`enki`, or `enki-2` … `enki-9` when that name is taken), in `cwd`. It uses
+`/usr/bin/env -i` to pass the agent's environment and arguments literally, without evaluating
+them. The agent's
 environment is exactly:
 
 - `HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_*`, `TMPDIR`, `SOPS_SECRETS` and
@@ -62,11 +62,11 @@ environment is exactly:
   hooks use the same store;
 - `TERM=tmux-256color`;
 - the agent's `env`, except `TMUX` and `TMUX_PANE`;
-- the new pane's nonempty `TMUX` and `TMUX_PANE`, independently omitted when empty or missing.
+- the new pane's `TMUX` and `TMUX_PANE`; either is an empty string when missing in the pane.
 
-When `/usr/bin/env` lacks the necessary `-S` substitution or the isolated Python bootstrap cannot
-run, bellhop keeps the clean launch but omits both pane identity variables. It checks the complete
-bootstrap with a synthetic environment before launch.
+When `/usr/bin/env` lacks the necessary `-S` substitution, bellhop keeps the clean launch but
+omits both pane identity variables. It checks substitution with a synthetic environment before
+launch. Configured values for these names are ignored in both cases.
 
 Nothing else reaches it: not the rest of the tmux server's environment, not the caller's `CLAUDE*`, `CODEX*`
 or `PI_*` variables, messaging sockets or tokens, and no API key. Credentials come from the

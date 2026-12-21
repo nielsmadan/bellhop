@@ -39,11 +39,6 @@ START_FAILED = "start failed"
 ENV_PROGRAM = "/usr/bin/env"
 PANE_NAMES = frozenset({"TMUX", "TMUX_PANE"})
 PANE_SPLIT = "TMUX=${TMUX} TMUX_PANE=${TMUX_PANE}"
-PANE_BOOTSTRAP = (
-    "import os,sys; "
-    "pairs=[name+'='+os.environ[name] for name in ('TMUX','TMUX_PANE') if os.environ.get(name)]; "
-    "os.execv('/usr/bin/env',['/usr/bin/env','-i',*pairs,*sys.argv[1:]])"
-)
 TERM = "tmux-256color"
 DEFAULT_SERVER = ("codex", "app-server")
 CLAUDE_MCP = ("_integrations", "claude", "bellhop-mcp.json")
@@ -72,11 +67,11 @@ def child_env(caller: Mapping[str, str], agent: AgentConfig) -> dict[str, str]:
     return passed(caller) | {"TERM": TERM} | dict(agent.env)
 
 
-def supports_pane_env(python: str) -> bool:
-    synthetic = {"TMUX": "socket with spaces,1,0", "TMUX_PANE": "%7"}
+def supports_pane_env() -> bool:
+    synthetic = {"TMUX": "socket with spaces,$();'\\,1,0", "TMUX_PANE": "%7"}
     try:
         result = subprocess.run(
-            scrubbed({}, [ENV_PROGRAM], python=python, pane_env=True),
+            scrubbed({}, [ENV_PROGRAM], pane_env=True),
             env=synthetic,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -90,9 +85,7 @@ def supports_pane_env(python: str) -> bool:
     }
 
 
-def scrubbed(
-    env: Mapping[str, str], argv: Sequence[str], *, python: str, pane_env: bool
-) -> list[str]:
+def scrubbed(env: Mapping[str, str], argv: Sequence[str], *, pane_env: bool) -> list[str]:
     bad = [name for name in env if not VARIABLE.fullmatch(name)]
     if bad:
         raise BellhopError(f"'{bad[0]}' is not an environment variable name", code=INVALID_CONFIG)
@@ -101,7 +94,7 @@ def scrubbed(
     clean = [*(f"{name}={env[name]}" for name in sorted(env) if name not in PANE_NAMES), *argv]
     if not pane_env:
         return [ENV_PROGRAM, "-i", *clean]
-    return [ENV_PROGRAM, "-i", "-S", PANE_SPLIT, python, "-I", "-S", "-c", PANE_BOOTSTRAP, *clean]
+    return [ENV_PROGRAM, "-i", "-S", PANE_SPLIT, *clean]
 
 
 def claude_mcp_config() -> Path:
@@ -244,12 +237,7 @@ def begin(
             python=setup.python,
             new_id=setup.new_id,
         )
-        argv = scrubbed(
-            child_env(setup.env, agent),
-            start.argv,
-            python=setup.python,
-            pane_env=os.path.isabs(setup.python) and supports_pane_env(setup.python),
-        )
+        argv = scrubbed(child_env(setup.env, agent), start.argv, pane_env=supports_pane_env())
         name = tmux.free_name(agent.name)
     except BellhopError as error:
         raise CannotLaunch(str(error), code=error.code) from error

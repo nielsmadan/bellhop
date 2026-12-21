@@ -35,7 +35,7 @@ together, a drainer that changes, and agents that stop at a screen bellhop must 
    `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TMPDIR`, `TERM`, `TMUX_TMPDIR`), so a server it
    starts holds none of the caller's session, key or bellhop variables.
 
-   The launch now also passes the new pane's nonempty `TMUX` and `TMUX_PANE` to the child;
+   The launch now also passes the new pane's `TMUX` and `TMUX_PANE` to the child when supported;
    see [the current launch contract](../user/agents.md#what-bellhop-runs).
 
 ## Consequences
