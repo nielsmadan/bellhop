@@ -2,6 +2,17 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.5.0 - 2026-12-22
+
+### Features
+
+- Reach antigravity sessions
+
+### Fixes
+
+- Update bellhop codex for newer codex cli options
+- Preserve new tmux pane identity (#11)
+
 ## 0.4.0 - 2026-12-19
 
 ### Features
