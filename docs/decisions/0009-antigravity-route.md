@@ -39,7 +39,10 @@ A push that could not be written waits (`busy`); an HTTP 4xx answer fails the me
 (`rejected`); a 5xx answer waits; a timeout or a connection lost after the write leaves it `sent`
 (`unknown`), because the server may have taken it.
 
-There is no transcript reader, so an Antigravity message stays `sent` and is never `delivered`.
+In 0.5.0 a successful push stayed `sent`. Bellhop can now mark a session-targeted message
+`confirmed` when the original process generation matches and its root transcript records the
+exact envelope as explicit user input after the pre-push checkpoint. This does not establish
+foreground selection or task completion. See [Receipts](../user/sending.md#receipts).
 
 An `antigravity` agent cannot be configured or launched; `whoami` names the session from
 `ANTIGRAVITY_CONVERSATION_ID`.

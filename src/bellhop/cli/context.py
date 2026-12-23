@@ -86,6 +86,12 @@ class Context:
             return self._listing.pending.get((kind, target), 0)
         return pending_count(self.conn, kind, target)
 
+    def fresh_session(self, session_id: str, budget: float) -> Session | None:
+        binary = find_binary(self.env, configured_path=lambda: self.config.hooklinesinker_path)
+        observed = list_sessions(self.env, binary=binary, budget=budget)
+        matches = [session for session in observed.sessions if session.session_id == session_id]
+        return matches[0] if not observed.warnings and len(matches) == 1 else None
+
     @property
     def sessions(self) -> SessionList:
         if self._sessions is None:

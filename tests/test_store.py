@@ -17,8 +17,12 @@ from pathlib import Path
 import pytest
 
 from bellhop import store
+from bellhop.delivery import Channel, confirm_if_seen, push
+from bellhop.envelope import render
 from bellhop.errors import BellhopError
-from bellhop.models import Binding, PushResult
+from bellhop.jsonout import message_object
+from bellhop.models import Binding, ProcessGeneration, PushResult
+from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
     AWAITING_SQL,
@@ -27,6 +31,7 @@ from bellhop.store import (
     SWEEP_SQL,
     V1,
     V2,
+    V3,
     Push,
     abandon_starts,
     awaiting_confirmation,
@@ -59,7 +64,15 @@ from bellhop.store import (
     take_inbox,
 )
 from bellhop.store import connect as open_connection
-from conftest import NOW, make_message, snapshot_files
+from bellhop.transcripts import PlainTranscripts
+from conftest import (
+    ANTIGRAVITY_SESSION,
+    NOW,
+    append_native_input,
+    make_message,
+    native_session,
+    snapshot_files,
+)
 
 OPENED: list[sqlite3.Connection] = []
 
@@ -100,8 +113,29 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "bellhop.sqlite"
     connect(path).execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
 
-    with pytest.raises(BellhopError, match="has schema version 99; this bellhop reads up to 3"):
+    with pytest.raises(
+        BellhopError, match=f"has schema version 99; this bellhop reads up to {SCHEMA_VERSION}"
+    ):
         connect(path)
+
+
+def test_generation_is_durable_before_transport_and_cannot_change_on_retry(tmp_path: Path) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    conn = connect(path)
+    message = insert_message(conn, make_message(1, harness="antigravity"))
+    pin = ProcessGeneration(73, "2026-12-23T00:01:02.000000001Z")
+    sending = Push("s1", "antigravity-language-server", 30, tmp_path / "log", pin)
+    assert claim(conn, message.id, sending, NOW)
+    observed = store.get_message(connect(path), message.id)
+    assert observed.state == "sending"
+    assert message_object(observed)["target"]["process_generation"] == {  # type: ignore[index]
+        "pid": 73,
+        "started_at": "2026-12-23T00:01:02.000000001Z",
+    }
+    record_outcome(conn, message.id, PushResult("busy", "unwritten"), NOW)
+    assert not claim(conn, message.id, replace(sending, generation=replace(pin, pid=80)), NOW)
+    assert store.get_message(conn, message.id).generation == pin
+    assert claim(conn, message.id, sending, NOW)
 
 
 def test_two_processes_creating_the_store_at_once_both_succeed(tmp_path: Path) -> None:
@@ -578,6 +612,81 @@ def test_a_version_2_store_gains_the_transcript_column(tmp_path: Path) -> None:
 
     assert schema_version(conn) == SCHEMA_VERSION
     assert get_messages(conn, [stored.id])[0].transcript == Path("/t/s1.jsonl")
+
+
+@pytest.mark.parametrize(
+    ("state", "prior_busy"),
+    [
+        ("pending", False),
+        ("pending", True),
+        ("sent", False),
+        ("confirmed", False),
+        ("failed", False),
+        ("read", False),
+    ],
+    ids=["never-attempted", "previously-attempted", "sent", "confirmed", "failed", "read"],
+)
+def test_v3_migration_preserves_history_without_inventing_a_receipt(
+    tmp_path: Path, native_transcript: Path, state: str, prior_busy: bool
+) -> None:
+    path = tmp_path / "legacy.sqlite"
+    session = native_session(native_transcript)
+    message = make_message(1, target=ANTIGRAVITY_SESSION, harness="antigravity")
+    stamp = store.iso(NOW)
+    with closing(sqlite3.connect(path, isolation_level=None)) as old:
+        old.row_factory = sqlite3.Row
+        for statement in (*V1, *V2, *V3):
+            old.execute(statement)
+        old.execute("INSERT INTO meta VALUES ('schema_version', '3')")
+        old.execute(
+            """INSERT INTO messages (id, target_kind, target, session_id, harness, sender,
+            body, urgency, state, created_at, sent_at, confirmed_at, finished_at, route,
+            transcript, transcript_offset, detail) VALUES (?, 'session', ?, ?, 'antigravity', ?, ?,
+            'idle', ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                message.id,
+                session.session_id,
+                session.session_id,
+                message.sender,
+                message.body,
+                state,
+                stamp,
+                stamp if state in ("sent", "confirmed") else None,
+                stamp if state == "confirmed" else None,
+                stamp if state in ("confirmed", "read", "failed") else None,
+                "antigravity-language-server"
+                if prior_busy or state in ("sent", "confirmed")
+                else None,
+                str(native_transcript) if state in ("sent", "confirmed") else None,
+                0 if state in ("sent", "confirmed") else None,
+                "SendUserCascadeMessage answered HTTP 503" if prior_busy else None,
+            ),
+        )
+        before = dict(old.execute("SELECT * FROM messages").fetchone())
+
+    conn = connect(path)
+    row = conn.execute("SELECT * FROM messages").fetchone()
+    assert {column: row[column] for column in before} == before
+    assert schema_version(conn) == SCHEMA_VERSION
+    assert all(
+        row[field] is None
+        for field in ("target_pid", "target_started_at", "transcript_prefix", "envelope_waiting")
+    )
+    migrated = store.get_message(conn, message.id)
+    envelope = render(message.id, message.sender, message.body, 0)
+    append_native_input(native_transcript, envelope)
+    assert confirm_if_seen(conn, migrated, session, PlainTranscripts(), NOW) == migrated
+    if state == "pending":
+        route = FakeRoute()
+        sent = push(conn, migrated, session, Channel(route), NOW, interrupt=False)
+        if prior_busy:
+            append_native_input(native_transcript, envelope)
+            assert confirm_if_seen(conn, sent, session, None, NOW).state != "confirmed"
+            return
+        assert (sent.state, sent.generation) == ("sent", session.generation)
+        assert confirm_if_seen(conn, sent, session, None, NOW).state == "sent"
+        append_native_input(native_transcript, route.pushes[0][1])
+        assert confirm_if_seen(conn, sent, session, None, NOW).state == "confirmed"
 
 
 STARTING = Binding(

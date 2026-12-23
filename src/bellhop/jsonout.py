@@ -56,6 +56,17 @@ def message_object(message: Message) -> dict[str, object]:
             "agent": message.target if is_agent else None,
             "session_id": message.session_id if is_agent else message.target,
             "harness": message.harness,
+            **(
+                {
+                    "process_generation": (
+                        {"pid": message.generation.pid, "started_at": message.generation.started_at}
+                        if message.generation
+                        else None
+                    )
+                }
+                if message.harness == "antigravity" and not is_agent
+                else {}
+            ),
             "title": message.title,
         },
     }

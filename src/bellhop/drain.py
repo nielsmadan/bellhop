@@ -29,6 +29,7 @@ from bellhop.store import (
     bindings,
     expire_sessions,
     fail_pending,
+    fail_replaced_retry,
     fail_start,
     finish_start,
     has_work,
@@ -207,7 +208,16 @@ def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view
             deps.trace("fail", target=name, kind=kind, detail=detail, messages=failed)
         return
     message = oldest_pending(deps.conn, kind, name)
-    if session is None or message is None or paced(session, state, view.now):
+    if session is None or message is None:
+        return
+    if (
+        message.generation is not None
+        and session.generation is not None
+        and message.generation != session.generation
+    ):
+        fail_replaced_retry(deps.conn, message, view.now)
+        return
+    if paced(session, state, view.now):
         return
     if route is None or not drainer_may_push(route, session, message.urgency):
         return
