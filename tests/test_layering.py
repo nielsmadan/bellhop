@@ -165,6 +165,7 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "__init__": frozenset({"antigravity", "claude", "codex", "endpoint", "fake", "pi"}),
     },
     "transcripts": {
+        "antigravity": frozenset(),
         "common": frozenset(),
         "pi": frozenset({"common"}),
         "codex": frozenset({"common"}),

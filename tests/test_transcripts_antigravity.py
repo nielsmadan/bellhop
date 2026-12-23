@@ -9,7 +9,10 @@ INPUT = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "con
 
 
 def test_original_input_can_include_native_metadata() -> None:
-    record = {**INPUT, "content": f"{REQUEST}\n<ADDITIONAL_METADATA>\nfixture\n</ADDITIONAL_METADATA>"}
+    record = {
+        **INPUT,
+        "content": f"{REQUEST}\n<ADDITIONAL_METADATA>\nfixture\n</ADDITIONAL_METADATA>",
+    }
     assert recorded_input(record, ENVELOPE)
 
 
