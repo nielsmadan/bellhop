@@ -1,11 +1,32 @@
+import hashlib
+import json
+from pathlib import Path
+
 import pytest
 
 from bellhop.envelope import render
-from bellhop.transcripts.antigravity import recorded_input
+from bellhop.transcripts.antigravity import contains_input, recorded_input
 
 ENVELOPE = render("bh_fixture", "dispatcher", "fixture challenge", 0)
 REQUEST = f"<USER_REQUEST>\n{ENVELOPE}\n</USER_REQUEST>"
 INPUT = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": REQUEST}
+
+
+def test_confirmation_requires_a_complete_new_record_after_the_captured_prefix(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "transcript_full.jsonl"
+    entry = json.dumps(INPUT).encode()
+    prefix = entry + b"\n"
+    digest = hashlib.sha256(prefix).hexdigest()
+    path.write_bytes(prefix)
+    assert not contains_input(path, len(prefix), digest, ENVELOPE)
+    path.write_bytes(prefix + entry)
+    assert not contains_input(path, len(prefix), digest, ENVELOPE)
+    path.write_bytes(prefix + entry + b"\n")
+    assert contains_input(path, len(prefix), digest, ENVELOPE)
+    path.write_bytes(b" " * len(prefix) + entry + b"\n")
+    assert not contains_input(path, len(prefix), digest, ENVELOPE)
 
 
 def test_original_input_can_include_native_metadata() -> None:
