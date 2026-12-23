@@ -17,10 +17,10 @@ import pytest
 from bellhop import store
 from bellhop.delivery import Channel, confirm_if_seen, push
 from bellhop.errors import BellhopError
+from bellhop.models import Message
 from bellhop.routes.fake import FakeRoute
 from conftest import (
     ALPHA,
-    ANTIGRAVITY_SESSION,
     NOW,
     Bell,
     FakeTmux,
@@ -102,10 +102,7 @@ with connect(Path(path)) as conn:
 
 
 @contextmanager
-def waiting_old_tick(old: Historical, path: Path, root: Path, outcome: str) -> Iterator[None]:
-    command = old.argv(
-        OLD_TICK, str(path), ANTIGRAVITY_SESSION, str(root), NOW.isoformat(), outcome
-    )
+def old_at_barrier(command: list[str]) -> Iterator[None]:
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
     ) as child:
@@ -133,18 +130,23 @@ def test_old_drainer_winning_previously_pinned_retry(
     message = make_message(1, harness="antigravity", target=session.session_id)
     route = FakeRoute(outcomes=["busy"])
 
-    def defer(conn: sqlite3.Connection) -> None:
+    def defer(conn: sqlite3.Connection) -> Message:
         stored = store.insert_message(conn, message)
         deferred = push(conn, stored, session, Channel(route), NOW, interrupt=False)
         assert (deferred.state, deferred.generation) == ("pending", session.generation)
+        return deferred
 
-    old = waiting_old_tick(historical[V050], db, native_transcript, outcome)
+    old = old_at_barrier(
+        historical[V050].argv(
+            OLD_TICK, str(db), session.session_id, str(native_transcript), NOW.isoformat(), outcome
+        )
+    )
     if old_first:
         with old, closing(store.connect(db)) as conn:
-            defer(conn)
+            pinned_snapshot = defer(conn)
     else:
         with closing(store.connect(db)) as conn:
-            defer(conn)
+            pinned_snapshot = defer(conn)
             with old:
                 pass
 
@@ -156,12 +158,40 @@ def test_old_drainer_winning_previously_pinned_retry(
             None,
             None,
         )
+        assert current.transcript is None and current.transcript_offset is None
         assert reopened.execute("SELECT count(*) FROM antigravity_receipts").fetchone()[0] == 0
         if outcome == "busy":
-            current = push(reopened, current, session, Channel(route), NOW, interrupt=False)
+            # Even a new drainer holding its pre-legacy read cannot retire or re-pin this row.
+            store.fail_replaced_retry(reopened, pinned_snapshot, NOW)
+            current = push(reopened, pinned_snapshot, session, Channel(route), NOW, interrupt=False)
         append_native_input(native_transcript, route.pushes[0][1])
         assert current.state == "sent" and current.generation is None
         assert confirm_if_seen(reopened, current, session, None, NOW) == current
+
+
+def test_old_claim_losing_to_a_new_claim_leaves_its_evidence_intact(
+    tmp_path: Path, historical: dict[str, Historical], native_transcript: Path
+) -> None:
+    db = tmp_path / store.FILE_NAME
+    session = native_session(native_transcript)
+    with closing(store.connect(db)) as conn:
+        pending = store.insert_message(
+            conn, make_message(1, harness="antigravity", target=session.session_id)
+        )
+        command = historical[V050].argv(
+            "from pathlib import Path\nfrom bellhop.store import connect, oldest_pending, claim, Push\n"
+            "conn = connect(Path(sys.argv[1])); m = oldest_pending(conn, 'session', sys.argv[2])\n"
+            "assert m.state == 'pending'\nprint('open', flush=True); input()\n"
+            "assert not claim(conn, m.id, Push(m.target, 'old', 0, Path('/old')), m.created_at)",
+            str(db),
+            session.session_id,
+        )
+        route = FakeRoute()
+        with old_at_barrier(command):
+            sent = push(conn, pending, session, Channel(route), NOW, interrupt=False)
+        assert store.get_message(conn, pending.id) == sent
+        append_native_input(native_transcript, route.pushes[0][1])
+        assert confirm_if_seen(conn, sent, session, None, NOW).state == "confirmed"
 
 
 def test_binary_rollback_can_send_and_launch_and_old_readers_can_list(
@@ -181,13 +211,24 @@ def test_binary_rollback_can_send_and_launch_and_old_readers_can_list(
         pending = store.insert_message(
             conn, make_message(1, harness="antigravity", target=session.session_id)
         )
+    before = snapshot_files(path.parent)
+    assert bell.run("agents", "--read-only")[0] == 0
+    assert bell.run("sessions", "--read-only", "--no-probe")[0] == 0
+    assert snapshot_files(path.parent) == before
+    with closing(store.connect(path)) as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='antigravity_receipts'"
+        ).fetchall()
         sent = push(conn, pending, session, Channel(FakeRoute()), NOW, interrupt=False)
         assert store.awaiting_confirmation(conn, NOW) == [sent] and store.has_work(conn, NOW)
         old = historical[V050]
         baseline = old.argv(
             "from pathlib import Path\nfrom bellhop.store import connect, get_message, has_work\n"
             "conn = connect(Path(sys.argv[1])); m = get_message(conn,sys.argv[2])\n"
-            "assert m.transcript_offset is m.transcript is None and not has_work(conn,m.sent_at)",
+            "assert m.transcript_offset is m.transcript is None and not has_work(conn, m.sent_at)\n"
+            "stock = connect(Path(sys.argv[1]).with_name('stock.sqlite'))\n"
+            "ddl = \"SELECT sql FROM sqlite_schema WHERE name IN ('messages','bindings') ORDER BY name\"\n"
+            "assert [r[0] for r in conn.execute(ddl)] == [r[0] for r in stock.execute(ddl)]",
             str(path),
             sent.id,
         )
@@ -215,7 +256,13 @@ def test_persisted_v4_store_is_refused_and_never_relabeled(
     path = tmp_path / store.FILE_NAME
     subprocess.run(
         historical[V4_STORE].argv(
-            "from pathlib import Path\nfrom bellhop.store import connect\nconnect(Path(sys.argv[1])).close()",
+            "from pathlib import Path\nfrom datetime import datetime, UTC\n"
+            "from bellhop.models import ProcessGeneration\nfrom bellhop.store import connect, claim, Push\n"
+            "conn = connect(Path(sys.argv[1])); now = datetime.now(UTC)\n"
+            'conn.execute("INSERT INTO messages (id,target_kind,target,harness,sender,body,urgency,state,created_at) "'
+            "\"VALUES ('v4','session','root','antigravity','s','b','idle','pending',?)\", (now.isoformat(),))\n"
+            "assert claim(conn, 'v4', Push('root','route',2,Path('/captured'), ProcessGeneration(73,'exact'), 'digest',0), now)\n"
+            "conn.close()",
             str(path),
         ),
         check=True,
@@ -227,4 +274,6 @@ def test_persisted_v4_store_is_refused_and_never_relabeled(
         store.read_listing(tmp_path)
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT value FROM meta").fetchone() == ("4",)
-        assert "target_pid" in [col[1] for col in conn.execute("PRAGMA table_info(messages)")]
+        assert conn.execute(
+            "SELECT state, target_pid, target_started_at, transcript_prefix, envelope_waiting, transcript, transcript_offset FROM messages"
+        ).fetchone() == ("sending", 73, "exact", "digest", 0, "/captured", 2)

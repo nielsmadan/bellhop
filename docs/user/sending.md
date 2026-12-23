@@ -93,6 +93,10 @@ A message is pushed at most once: bellhop never repeats a push whose outcome it 
 
 An Antigravity confirmation is for one logical message, not each retry, the foreground conversation, an answer, or turn completion. If the reported process generation, transcript path, or captured prefix cannot be verified, the message stays `sent`. An unavailable checkpoint (including a partial last line or a transcript over 8 MiB), or a suffix larger than 8 MiB, cannot establish confirmation. Bellhop does not resubmit to obtain a receipt.
 
+When sharing a schema-3 store, older Bellhop writers can deliver but cannot establish a native
+Antigravity receipt. An older writer taking a retry clears any earlier evidence for that message.
+See [sharing or rolling back the store](getting-started.md#4-check).
+
 - `--confirm SECONDS` waits for `confirmed`, and warns when it does not come in time.
 - `--key KEY` makes a send idempotent: a second send with the same key returns the stored message
   and pushes nothing. When that second send names another target or text, it still returns the

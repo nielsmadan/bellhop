@@ -119,7 +119,8 @@ any earlier receipt evidence, and later clients cannot attribute that attempt to
 process. To require the pin on every retry, stop old writers and drainers; read-only observers
 need not stop. With only 0.5.0 running, new native Antigravity confirmations are unavailable.
 
-**If a previous build already wrote schema 4**, this build refuses the store. Do not edit the
+**Do not run the superseded schema-4 build alongside schema-3 clients:** it migrates the
+store on writable open. If it already wrote schema 4, this build refuses the store. Do not edit the
 schema marker or drop columns. Continue using the schema-4-capable binary, or stop all writers
 and restore a verified pre-upgrade schema-3 SQLite backup into an empty private state location.
 Keep the v4 database and its WAL files intact; copying only the main file is not a WAL-safe

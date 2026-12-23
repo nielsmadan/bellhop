@@ -136,6 +136,54 @@ def test_generation_is_durable_before_transport_and_cannot_change_on_retry(tmp_p
     assert claim(conn, message.id, sending, NOW)
 
 
+def _crash_before_inserting_evidence(path: Path, message_id: str, attempt: Push) -> None:
+    conn = open_connection(path)
+
+    def lose_writer(sql: str) -> None:
+        if sql.startswith("INSERT INTO antigravity_receipts"):
+            os._exit(79)
+
+    conn.set_trace_callback(lose_writer)
+    claim(conn, message_id, attempt, NOW)
+
+
+def test_crash_inside_first_receipt_transaction_leaves_neither_claim_nor_evidence(
+    tmp_path: Path, native_transcript: Path
+) -> None:
+    path = tmp_path / store.FILE_NAME
+    session = native_session(native_transcript)
+    with closing(open_connection(path)) as writer:
+        pending = insert_message(
+            writer, make_message(1, harness="antigravity", target=session.session_id)
+        )
+    attempt = Push(
+        session.session_id, "fake", 0, native_transcript, session.generation, "prefix", 0
+    )
+    worker = multiprocessing.get_context("spawn").Process(
+        target=_crash_before_inserting_evidence, args=(path, pending.id, attempt)
+    )
+    worker.start()
+    try:
+        worker.join(10)
+        assert worker.exitcode == 79
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(5)
+    with closing(open_connection(path)) as recovered:
+        assert store.get_message(recovered, pending.id) == pending
+        assert not recovered.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'antigravity_receipts'"
+        ).fetchall()
+        assert claim(recovered, pending.id, attempt, NOW)
+        observed = store.get_message(recovered, pending.id)
+        assert (observed.state, observed.generation, observed.transcript) == (
+            "sending",
+            session.generation,
+            native_transcript,
+        )
+
+
 def test_two_processes_creating_the_store_at_once_both_succeed(tmp_path: Path) -> None:
     path = tmp_path / "bellhop.sqlite"
     context = multiprocessing.get_context("spawn")
