@@ -1,5 +1,7 @@
+import hashlib
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -15,11 +17,29 @@ from bellhop.delivery import (
     plan_send,
     push,
 )
-from bellhop.models import PushResult, Session
+from bellhop.envelope import render
+from bellhop.models import Message, ProcessGeneration, PushResult, Session
 from bellhop.routes.fake import FakeRoute
-from bellhop.store import connect, get_message, insert_message, sweep_sending
+from bellhop.store import (
+    Push,
+    claim,
+    connect,
+    get_message,
+    insert_message,
+    record_outcome,
+    sweep_sending,
+)
 from bellhop.transcripts import PlainTranscripts
-from conftest import NOW, make_message, make_session
+from conftest import (
+    ANTIGRAVITY_GENERATION,
+    ANTIGRAVITY_SESSION,
+    BETA,
+    NOW,
+    append_native_input,
+    make_message,
+    make_session,
+    native_session,
+)
 
 
 @pytest.fixture
@@ -220,3 +240,149 @@ def test_only_a_start_prompt_is_looked_for_as_a_prompt(
     confirm_if_seen(conn, message, make_session("s1"), reader, NOW)
 
     assert reader.prompted == [prompted]
+
+
+def test_antigravity_crash_reopens_the_committed_pin_without_replaying_transport(
+    tmp_path: Path, native_transcript: Path
+) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    session = native_session(native_transcript)
+    message = make_message(1, harness="antigravity", target=session.session_id)
+    envelope = render(message.id, message.sender, message.body, 1)
+    append_native_input(native_transcript, envelope)
+    history = native_transcript.read_bytes()
+
+    at_transport: list[tuple[str, Message]] = []
+
+    class CrashAtTransport(FakeRoute):
+        def push(self, session: Session, text: str, *, interrupt: bool) -> PushResult:
+            with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as observer:
+                observer.row_factory = sqlite3.Row
+                at_transport.append((text, get_message(observer, message.id)))
+            raise SystemExit("simulated loss at transport")
+
+    with closing(connect(db)) as writer:
+        insert_message(writer, make_message(2, target=session.session_id, urgency="hold"))
+        pending = insert_message(writer, message)
+        with pytest.raises(SystemExit, match="simulated loss at transport"):
+            push(writer, pending, session, Channel(CrashAtTransport()), NOW, interrupt=False)
+
+    ((text, claimed),) = at_transport
+    assert text == envelope
+    assert (claimed.state, claimed.session_id, claimed.generation) == (
+        "sending",
+        session.session_id,
+        ANTIGRAVITY_GENERATION,
+    )
+    assert (
+        claimed.transcript,
+        claimed.transcript_offset,
+        claimed.transcript_prefix,
+        claimed.envelope_waiting,
+    ) == (native_transcript, len(history), hashlib.sha256(history).hexdigest(), 1)
+    with closing(connect(db)) as reopened:
+        route = FakeRoute()
+        sending = get_message(reopened, message.id)
+        assert sending == claimed
+        assert push(reopened, sending, session, Channel(route), NOW, interrupt=False) == sending
+        assert sweep_sending(reopened, NOW + timedelta(seconds=31)) == 1
+        unknown = get_message(reopened, message.id)
+        assert (unknown.state, unknown.detail) == ("sent", "outcome unknown")
+        assert push(reopened, unknown, session, Channel(route), NOW, interrupt=False) == unknown
+        assert route.pushes == []
+        append_native_input(native_transcript, envelope.replace(message.id, make_message(2).id))
+        assert confirm_if_seen(reopened, unknown, session, None, NOW) == unknown
+        append_native_input(native_transcript, envelope)
+        for changed in (
+            replace(session, generation=None),
+            replace(session, pid=789, generation=replace(ANTIGRAVITY_GENERATION, pid=789)),
+            replace(
+                session,
+                generation=replace(
+                    ANTIGRAVITY_GENERATION, started_at="2026-11-13T09:00:00.000000002Z"
+                ),
+            ),
+            replace(session, session_id=BETA),
+        ):
+            assert confirm_if_seen(reopened, unknown, changed, None, NOW) == unknown
+        assert confirm_if_seen(reopened, unknown, session, None, NOW).state == "confirmed"
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [None, replace(ANTIGRAVITY_GENERATION, started_at="2026-11-13T09:00:00.000000002Z")],
+)
+def test_a_busy_retry_cannot_send_to_a_changed_or_unidentified_process(
+    tmp_path: Path, native_transcript: Path, replacement: ProcessGeneration | None
+) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    session = native_session(native_transcript)
+    message = make_message(1, harness="antigravity", target=session.session_id)
+    route = FakeRoute(outcomes=["busy", "accepted"])
+    with closing(connect(db)) as conn:
+        pending = insert_message(conn, message)
+        busy = push(conn, pending, session, Channel(route), NOW, interrupt=False)
+        assert (busy.state, busy.generation) == ("pending", session.generation)
+    with closing(connect(db)) as reopened:
+        retry = get_message(reopened, message.id)
+        changed = replace(session, generation=replacement)
+        assert push(reopened, retry, changed, Channel(route), NOW, interrupt=False) == retry
+        assert len(route.pushes) == 1
+        append_native_input(native_transcript, route.pushes[0][1])
+        sent = push(reopened, retry, session, Channel(route), NOW, interrupt=False)
+        assert len(route.pushes) == 2
+        assert (sent.state, sent.generation) == ("sent", session.generation)
+        assert confirm_if_seen(reopened, sent, session, None, NOW) == sent
+        append_native_input(native_transcript, route.pushes[1][1])
+        assert confirm_if_seen(reopened, sent, session, None, NOW).state == "confirmed"
+
+
+def test_retry_after_an_unpinned_attempt_cannot_confirm_for_a_later_generation(
+    tmp_path: Path, native_transcript: Path
+) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    current = native_session(native_transcript)
+    message = make_message(1, harness="antigravity", target=current.session_id)
+    route = FakeRoute(outcomes=["busy", "accepted"])
+    with closing(connect(db)) as conn:
+        pending = insert_message(conn, message)
+        unidentified = replace(current, pid=789, generation=None, process_started_at=None)
+        busy = push(conn, pending, unidentified, Channel(route), NOW, interrupt=False)
+        assert busy.state == "pending"
+        assert len(route.pushes) == 1
+    with closing(connect(db)) as reopened:
+        retry = get_message(reopened, message.id)
+        attempted = push(reopened, retry, current, Channel(route), NOW, interrupt=False)
+        append_native_input(native_transcript, route.pushes[-1][1])
+        observed = confirm_if_seen(reopened, attempted, current, None, NOW)
+        assert observed.state != "confirmed"
+
+
+@pytest.mark.parametrize(
+    ("target", "pin"),
+    [
+        (BETA, ANTIGRAVITY_GENERATION),
+        (ANTIGRAVITY_SESSION[:12], ANTIGRAVITY_GENERATION),
+        (ANTIGRAVITY_SESSION, None),
+    ],
+    ids=["different-conversation", "id-prefix", "missing-generation"],
+)
+def test_ambiguous_stored_history_cannot_confirm_even_with_an_exact_native_input(
+    conn: sqlite3.Connection, native_transcript: Path, target: str, pin: ProcessGeneration | None
+) -> None:
+    session = native_session(native_transcript)
+    message = make_message(1, harness="antigravity", target=target)
+    pending = insert_message(conn, message)
+    history = Push(
+        session.session_id,
+        "antigravity-language-server",
+        0,
+        native_transcript,
+        pin,
+        hashlib.sha256(b"").hexdigest(),
+        0,
+    )
+    assert claim(conn, pending.id, history, NOW)
+    sent = record_outcome(conn, pending.id, PushResult("unknown", "lost reply"), NOW)
+    append_native_input(native_transcript, render(message.id, message.sender, message.body, 0))
+    assert confirm_if_seen(conn, sent, session, PlainTranscripts(), NOW) == sent

@@ -14,14 +14,19 @@ from typing import Any
 import pytest
 
 from bellhop.cli import main
+from bellhop.models import PushResult, Session
 from bellhop.routes.endpoint import PING_SECONDS
+from bellhop.routes.fake import FakeRoute
 from bellhop.store import Push, claim, connect, insert_message
 from conftest import (
     ALPHA,
+    ANTIGRAVITY_GENERATION,
+    ANTIGRAVITY_SESSION,
     BETA,
     NOW,
     Bell,
     FakeHls,
+    append_native_input,
     check_golden,
     make_message,
     payload_message,
@@ -76,6 +81,50 @@ def test_confirm_waits_for_the_receivers_transcript(bell: Bell) -> None:
     assert code == 0
     assert payload_message(payload)["state"] == "confirmed"
     check_golden("send-confirmed", payload)
+
+
+@pytest.mark.parametrize(
+    ("later_start", "expected"),
+    [
+        (None, "sent"),
+        ("2026-11-13T09:00:00.000000002Z", "sent"),
+        (ANTIGRAVITY_GENERATION.started_at, "confirmed"),
+    ],
+    ids=["missing", "changed", "unchanged"],
+)
+def test_antigravity_confirm_does_not_use_the_pre_push_session_snapshot(
+    bell: Bell,
+    native_transcript: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    later_start: str | None,
+    expected: str,
+) -> None:
+    sid = ANTIGRAVITY_SESSION
+    record = FakeHls.record(
+        "antigravity",
+        sid,
+        session={"id": sid, "transcriptPath": str(native_transcript)},
+        process={"pid": ANTIGRAVITY_GENERATION.pid, "startedAt": ANTIGRAVITY_GENERATION.started_at},
+    )
+    bell.sessions(record)
+
+    def rollover(route: FakeRoute, session: Session, text: str, *, interrupt: bool) -> PushResult:
+        assert session.generation == ANTIGRAVITY_GENERATION
+        bell.sessions(
+            {**record, "process": {"pid": ANTIGRAVITY_GENERATION.pid, "startedAt": later_start}}
+        )
+        append_native_input(native_transcript, text)
+        return PushResult("accepted", "synthetic submission")
+
+    monkeypatch.setattr(FakeRoute, "push", rollover)
+    code, payload = bell.run(
+        "send", "--session-only", sid, "synthetic", "--from", "ops", "--confirm", "0.3"
+    )
+    assert code == 0
+    message = payload_message(payload)
+    assert message["detail"] == "synthetic submission"
+    assert message["state"] == expected
+    assert bell.stored()[0]["state"] == expected
 
 
 def test_confirm_times_out_with_a_warning(bell: Bell) -> None:

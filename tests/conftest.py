@@ -22,7 +22,7 @@ from bellhop import runtime
 from bellhop.cli import main
 from bellhop.config import Config
 from bellhop.identity import Proc
-from bellhop.models import Message, Session
+from bellhop.models import Message, ProcessGeneration, Session
 from bellhop.runtime import runtime_dir
 from bellhop.store import connect, get_messages
 
@@ -472,6 +472,36 @@ CLAUDE_SESSION = "c1a0de00-0000-4000-8000-00000000c1de"
 CLAUDE_PID = 4242
 ANTIGRAVITY_SESSION = "ec6cd418-25bd-4bc1-a160-3e884ed7664b"
 ANTIGRAVITY_PID = 76041
+ANTIGRAVITY_GENERATION = ProcessGeneration(ANTIGRAVITY_PID, "2026-11-13T09:00:00.000000001Z")
+
+
+@pytest.fixture
+def native_transcript(tmp_path: Path) -> Path:
+    path = tmp_path / "brain" / ANTIGRAVITY_SESSION / ".system_generated/logs/transcript_full.jsonl"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    return path
+
+
+def native_session(transcript: Path) -> Session:
+    return make_session(
+        ANTIGRAVITY_SESSION,
+        harness="antigravity",
+        pid=ANTIGRAVITY_PID,
+        generation=ANTIGRAVITY_GENERATION,
+        transcript_path=transcript,
+    )
+
+
+def append_native_input(path: Path, text: str) -> None:
+    entry = {
+        "type": "USER_INPUT",
+        "source": "USER_EXPLICIT",
+        "status": "DONE",
+        "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>",
+    }
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(entry) + "\n")
 
 
 def accepting_claude(
