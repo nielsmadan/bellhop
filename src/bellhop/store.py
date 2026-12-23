@@ -24,7 +24,7 @@ from bellhop.models import (
     Urgency,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_SECONDS = 30.0
 WAL_RETRY_SECONDS = 0.05
 SNAPSHOT_ATTEMPTS = 3
@@ -87,23 +87,24 @@ V2 = (
     WHERE state IN ('pending', 'sending', 'sent')""",
 )
 V3 = ("ALTER TABLE messages ADD COLUMN transcript TEXT",)
-V4 = (
-    "ALTER TABLE messages ADD COLUMN target_pid INTEGER",
-    "ALTER TABLE messages ADD COLUMN target_started_at TEXT",
-    "ALTER TABLE messages ADD COLUMN transcript_prefix TEXT",
-    "ALTER TABLE messages ADD COLUMN envelope_waiting INTEGER",
-)
-MIGRATIONS: tuple[tuple[str, ...], ...] = (V1, V2, V3, V4)
+MIGRATIONS: tuple[tuple[str, ...], ...] = (V1, V2, V3)
+RECEIPTS = """CREATE TABLE antigravity_receipts (
+    seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
+    target_pid INTEGER NOT NULL, target_started_at TEXT NOT NULL,
+    root_path TEXT, root_offset INTEGER, transcript_prefix TEXT, envelope_waiting INTEGER
+)"""
+# Unmodified v3 writers also pass this fence. Only the winning new claim reinstalls a pin.
+CLAIM_FENCE = """CREATE TRIGGER invalidate_receipt_on_claim AFTER UPDATE OF state ON messages
+    WHEN NEW.state = 'sending' BEGIN
+        DELETE FROM antigravity_receipts WHERE seq = NEW.seq;
+    END"""
 OPEN = "state IN ('pending', 'sending', 'sent')"
 DELIVERABLE = """((state = 'pending' AND urgency != 'hold' AND (target_kind = 'session'
     OR EXISTS (SELECT 1 FROM bindings WHERE bindings.agent = messages.target
     AND bindings.state IN ('live', 'starting'))))
     OR state = 'sending')"""
-CONFIRMABLE = """state = 'sent' AND transcript_offset IS NOT NULL AND session_id IS NOT NULL
-    AND sent_at >= ?"""
 SWEEP_SQL = f"""UPDATE messages SET state = 'sent', detail = '{UNKNOWN_DETAIL}'
     WHERE {OPEN} AND state = 'sending' AND sent_at < ?"""
-AWAITING_SQL = f"SELECT * FROM messages WHERE {OPEN} AND {CONFIRMABLE} ORDER BY seq"
 LAUNCHED_WHERE = f"""{OPEN} AND state = 'pending' AND target_kind = 'agent' AND target = ?
     AND route = ?"""
 ABANDONED_WHERE = f"""{OPEN} AND state = 'pending' AND target_kind = 'agent' AND route = ?
@@ -113,8 +114,6 @@ ABANDON_SETS = """state = CASE WHEN detail IS NULL THEN 'failed' ELSE 'sent' END
     sent_at = CASE WHEN detail IS NULL THEN sent_at ELSE ? END,
     finished_at = CASE WHEN detail IS NULL THEN ? ELSE finished_at END,
     detail = CASE WHEN detail IS NULL THEN ? ELSE ? END"""
-HAS_WORK_SQL = f"""SELECT 1 FROM messages WHERE {OPEN} AND ({DELIVERABLE} OR ({CONFIRMABLE}))
-    UNION ALL SELECT 1 FROM bindings WHERE state = 'starting' LIMIT 1"""
 OUTCOME_STATES: Mapping[PushOutcome, MessageState] = {
     "accepted": "sent",
     "busy": "pending",
@@ -406,8 +405,27 @@ def migrate(conn: sqlite3.Connection, path: Path) -> None:
             )
 
 
+def _has_receipts(conn: sqlite3.Connection) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'antigravity_receipts'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _message_source(conn: sqlite3.Connection) -> str:
+    if _has_receipts(conn):
+        return "messages LEFT JOIN antigravity_receipts USING (seq)"
+    return "messages"
+
+
 def _message(row: sqlite3.Row) -> Message:
     columns = row.keys()
+    offset, transcript = row["transcript_offset"], row["transcript"]
+    if row["harness"] == "antigravity":
+        offset = row["root_offset"] if "root_offset" in columns else None
+        transcript = row["root_path"] if offset is not None else None
     return Message(
         seq=row["seq"],
         id=row["id"],
@@ -425,8 +443,8 @@ def _message(row: sqlite3.Row) -> Message:
         route=row["route"],
         detail=row["detail"],
         session_id=row["session_id"],
-        transcript_offset=row["transcript_offset"],
-        transcript=Path(row["transcript"]) if row["transcript"] else None,
+        transcript_offset=offset,
+        transcript=Path(transcript) if transcript else None,
         created_at=parse_iso(row["created_at"]) or datetime.min.replace(tzinfo=UTC),
         sent_at=parse_iso(row["sent_at"]),
         confirmed_at=parse_iso(row["confirmed_at"]),
@@ -481,12 +499,14 @@ def put_message(conn: sqlite3.Connection, message: Message) -> None:
 
 
 def find_by_key(conn: sqlite3.Connection, key: str) -> Message | None:
-    row = conn.execute("SELECT * FROM messages WHERE key = ?", (key,)).fetchone()
+    row = conn.execute(f"SELECT * FROM {_message_source(conn)} WHERE key = ?", (key,)).fetchone()
     return _message(row) if row else None
 
 
 def get_message(conn: sqlite3.Connection, message_id: str) -> Message:
-    row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+    row = conn.execute(
+        f"SELECT * FROM {_message_source(conn)} WHERE id = ?", (message_id,)
+    ).fetchone()
     if row is None:
         raise BellhopError(f"message {message_id} vanished from the store", code=STORE_ERROR)
     return _message(row)
@@ -498,7 +518,8 @@ def get_messages(conn: sqlite3.Connection, ids: Sequence[str]) -> list[Message]:
     found = {
         row["id"]: _message(row)
         for row in conn.execute(
-            f"SELECT * FROM messages WHERE id IN ({','.join('?' * len(ids))})", list(ids)
+            f"SELECT * FROM {_message_source(conn)} WHERE id IN ({','.join('?' * len(ids))})",
+            list(ids),
         )
     }
     return [found[message_id] for message_id in ids if message_id in found]
@@ -554,28 +575,51 @@ class Push:
 def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) -> bool:
     transcript = str(push.transcript) if push.transcript else None
     with write(conn):
-        cursor = conn.execute(
-            """UPDATE messages SET state = 'sending', session_id = :session, route = :route,
-            transcript_offset = :offset, transcript = :path, sent_at = :now,
-            target_pid = CASE WHEN route IS NULL THEN :pid ELSE target_pid END,
-            target_started_at = CASE WHEN route IS NULL THEN :started ELSE target_started_at END,
-            transcript_prefix = :prefix, envelope_waiting = :waiting
-            WHERE id = :id AND state = 'pending'
-            AND (target_pid IS NULL OR (target_pid = :pid AND target_started_at = :started))""",
-            {
-                "session": push.session_id,
-                "route": push.route,
-                "offset": push.offset,
-                "path": transcript,
-                "prefix": push.transcript_prefix,
-                "waiting": push.envelope_waiting,
-                "now": iso(now),
-                "id": message_id,
-                "pid": push.generation.pid if push.generation else None,
-                "started": push.generation.started_at if push.generation else None,
-            },
+        row = conn.execute(
+            f"SELECT * FROM {_message_source(conn)} WHERE id = ? AND state = 'pending'",
+            (message_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        prior = _message(row)
+        if prior.generation is not None and prior.generation != push.generation:
+            return False
+        native = prior.harness == "antigravity"
+        conn.execute(
+            """UPDATE messages SET state = 'sending', session_id = ?, route = ?,
+            transcript_offset = ?, transcript = ?, sent_at = ? WHERE seq = ?""",
+            (
+                push.session_id,
+                push.route,
+                None if native else push.offset,
+                None if native else transcript,
+                iso(now),
+                prior.seq,
+            ),
         )
-    return cursor.rowcount == 1
+        if (
+            native
+            and push.generation is not None
+            and (prior.route is None or prior.generation is not None)
+        ):
+            if not _has_receipts(conn):
+                conn.execute(RECEIPTS)
+                conn.execute(CLAIM_FENCE)
+            conn.execute(
+                """INSERT INTO antigravity_receipts
+                (seq, target_pid, target_started_at, root_path, root_offset,
+                 transcript_prefix, envelope_waiting) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    prior.seq,
+                    push.generation.pid,
+                    push.generation.started_at,
+                    transcript,
+                    push.offset if push.transcript_prefix is not None else None,
+                    push.transcript_prefix,
+                    push.envelope_waiting,
+                ),
+            )
+    return True
 
 
 def record_outcome(
@@ -589,6 +633,13 @@ def record_outcome(
                 transcript_offset = NULL, transcript = NULL WHERE id = ? AND state = 'sending'""",
                 (result.detail, message_id),
             )
+            if _has_receipts(conn):
+                conn.execute(
+                    """UPDATE antigravity_receipts SET root_path = NULL, root_offset = NULL,
+                    transcript_prefix = NULL, envelope_waiting = NULL
+                    WHERE seq = (SELECT seq FROM messages WHERE id = ? AND state = 'pending')""",
+                    (message_id,),
+                )
         else:
             finished = iso(now) if state == "failed" else None
             conn.execute(
@@ -617,7 +668,7 @@ def pending_targets(conn: sqlite3.Connection) -> list[tuple[TargetKind, str]]:
 
 def oldest_pending(conn: sqlite3.Connection, kind: TargetKind, target: str) -> Message | None:
     row = conn.execute(
-        """SELECT * FROM messages WHERE target_kind = ? AND target = ? AND state = 'pending'
+        f"""SELECT * FROM {_message_source(conn)} WHERE target_kind = ? AND target = ? AND state = 'pending'
         AND urgency != 'hold' ORDER BY urgency != 'now', seq LIMIT 1""",
         (kind, target),
     ).fetchone()
@@ -630,7 +681,9 @@ def fail_replaced_retry(conn: sqlite3.Connection, message: Message, now: datetim
     with write(conn):
         conn.execute(
             """UPDATE messages SET state = 'failed', detail = ?, finished_at = ?
-            WHERE id = ? AND state = 'pending' AND target_pid = ? AND target_started_at = ?""",
+            WHERE id = ? AND state = 'pending' AND EXISTS
+            (SELECT 1 FROM antigravity_receipts WHERE seq = messages.seq
+            AND target_pid = ? AND target_started_at = ?)""",
             (
                 REPLACED_DETAIL,
                 iso(now),
@@ -664,8 +717,20 @@ def expire_sessions(conn: sqlite3.Connection, created_before: datetime, now: dat
     return cursor.rowcount
 
 
+def _confirmable(source: str) -> str:
+    cursor = "(harness IS NOT 'antigravity' AND transcript_offset IS NOT NULL)"
+    if source != "messages":
+        cursor = f"({cursor} OR root_offset IS NOT NULL)"
+    return f"state = 'sent' AND {cursor} AND session_id IS NOT NULL AND sent_at >= ?"
+
+
+def awaiting_sql(conn: sqlite3.Connection) -> str:
+    source = _message_source(conn)
+    return f"SELECT * FROM {source} WHERE {OPEN} AND {_confirmable(source)} ORDER BY seq"
+
+
 def awaiting_confirmation(conn: sqlite3.Connection, sent_after: datetime) -> list[Message]:
-    rows = conn.execute(AWAITING_SQL, (iso(sent_after),))
+    rows = conn.execute(awaiting_sql(conn), (iso(sent_after),))
     return [_message(row) for row in rows]
 
 
@@ -713,8 +778,14 @@ def pending_count(conn: sqlite3.Connection, kind: TargetKind, target: str) -> in
     return int(row["n"])
 
 
+def has_work_sql(conn: sqlite3.Connection) -> str:
+    source = _message_source(conn)
+    return f"""SELECT 1 FROM {source} WHERE {OPEN} AND ({DELIVERABLE} OR ({_confirmable(source)}))
+        UNION ALL SELECT 1 FROM bindings WHERE state = 'starting' LIMIT 1"""
+
+
 def has_work(conn: sqlite3.Connection, confirm_after: datetime) -> bool:
-    row = conn.execute(HAS_WORK_SQL, (iso(confirm_after),)).fetchone()
+    row = conn.execute(has_work_sql(conn), (iso(confirm_after),)).fetchone()
     return row is not None
 
 

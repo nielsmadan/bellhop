@@ -25,8 +25,6 @@ from bellhop.models import Binding, ProcessGeneration, PushResult
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
-    AWAITING_SQL,
-    HAS_WORK_SQL,
     SCHEMA_VERSION,
     SWEEP_SQL,
     V1,
@@ -136,6 +134,102 @@ def test_generation_is_durable_before_transport_and_cannot_change_on_retry(tmp_p
     assert not claim(conn, message.id, replace(sending, generation=replace(pin, pid=80)), NOW)
     assert store.get_message(conn, message.id).generation == pin
     assert claim(conn, message.id, sending, NOW)
+
+
+@pytest.mark.parametrize("legacy_busy", [False, True], ids=["sent", "deferred-again"])
+def test_v3_claim_invalidates_a_previous_pin_before_legacy_transport(
+    tmp_path: Path, native_transcript: Path, legacy_busy: bool
+) -> None:
+    path = tmp_path / store.FILE_NAME
+    session = native_session(native_transcript)
+    with closing(open_connection(path)) as observer, closing(open_connection(path)) as legacy:
+        msg = insert_message(
+            observer, make_message(1, harness="antigravity", target=session.session_id)
+        )
+        route = FakeRoute(outcomes=["busy"])
+        pinned = push(observer, msg, session, Channel(route), NOW, interrupt=False)
+        assert (pinned.state, pinned.generation) == ("pending", session.generation)
+        # The unmodified UPDATE from v0.5.0 store.claim; same time, route, path and offset.
+        with store.write(legacy):
+            updated = legacy.execute(
+                """UPDATE messages SET state = 'sending', session_id = ?, route = ?,
+                transcript_offset = ?, transcript = ?, sent_at = ? WHERE id = ? AND state = 'pending'""",
+                (session.session_id, route.name, 0, str(native_transcript), store.iso(NOW), msg.id),
+            )
+            assert updated.rowcount == 1
+        claimed = store.get_message(observer, msg.id)
+        assert claimed.state == "sending"
+        assert (
+            claimed.generation,
+            claimed.transcript,
+            claimed.transcript_offset,
+            claimed.transcript_prefix,
+            claimed.envelope_waiting,
+        ) == (None,) * 5
+        if legacy_busy:
+            legacy.execute(
+                """UPDATE messages SET state = 'pending', detail = 'busy', sent_at = NULL,
+                transcript_offset = NULL, transcript = NULL WHERE id = ? AND state = 'sending'""",
+                (msg.id,),
+            )
+            store.fail_replaced_retry(observer, pinned, NOW)
+            sent = push(observer, pinned, session, Channel(route), NOW, interrupt=False)
+        else:
+            # No legacy outcome: crash recovery settles the claim without another push.
+            assert sweep_sending(observer, NOW + timedelta(minutes=1)) == 1
+            sent = store.get_message(observer, msg.id)
+        append_native_input(native_transcript, route.pushes[-1][1])
+        assert (sent.state, sent.generation, sent.transcript_offset) == ("sent", None, None)
+        assert not awaiting_confirmation(observer, NOW)
+        assert confirm_if_seen(observer, sent, session, PlainTranscripts(), NOW) == sent
+
+
+def _crash_before_inserting_evidence(path: Path, message_id: str, attempt: Push) -> None:
+    conn = open_connection(path)
+
+    def lose_writer(sql: str) -> None:
+        if sql.startswith("INSERT INTO antigravity_receipts"):
+            os._exit(79)
+
+    conn.set_trace_callback(lose_writer)
+    claim(conn, message_id, attempt, NOW)
+
+
+def test_crash_inside_first_receipt_transaction_leaves_neither_claim_nor_evidence(
+    tmp_path: Path, native_transcript: Path
+) -> None:
+    path = tmp_path / store.FILE_NAME
+    session = native_session(native_transcript)
+    with closing(open_connection(path)) as writer:
+        pending = insert_message(
+            writer, make_message(1, harness="antigravity", target=session.session_id)
+        )
+    attempt = Push(
+        session.session_id, "fake", 0, native_transcript, session.generation, "prefix", 0
+    )
+    worker = multiprocessing.get_context("spawn").Process(
+        target=_crash_before_inserting_evidence, args=(path, pending.id, attempt)
+    )
+    worker.start()
+    try:
+        worker.join(10)
+        assert worker.exitcode == 79
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join(5)
+    with closing(open_connection(path)) as recovered:
+        assert store.get_message(recovered, pending.id) == pending
+        assert not recovered.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name = 'antigravity_receipts'"
+        ).fetchall()
+        assert claim(recovered, pending.id, attempt, NOW)
+        observed = store.get_message(recovered, pending.id)
+        assert (observed.state, observed.generation, observed.transcript) == (
+            "sending",
+            session.generation,
+            native_transcript,
+        )
 
 
 def test_two_processes_creating_the_store_at_once_both_succeed(tmp_path: Path) -> None:
@@ -309,6 +403,23 @@ def test_session_messages_expire_but_holds_and_agent_messages_do_not(tmp_path: P
         hold.id: ("pending", None),
         agent.id: ("pending", None),
     }
+
+
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_transcript_confirmation_after_a_native_pin(tmp_path: Path, harness: str) -> None:
+    conn = connect(tmp_path / "bellhop.sqlite")
+    native = insert_message(conn, make_message(1, harness="antigravity"))
+    pin = ProcessGeneration(73, "2026-12-23T00:01:02Z")
+    assert claim(conn, native.id, Push("s1", "native", 0, tmp_path / "log", pin), NOW)
+    record_outcome(conn, native.id, PushResult("accepted", "ok"), NOW)
+    confirm(conn, native.id, NOW)
+    ordinary = insert_message(conn, make_message(2, harness=harness))
+    assert claim(conn, ordinary.id, Push("s2", "fake", 0), NOW)
+    record_outcome(conn, ordinary.id, PushResult("accepted", "ok"), NOW)
+    assert has_work(conn, NOW)
+    assert [row.id for row in awaiting_confirmation(conn, NOW)] == [ordinary.id]
+    confirm(conn, ordinary.id, NOW)
+    assert not has_work(conn, NOW)
 
 
 def test_confirmation_ends_the_work_and_a_gone_session_fails_only_its_pushes(
@@ -576,13 +687,14 @@ def test_a_symlinked_store_file_is_refused(tmp_path: Path) -> None:
     assert caught.value.code == "store_error"
 
 
-@pytest.mark.parametrize("sql", [HAS_WORK_SQL, AWAITING_SQL, SWEEP_SQL])
-def test_the_per_tick_queries_use_the_partial_index(tmp_path: Path, sql: str) -> None:
+@pytest.mark.parametrize("with_receipts", [False, True])
+def test_the_per_tick_queries_use_the_partial_index(tmp_path: Path, with_receipts: bool) -> None:
     conn = connect(tmp_path / "bellhop.sqlite")
-
-    plan = conn.execute(f"EXPLAIN QUERY PLAN {sql}", ("2026-11-14T09:00:00Z",)).fetchall()
-
-    assert any("messages_open" in str(tuple(row)) for row in plan)
+    if with_receipts:
+        conn.execute(store.RECEIPTS)
+    for sql in (store.has_work_sql(conn), store.awaiting_sql(conn), SWEEP_SQL):
+        plan = conn.execute(f"EXPLAIN QUERY PLAN {sql}", ("2026-11-14T09:00:00Z",)).fetchall()
+        assert any("messages_open" in str(tuple(row)) for row in plan)
 
 
 def test_a_starting_binding_is_work_alone_and_for_its_agents_messages(tmp_path: Path) -> None:
@@ -626,7 +738,7 @@ def test_a_version_2_store_gains_the_transcript_column(tmp_path: Path) -> None:
     ],
     ids=["never-attempted", "previously-attempted", "sent", "confirmed", "failed", "read"],
 )
-def test_v3_migration_preserves_history_without_inventing_a_receipt(
+def test_v3_history_is_preserved_without_inventing_a_receipt(
     tmp_path: Path, native_transcript: Path, state: str, prior_busy: bool
 ) -> None:
     path = tmp_path / "legacy.sqlite"
@@ -666,12 +778,11 @@ def test_v3_migration_preserves_history_without_inventing_a_receipt(
 
     conn = connect(path)
     row = conn.execute("SELECT * FROM messages").fetchone()
-    assert {column: row[column] for column in before} == before
-    assert schema_version(conn) == SCHEMA_VERSION
-    assert all(
-        row[field] is None
-        for field in ("target_pid", "target_started_at", "transcript_prefix", "envelope_waiting")
-    )
+    assert dict(row) == before
+    assert schema_version(conn) == 3
+    assert not conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='antigravity_receipts'"
+    ).fetchall()
     migrated = store.get_message(conn, message.id)
     envelope = render(message.id, message.sender, message.body, 0)
     append_native_input(native_transcript, envelope)

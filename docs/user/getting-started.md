@@ -107,11 +107,24 @@ bellhop doctor
 bellhop sessions
 ```
 
-**Upgrading a schema-3 store to schema 4.** Stop new Bellhop invocations and finish or stop old clients and drainers before switching executables. An old connection can still write after migration without enforcing receipt pins. The first writable open adds four nullable message columns without backfilling old rows. A fresh 0.5.0 process refuses schema 4. There is no down-migration.
+**Sharing or rolling back a schema-3 store.** Both the schema marker and the `messages` and
+`bindings` columns stay at version 3. There is no migration to undo when switching back to
+0.5.0. Read-only listings can share the live store in either order. The first pinned Antigravity
+claim adds a private receipt table and a trigger in the same transaction as the claim. Listings
+do not create either. Other harnesses keep their ordinary schema-3 transcript cursors.
 
-For rollback, take a SQLite backup after quiescing and before the first new open. Set `db` to the verified existing store and `backup_dir` to a new private directory with an absolute path without whitespace or SQLite command metacharacters. With restrictive permissions (`umask 077`), run `sqlite3 -init /dev/null "$db" ".backup main $backup_dir/bellhop.sqlite"`. Open the backup and verify `PRAGMA quick_check` returns `ok` and `SELECT value FROM meta WHERE key='schema_version'` returns `3`. If either check fails, stop. A copy of just the main file is not a WAL-safe backup.
+Old clients and drainers can still deliver and start agents. They do **not** check the process
+pin: an old drainer can submit a busy retry to a changed process. Its claim atomically discards
+any earlier receipt evidence, and later clients cannot attribute that attempt to the original
+process. To require the pin on every retry, stop old writers and drainers; read-only observers
+need not stop. With only 0.5.0 running, new native Antigravity confirmations are unavailable.
 
-To restore, stop all access again. Keep the migrated database and its WAL/SHM files separate; restore the backup into an empty private store location with the old executable. Restoring drops later writes and can replay pending work. Reconcile before resuming; once traffic has resumed, prefer a forward fix.
+**Do not run the superseded schema-4 build alongside schema-3 clients:** it migrates the
+store on writable open. If it already wrote schema 4, this build refuses the store. Do not edit the
+schema marker or drop columns. Continue using the schema-4-capable binary, or stop all writers
+and restore a verified pre-upgrade schema-3 SQLite backup into an empty private state location.
+Keep the v4 database and its WAL files intact; copying only the main file is not a WAL-safe
+backup. Restoring drops later writes and can replay pending work: reconcile before resuming.
 
 `doctor` checks hooklinesinker, the state and runtime directories, the store, each answering
 relay and extension, each Claude session that accepts peer messages, and each Antigravity
