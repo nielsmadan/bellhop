@@ -85,11 +85,13 @@ bellhop inbox --peek   # shows them and leaves them
 | `pending` | stored, not pushed yet |
 | `sending` | a push is in flight |
 | `sent` | the route took it, or the outcome is unknown (`detail` says which); never pushed again. bellhop keeps checking for `confirmed` while the receiver works and for 10 minutes after; `bellhop status` checks again when asked |
-| `confirmed` | it appeared in the receiver's own transcript; never for Antigravity, whose messages stay `sent` |
+| `confirmed` | it appeared in the receiver's own transcript; for Antigravity, the exact envelope was recorded as explicit user input on the addressed root and matched its pre-push process generation and transcript checkpoint |
 | `read` | a `hold` taken by `bellhop inbox` |
 | `failed` | not delivered; `detail` says why |
 
 A message is pushed at most once: bellhop never repeats a push whose outcome it does not know.
+
+An Antigravity confirmation is for one logical message, not each retry, the foreground conversation, an answer, or turn completion. If the reported process generation, transcript path, or captured prefix cannot be verified, the message stays `sent`. An unavailable checkpoint (including a partial last line or a transcript over 8 MiB), or a suffix larger than 8 MiB, cannot establish confirmation. Bellhop does not resubmit to obtain a receipt.
 
 - `--confirm SECONDS` waits for `confirmed`, and warns when it does not come in time.
 - `--key KEY` makes a send idempotent: a second send with the same key returns the stored message

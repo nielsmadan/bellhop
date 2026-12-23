@@ -68,6 +68,7 @@ Returned by `send` (`message`), and in lists by `status` and `inbox` (`messages`
 | `target.agent` | the agent name for an agent target, else null |
 | `target.session_id` | the session id: the target itself for a session target; for an agent target, the session it was live in when stored, then the session it was pushed to (null while the agent has no live session) |
 | `target.harness` | `claude`, `codex`, `pi` or `antigravity`, or null when unknown |
+| `target.process_generation` | Antigravity session targets only: `null` until Bellhop captures the process on a push attempt, otherwise `{ "pid": <positive integer>, "started_at": <UTC RFC 3339 string> }`. Compare both fields with the process independently observed at launch. Enqueue time is not the pin. A deferred attempt retains its pin; a different observed generation fails that message. Old receipts are not backfilled. |
 | `target.title` | the session's title when it was stored, or null |
 
 States:

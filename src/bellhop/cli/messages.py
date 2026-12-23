@@ -153,12 +153,23 @@ def wait_for_confirmation(
 ) -> Message:
     reader = ctx.readers(session, binding_for(session, ctx.bindings))
     if (reader is None and stored.transcript_prefix is None) or stored.transcript_offset is None:
-        ctx.warnings.append("cannot confirm: no transcript to read for this session")
+        ctx.warnings.append(
+            "cannot confirm: no usable pre-push transcript checkpoint for this session"
+            if stored.harness == "antigravity"
+            else "cannot confirm: no transcript to read for this session"
+        )
         return stored
     deadline = time.monotonic() + seconds
     current = stored
     while current.state == "sent" and time.monotonic() < deadline:
-        current = confirm_if_seen(ctx.conn, current, session, reader, ctx.now())
+        observed: Session | None = session
+        if current.harness == "antigravity":
+            try:
+                observed = ctx.fresh_session(session.session_id, deadline - time.monotonic())
+            except BellhopError:
+                break
+        if observed is not None:
+            current = confirm_if_seen(ctx.conn, current, observed, reader, ctx.now())
         if current.state == "sent":
             time.sleep(CONFIRM_POLL_SECONDS)
     if current.state == "sent":

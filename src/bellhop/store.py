@@ -556,8 +556,10 @@ def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) 
     with write(conn):
         cursor = conn.execute(
             """UPDATE messages SET state = 'sending', session_id = :session, route = :route,
-            transcript_offset = :offset, transcript = :path, sent_at = :now, target_pid = :pid,
-            target_started_at = :started, transcript_prefix = :prefix, envelope_waiting = :waiting
+            transcript_offset = :offset, transcript = :path, sent_at = :now,
+            target_pid = CASE WHEN route IS NULL THEN :pid ELSE target_pid END,
+            target_started_at = CASE WHEN route IS NULL THEN :started ELSE target_started_at END,
+            transcript_prefix = :prefix, envelope_waiting = :waiting
             WHERE id = :id AND state = 'pending'
             AND (target_pid IS NULL OR (target_pid = :pid AND target_started_at = :started))""",
             {
@@ -620,6 +622,23 @@ def oldest_pending(conn: sqlite3.Connection, kind: TargetKind, target: str) -> M
         (kind, target),
     ).fetchone()
     return _message(row) if row else None
+
+
+def fail_replaced_retry(conn: sqlite3.Connection, message: Message, now: datetime) -> None:
+    if message.generation is None:
+        return
+    with write(conn):
+        conn.execute(
+            """UPDATE messages SET state = 'failed', detail = ?, finished_at = ?
+            WHERE id = ? AND state = 'pending' AND target_pid = ? AND target_started_at = ?""",
+            (
+                REPLACED_DETAIL,
+                iso(now),
+                message.id,
+                message.generation.pid,
+                message.generation.started_at,
+            ),
+        )
 
 
 def fail_pending(

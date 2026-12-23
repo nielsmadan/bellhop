@@ -106,6 +106,12 @@ bellhop doctor
 bellhop sessions
 ```
 
+**Upgrading a schema-3 store to schema 4.** Stop new Bellhop invocations and finish or stop old clients and drainers before switching executables. An old connection can still write after migration without enforcing receipt pins. The first writable open adds four nullable message columns without backfilling old rows. A fresh 0.5.0 process refuses schema 4. There is no down-migration.
+
+For rollback, take a SQLite backup after quiescing and before the first new open. Set `db` to the verified existing store and `backup_dir` to a new private directory with an absolute path without whitespace or SQLite command metacharacters. With restrictive permissions (`umask 077`), run `sqlite3 -init /dev/null "$db" ".backup main $backup_dir/bellhop.sqlite"`. Open the backup and verify `PRAGMA quick_check` returns `ok` and `SELECT value FROM meta WHERE key='schema_version'` returns `3`. If either check fails, stop. A copy of just the main file is not a WAL-safe backup.
+
+To restore, stop all access again. Keep the migrated database and its WAL/SHM files separate; restore the backup into an empty private store location with the old executable. Restoring drops later writes and can replay pending work. Reconcile before resuming; once traffic has resumed, prefer a forward fix.
+
 `doctor` checks hooklinesinker, the state and runtime directories, the store, each answering
 relay and extension, each Claude session that accepts peer messages, and each Antigravity
 session. `sessions` lists the live sessions bellhop can see, for example:
