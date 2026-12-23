@@ -58,3 +58,23 @@ An `antigravity` agent cannot be configured or launched; `whoami` names the sess
   that keeps another local user's process out, and a process running as the same user can read
   it too.
 - hls's Antigravity support is new and may change the transcript path or the pid it reports.
+
+### Store compatibility checks
+
+The native cursor stays out of the schema-3 `messages` row. A private same-database table
+holds the pin and checkpoint. A trigger deletes that row on every claim, including a 0.5.0
+claim. Only a receipt-aware winner may reinstall it in the claim transaction, and only on a
+first attempt or a retry with a matching pin. An old writer is not prevented from delivering.
+
+`tests/test_store.py` always exercises the released claim SQL against a previously pinned row,
+including a busy retry and crash recovery. The independent historical integration suite runs
+unmodified 0.4.0 and 0.5.0 listings, a 0.5.0 drainer and rollback send/launch, and opens an
+actual schema-4 store. Run it from a full checkout:
+
+```sh
+uv run --locked pytest -q -rs tests/test_store_compat.py
+```
+
+A shallow checkout without the three historical git objects skips **only** that integration
+suite; it does not fetch them. Its green checks therefore do not prove historical executables
+interoperate. For release review, require the integration cases to pass, not skip.

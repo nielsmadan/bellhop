@@ -20,8 +20,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0 # Store compatibility fixtures run historical binaries from local git objects.
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.12.13"
@@ -42,8 +40,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0 # Store compatibility fixtures run historical binaries from local git objects.
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "0.12.13"

@@ -1,6 +1,7 @@
 """Run pinned historical source, not a reconstruction of its SQL, on synthetic stores."""
 
 import json
+import os
 import select
 import sqlite3
 import subprocess
@@ -62,6 +63,21 @@ class Historical:
 
 @pytest.fixture(scope="session")
 def historical(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Historical]:
+    # Portable regressions in test_store.py run even when CI has only the current commit.
+    env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
+    for commit in (V040, V050, V4_STORE):
+        probe = subprocess.run(
+            ["git", "cat-file", "-e", f"{commit}^{{tree}}"],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        if probe.returncode:
+            pytest.skip(
+                f"historical integration requires local git object {commit}; use a full checkout"
+            )
     root = tmp_path_factory.mktemp("historical")
     versions = {}
     for commit in (V040, V050, V4_STORE):
@@ -69,6 +85,7 @@ def historical(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Historical
         subprocess.run(
             ["git", "archive", "-o", str(archive), commit, "src/bellhop"],
             cwd=REPO,
+            env=env,
             check=True,
             timeout=10,
         )

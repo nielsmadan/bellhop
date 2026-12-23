@@ -136,6 +136,54 @@ def test_generation_is_durable_before_transport_and_cannot_change_on_retry(tmp_p
     assert claim(conn, message.id, sending, NOW)
 
 
+@pytest.mark.parametrize("legacy_busy", [False, True], ids=["sent", "deferred-again"])
+def test_v3_claim_invalidates_a_previous_pin_before_legacy_transport(
+    tmp_path: Path, native_transcript: Path, legacy_busy: bool
+) -> None:
+    path = tmp_path / store.FILE_NAME
+    session = native_session(native_transcript)
+    with closing(open_connection(path)) as observer, closing(open_connection(path)) as legacy:
+        msg = insert_message(
+            observer, make_message(1, harness="antigravity", target=session.session_id)
+        )
+        route = FakeRoute(outcomes=["busy"])
+        pinned = push(observer, msg, session, Channel(route), NOW, interrupt=False)
+        assert (pinned.state, pinned.generation) == ("pending", session.generation)
+        # The unmodified UPDATE from v0.5.0 store.claim; same time, route, path and offset.
+        with store.write(legacy):
+            updated = legacy.execute(
+                """UPDATE messages SET state = 'sending', session_id = ?, route = ?,
+                transcript_offset = ?, transcript = ?, sent_at = ? WHERE id = ? AND state = 'pending'""",
+                (session.session_id, route.name, 0, str(native_transcript), store.iso(NOW), msg.id),
+            )
+            assert updated.rowcount == 1
+        claimed = store.get_message(observer, msg.id)
+        assert claimed.state == "sending"
+        assert (
+            claimed.generation,
+            claimed.transcript,
+            claimed.transcript_offset,
+            claimed.transcript_prefix,
+            claimed.envelope_waiting,
+        ) == (None,) * 5
+        if legacy_busy:
+            legacy.execute(
+                """UPDATE messages SET state = 'pending', detail = 'busy', sent_at = NULL,
+                transcript_offset = NULL, transcript = NULL WHERE id = ? AND state = 'sending'""",
+                (msg.id,),
+            )
+            store.fail_replaced_retry(observer, pinned, NOW)
+            sent = push(observer, pinned, session, Channel(route), NOW, interrupt=False)
+        else:
+            # No legacy outcome: crash recovery settles the claim without another push.
+            assert sweep_sending(observer, NOW + timedelta(minutes=1)) == 1
+            sent = store.get_message(observer, msg.id)
+        append_native_input(native_transcript, route.pushes[-1][1])
+        assert (sent.state, sent.generation, sent.transcript_offset) == ("sent", None, None)
+        assert not awaiting_confirmation(observer, NOW)
+        assert confirm_if_seen(observer, sent, session, PlainTranscripts(), NOW) == sent
+
+
 def _crash_before_inserting_evidence(path: Path, message_id: str, attempt: Push) -> None:
     conn = open_connection(path)
 
