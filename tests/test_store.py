@@ -25,8 +25,6 @@ from bellhop.models import Binding, ProcessGeneration, PushResult
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
-    AWAITING_SQL,
-    HAS_WORK_SQL,
     SCHEMA_VERSION,
     SWEEP_SQL,
     V1,
@@ -576,13 +574,14 @@ def test_a_symlinked_store_file_is_refused(tmp_path: Path) -> None:
     assert caught.value.code == "store_error"
 
 
-@pytest.mark.parametrize("sql", [HAS_WORK_SQL, AWAITING_SQL, SWEEP_SQL])
-def test_the_per_tick_queries_use_the_partial_index(tmp_path: Path, sql: str) -> None:
+@pytest.mark.parametrize("with_receipts", [False, True])
+def test_the_per_tick_queries_use_the_partial_index(tmp_path: Path, with_receipts: bool) -> None:
     conn = connect(tmp_path / "bellhop.sqlite")
-
-    plan = conn.execute(f"EXPLAIN QUERY PLAN {sql}", ("2026-11-14T09:00:00Z",)).fetchall()
-
-    assert any("messages_open" in str(tuple(row)) for row in plan)
+    if with_receipts:
+        conn.execute(store.RECEIPTS)
+    for sql in (store.has_work_sql(conn), store.awaiting_sql(conn), SWEEP_SQL):
+        plan = conn.execute(f"EXPLAIN QUERY PLAN {sql}", ("2026-11-14T09:00:00Z",)).fetchall()
+        assert any("messages_open" in str(tuple(row)) for row in plan)
 
 
 def test_a_starting_binding_is_work_alone_and_for_its_agents_messages(tmp_path: Path) -> None:
@@ -626,7 +625,7 @@ def test_a_version_2_store_gains_the_transcript_column(tmp_path: Path) -> None:
     ],
     ids=["never-attempted", "previously-attempted", "sent", "confirmed", "failed", "read"],
 )
-def test_v3_migration_preserves_history_without_inventing_a_receipt(
+def test_v3_history_is_preserved_without_inventing_a_receipt(
     tmp_path: Path, native_transcript: Path, state: str, prior_busy: bool
 ) -> None:
     path = tmp_path / "legacy.sqlite"
@@ -666,12 +665,11 @@ def test_v3_migration_preserves_history_without_inventing_a_receipt(
 
     conn = connect(path)
     row = conn.execute("SELECT * FROM messages").fetchone()
-    assert {column: row[column] for column in before} == before
-    assert schema_version(conn) == SCHEMA_VERSION
-    assert all(
-        row[field] is None
-        for field in ("target_pid", "target_started_at", "transcript_prefix", "envelope_waiting")
-    )
+    assert dict(row) == before
+    assert schema_version(conn) == 3
+    assert not conn.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='antigravity_receipts'"
+    ).fetchall()
     migrated = store.get_message(conn, message.id)
     envelope = render(message.id, message.sender, message.body, 0)
     append_native_input(native_transcript, envelope)

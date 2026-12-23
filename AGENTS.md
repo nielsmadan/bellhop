@@ -59,7 +59,9 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   list. `codex_names` titles a Codex session hls lists untitled from `session_index.jsonl`.
 - `config`, `runtime`: `config.toml` (agents) and the 0700 runtime directory for endpoint sockets.
 - `store`: the SQLite message and binding store (WAL, `BEGIN IMMEDIATE` writes, numbered
-  migrations; schema 3 records the transcript file a message's offset was taken in). Only SQL runs
+  migrations; schema 3 records the transcript file a message's offset was taken in). Native
+  Antigravity pins and cursors use a private same-DB table, created by a pinned claim; every
+  claim (including by an old writer) invalidates any evidence before new evidence is installed. Only SQL runs
   inside a write transaction. It removes a planted `-wal` or `-shm` link before SQLite opens the
   store.
 - `files` (layer 0): `open_private` (no symlink, no blocking, then refused unless a regular file of
@@ -119,8 +121,8 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   (`wiring.antigravity_daemon_dir`: `daemon` next to `brain` in the transcript path, else
   `$HOME/.gemini/antigravity-cli/daemon`). `Lookups`, shared through `RouteSetup`, remembers each
   server-and-`GetConversation` lookup for a second, so reachability, obstacle and push probe once.
-  It queues until idle (`WHEN_IDLE`), interrupts with `NEXT_INVOCATION`, has no transcript reader
-  (messages stay `sent`) and never reports `replaced` ([ADR 0009](docs/decisions/0009-antigravity-route.md)).
+  It queues until idle (`WHEN_IDLE`), interrupts with `NEXT_INVOCATION`, can confirm exact native input on the originally pinned root
+  (`transcripts/antigravity`) and never reports `replaced` ([ADR 0009](docs/decisions/0009-antigravity-route.md)).
   `doctor` fails for an Antigravity session whose directory cannot be listed or whose server
   does not answer, and counts those that publish no server.
 - `wiring`: the one place that turns env and config into the route and reader setups
