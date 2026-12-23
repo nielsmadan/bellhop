@@ -405,6 +405,23 @@ def test_session_messages_expire_but_holds_and_agent_messages_do_not(tmp_path: P
     }
 
 
+@pytest.mark.parametrize("harness", ["claude", "codex", "pi"])
+def test_transcript_confirmation_after_a_native_pin(tmp_path: Path, harness: str) -> None:
+    conn = connect(tmp_path / "bellhop.sqlite")
+    native = insert_message(conn, make_message(1, harness="antigravity"))
+    pin = ProcessGeneration(73, "2026-12-23T00:01:02Z")
+    assert claim(conn, native.id, Push("s1", "native", 0, tmp_path / "log", pin), NOW)
+    record_outcome(conn, native.id, PushResult("accepted", "ok"), NOW)
+    confirm(conn, native.id, NOW)
+    ordinary = insert_message(conn, make_message(2, harness=harness))
+    assert claim(conn, ordinary.id, Push("s2", "fake", 0), NOW)
+    record_outcome(conn, ordinary.id, PushResult("accepted", "ok"), NOW)
+    assert has_work(conn, NOW)
+    assert [row.id for row in awaiting_confirmation(conn, NOW)] == [ordinary.id]
+    confirm(conn, ordinary.id, NOW)
+    assert not has_work(conn, NOW)
+
+
 def test_confirmation_ends_the_work_and_a_gone_session_fails_only_its_pushes(
     tmp_path: Path,
 ) -> None:
