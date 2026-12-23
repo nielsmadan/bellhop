@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 
 from bellhop.codex_names import named
 from bellhop.errors import HlsUnavailable
-from bellhop.models import HARNESSES, PHASES, Harness, Session
+from bellhop.models import HARNESSES, PHASES, Harness, ProcessGeneration, Session
 from bellhop.paths import configured_dir, data_home
 from bellhop.text import first_line
 
@@ -195,6 +196,7 @@ def _session(raw: Mapping[str, object], harness: Harness) -> Session:
         process_started_at=_optional_timestamp(process.get("startedAt")),
         tmux_pane=_optional_text(tmux.get("pane")),
         tmux_socket=_optional_text(tmux.get("socket")),
+        generation=_generation(process) if harness == "antigravity" else None,
     )
 
 
@@ -212,6 +214,18 @@ def _text(value: object) -> str:
     if not isinstance(value, str) or not value:
         raise _Malformed
     return value
+
+
+def _generation(process: Mapping[str, object]) -> ProcessGeneration | None:
+    pid = _optional_int(process.get("pid"))
+    start = process.get("startedAt")
+    if pid is None or pid <= 0 or not isinstance(start, str):
+        return None
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z", start
+    ):
+        return None
+    return ProcessGeneration(pid, start) if _optional_timestamp(start) is not None else None
 
 
 def _optional_text(value: object) -> str | None:

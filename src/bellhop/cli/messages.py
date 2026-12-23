@@ -152,7 +152,7 @@ def wait_for_confirmation(
     stored: Message, session: Session, seconds: float, ctx: Context
 ) -> Message:
     reader = ctx.readers(session, binding_for(session, ctx.bindings))
-    if reader is None or stored.transcript_offset is None:
+    if (reader is None and stored.transcript_prefix is None) or stored.transcript_offset is None:
         ctx.warnings.append("cannot confirm: no transcript to read for this session")
         return stored
     deadline = time.monotonic() + seconds

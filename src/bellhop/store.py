@@ -17,13 +17,14 @@ from bellhop.models import (
     Binding,
     Message,
     MessageState,
+    ProcessGeneration,
     PushOutcome,
     PushResult,
     TargetKind,
     Urgency,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BUSY_TIMEOUT_SECONDS = 30.0
 WAL_RETRY_SECONDS = 0.05
 SNAPSHOT_ATTEMPTS = 3
@@ -86,7 +87,13 @@ V2 = (
     WHERE state IN ('pending', 'sending', 'sent')""",
 )
 V3 = ("ALTER TABLE messages ADD COLUMN transcript TEXT",)
-MIGRATIONS: tuple[tuple[str, ...], ...] = (V1, V2, V3)
+V4 = (
+    "ALTER TABLE messages ADD COLUMN target_pid INTEGER",
+    "ALTER TABLE messages ADD COLUMN target_started_at TEXT",
+    "ALTER TABLE messages ADD COLUMN transcript_prefix TEXT",
+    "ALTER TABLE messages ADD COLUMN envelope_waiting INTEGER",
+)
+MIGRATIONS: tuple[tuple[str, ...], ...] = (V1, V2, V3, V4)
 OPEN = "state IN ('pending', 'sending', 'sent')"
 DELIVERABLE = """((state = 'pending' AND urgency != 'hold' AND (target_kind = 'session'
     OR EXISTS (SELECT 1 FROM bindings WHERE bindings.agent = messages.target
@@ -400,6 +407,7 @@ def migrate(conn: sqlite3.Connection, path: Path) -> None:
 
 
 def _message(row: sqlite3.Row) -> Message:
+    columns = row.keys()
     return Message(
         seq=row["seq"],
         id=row["id"],
@@ -422,6 +430,13 @@ def _message(row: sqlite3.Row) -> Message:
         created_at=parse_iso(row["created_at"]) or datetime.min.replace(tzinfo=UTC),
         sent_at=parse_iso(row["sent_at"]),
         confirmed_at=parse_iso(row["confirmed_at"]),
+        transcript_prefix=row["transcript_prefix"] if "transcript_prefix" in columns else None,
+        envelope_waiting=row["envelope_waiting"] if "envelope_waiting" in columns else None,
+        generation=(
+            ProcessGeneration(row["target_pid"], row["target_started_at"])
+            if "target_pid" in columns and row["target_pid"] and row["target_started_at"]
+            else None
+        ),
     )
 
 
@@ -531,15 +546,32 @@ class Push:
     route: str
     offset: int | None = None
     transcript: Path | None = None
+    generation: ProcessGeneration | None = None
+    transcript_prefix: str | None = None
+    envelope_waiting: int | None = None
 
 
 def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) -> bool:
     transcript = str(push.transcript) if push.transcript else None
     with write(conn):
         cursor = conn.execute(
-            """UPDATE messages SET state = 'sending', session_id = ?, route = ?,
-            transcript_offset = ?, transcript = ?, sent_at = ? WHERE id = ? AND state = 'pending'""",
-            (push.session_id, push.route, push.offset, transcript, iso(now), message_id),
+            """UPDATE messages SET state = 'sending', session_id = :session, route = :route,
+            transcript_offset = :offset, transcript = :path, sent_at = :now, target_pid = :pid,
+            target_started_at = :started, transcript_prefix = :prefix, envelope_waiting = :waiting
+            WHERE id = :id AND state = 'pending'
+            AND (target_pid IS NULL OR (target_pid = :pid AND target_started_at = :started))""",
+            {
+                "session": push.session_id,
+                "route": push.route,
+                "offset": push.offset,
+                "path": transcript,
+                "prefix": push.transcript_prefix,
+                "waiting": push.envelope_waiting,
+                "now": iso(now),
+                "id": message_id,
+                "pid": push.generation.pid if push.generation else None,
+                "started": push.generation.started_at if push.generation else None,
+            },
         )
     return cursor.rowcount == 1
 

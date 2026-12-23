@@ -18,7 +18,8 @@ import pytest
 
 from bellhop import store
 from bellhop.errors import BellhopError
-from bellhop.models import Binding, PushResult
+from bellhop.jsonout import message_object
+from bellhop.models import Binding, ProcessGeneration, PushResult
 from bellhop.store import (
     ABANDONED_DETAIL,
     AWAITING_SQL,
@@ -100,8 +101,29 @@ def test_a_newer_schema_is_refused(tmp_path: Path) -> None:
     path = tmp_path / "bellhop.sqlite"
     connect(path).execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
 
-    with pytest.raises(BellhopError, match="has schema version 99; this bellhop reads up to 3"):
+    with pytest.raises(
+        BellhopError, match=f"has schema version 99; this bellhop reads up to {SCHEMA_VERSION}"
+    ):
         connect(path)
+
+
+def test_generation_is_durable_before_transport_and_cannot_change_on_retry(tmp_path: Path) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    conn = connect(path)
+    message = insert_message(conn, make_message(1, harness="antigravity"))
+    pin = ProcessGeneration(73, "2026-12-23T00:01:02.000000001Z")
+    sending = Push("s1", "antigravity-language-server", 30, tmp_path / "log", pin)
+    assert claim(conn, message.id, sending, NOW)
+    observed = store.get_message(connect(path), message.id)
+    assert observed.state == "sending"
+    assert message_object(observed)["target"]["process_generation"] == {  # type: ignore[index]
+        "pid": 73,
+        "started_at": "2026-12-23T00:01:02.000000001Z",
+    }
+    record_outcome(conn, message.id, PushResult("busy", "unwritten"), NOW)
+    assert not claim(conn, message.id, replace(sending, generation=replace(pin, pid=80)), NOW)
+    assert store.get_message(conn, message.id).generation == pin
+    assert claim(conn, message.id, sending, NOW)
 
 
 def test_two_processes_creating_the_store_at_once_both_succeed(tmp_path: Path) -> None:

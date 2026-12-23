@@ -17,6 +17,7 @@ from bellhop.store import (
     set_degraded,
 )
 from bellhop.transcripts import TranscriptReader
+from bellhop.transcripts.antigravity import checkpoint, contains_input, root_path
 
 BUSY_PHASES = frozenset({"permission", "compacting", "unknown"})
 
@@ -87,9 +88,16 @@ def push(
     route, reader = channel.route, channel.reader
     offset = reader.size(session) if reader is not None else None
     transcript = reader.path(session) if reader is not None and offset is not None else None
-    if not claim(conn, message.id, Push(session.session_id, route.name, offset, transcript), now):
-        return get_message(conn, message.id)
     waiting = holds_for_session(conn, session.session_id)
+    generation = session.generation if message.target_kind == "session" else None
+    native = checkpoint(session) if generation is not None else None
+    capture = (
+        Push(session.session_id, route.name, native[1], native[0], generation, native[2], waiting)
+        if native is not None
+        else Push(session.session_id, route.name, offset, transcript, generation)
+    )
+    if not claim(conn, message.id, capture, now):
+        return get_message(conn, message.id)
     text = render(message.id, message.sender, message.body, waiting)
     try:
         result = route.push(session, text, interrupt=interrupt)
@@ -108,7 +116,27 @@ def push_waiting(
 
 
 def seen(message: Message, session: Session, reader: TranscriptReader | None) -> bool:
-    if reader is None or message.transcript_offset is None:
+    if message.transcript_offset is None:
+        return False
+    if message.harness == "antigravity" or session.harness == "antigravity":
+        return (
+            message.harness == session.harness
+            and message.target_kind == "session"
+            and message.target == session.session_id
+            and message.generation is not None
+            and message.generation == session.generation
+            and message.transcript is not None
+            and message.transcript_prefix is not None
+            and message.envelope_waiting is not None
+            and message.transcript == root_path(session)
+            and contains_input(
+                message.transcript,
+                message.transcript_offset,
+                message.transcript_prefix,
+                render(message.id, message.sender, message.body, message.envelope_waiting),
+            )
+        )
+    if reader is None:
         return False
     return reader.contains(
         session,

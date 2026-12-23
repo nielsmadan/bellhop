@@ -20,6 +20,12 @@ PHASES: Mapping[str, Phase] = {
 
 
 @dataclass(frozen=True)
+class ProcessGeneration:
+    pid: int
+    started_at: str
+
+
+@dataclass(frozen=True)
 class Session:
     session_id: str
     binding_id: str
@@ -33,6 +39,7 @@ class Session:
     process_started_at: datetime | None
     tmux_pane: str | None
     tmux_socket: str | None
+    generation: ProcessGeneration | None = None
 
 
 type Urgency = Literal["now", "idle", "hold"]
@@ -74,6 +81,9 @@ class Message:
     created_at: datetime
     sent_at: datetime | None
     confirmed_at: datetime | None
+    generation: ProcessGeneration | None = None
+    transcript_prefix: str | None = None
+    envelope_waiting: int | None = None
 
 
 @dataclass(frozen=True)
