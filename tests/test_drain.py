@@ -35,7 +35,7 @@ from bellhop.drain import (
 from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
 from bellhop.launch import Progress, StartCheck, expired, failure
-from bellhop.models import Binding, PushResult, Session
+from bellhop.models import Binding, ProcessGeneration, PushResult, Session
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
@@ -178,6 +178,27 @@ def test_a_busy_outcome_keeps_the_message_for_a_later_tick(world: World) -> None
     world.advance(3)
     tick(world.deps, state)
     assert get_message(world.conn, stored.id).state == "sent"
+
+
+def test_replaced_busy_target_does_not_block_the_next_unattempted_message(world: World) -> None:
+    first, second = [
+        insert_message(world.conn, make_message(n, harness="antigravity")) for n in (1, 2)
+    ]
+    pin = ProcessGeneration(4242, "2026-11-13T09:00:00Z")
+    session = replace(world.sessions[0], harness="antigravity", generation=pin)
+    world.sessions = [session]
+    world.route = FakeRoute(outcomes=["busy", "accepted"])
+    state = State()
+    tick(world.deps, state)
+    assert get_message(world.conn, first.id).generation == pin
+    world.sessions = [replace(session, generation=replace(pin, started_at="2026-11-13T09:01:00Z"))]
+    world.advance(60)
+    tick(world.deps, state)
+    retired = get_message(world.conn, first.id)
+    assert (retired.state, retired.detail) == ("failed", "session replaced in its process")
+    tick(world.deps, state)
+    assert get_message(world.conn, second.id).state == "sent"
+    assert pushed_bodies(world) == ["body 1", "body 2"]
 
 
 def test_survives_hls_failing_for_several_ticks(world: World) -> None:

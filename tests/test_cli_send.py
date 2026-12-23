@@ -14,6 +14,8 @@ from typing import Any
 import pytest
 
 from bellhop.cli import main
+from bellhop.cli.context import Context
+from bellhop.errors import HlsUnavailable
 from bellhop.models import PushResult, Session
 from bellhop.routes.endpoint import PING_SECONDS
 from bellhop.routes.fake import FakeRoute
@@ -84,13 +86,14 @@ def test_confirm_waits_for_the_receivers_transcript(bell: Bell) -> None:
 
 
 @pytest.mark.parametrize(
-    ("later_start", "expected"),
+    ("later_start", "expected", "transient"),
     [
-        (None, "sent"),
-        ("2026-11-13T09:00:00.000000002Z", "sent"),
-        (ANTIGRAVITY_GENERATION.started_at, "confirmed"),
+        (None, "sent", False),
+        ("2026-11-13T09:00:00.000000002Z", "sent", False),
+        (ANTIGRAVITY_GENERATION.started_at, "confirmed", False),
+        (ANTIGRAVITY_GENERATION.started_at, "confirmed", True),
     ],
-    ids=["missing", "changed", "unchanged"],
+    ids=["missing", "changed", "unchanged", "lookup-recovers"],
 )
 def test_antigravity_confirm_does_not_use_the_pre_push_session_snapshot(
     bell: Bell,
@@ -98,7 +101,19 @@ def test_antigravity_confirm_does_not_use_the_pre_push_session_snapshot(
     monkeypatch: pytest.MonkeyPatch,
     later_start: str | None,
     expected: str,
+    transient: bool,
 ) -> None:
+    if transient:
+        lookup = Context.fresh_session
+        failures = [True]
+
+        def recover(ctx: Context, session_id: str, budget: float) -> Session | None:
+            if failures:
+                failures.pop()
+                raise HlsUnavailable("temporary fixture failure")
+            return lookup(ctx, session_id, budget)
+
+        monkeypatch.setattr(Context, "fresh_session", recover)
     sid = ANTIGRAVITY_SESSION
     record = FakeHls.record(
         "antigravity",
@@ -118,7 +133,14 @@ def test_antigravity_confirm_does_not_use_the_pre_push_session_snapshot(
 
     monkeypatch.setattr(FakeRoute, "push", rollover)
     code, payload = bell.run(
-        "send", "--session-only", sid, "synthetic", "--from", "ops", "--confirm", "0.3"
+        "send",
+        "--session-only",
+        sid,
+        "synthetic",
+        "--from",
+        "ops",
+        "--confirm",
+        "2" if transient else "0.3",
     )
     assert code == 0
     message = payload_message(payload)

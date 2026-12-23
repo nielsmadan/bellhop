@@ -16,7 +16,7 @@ A successful command:
 `warnings` lists problems that did not stop the command: hooklinesinker `problems`, skipped hls
 records, unknown message ids for `status`, `cannot start the drainer: <reason>` (the command still
 succeeds), and for `send --confirm` either `not confirmed within Ns` or `cannot confirm: no
-transcript to read for this session` (returned at once). A `send --wake` that starts or queues
+transcript to read for this session` (returned at once). Antigravity reports `cannot confirm: no usable pre-push transcript checkpoint for this session` when the required checkpoint is unavailable. A `send --wake` that starts or queues
 behind a start warns `--confirm does not wait for a message that starts its agent` when it was
 given `--confirm`: this is routine for a wake, and the message is confirmed later like any other
 (`bellhop status <id>`). A wake that cannot start the agent warns

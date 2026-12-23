@@ -167,11 +167,11 @@ def wait_for_confirmation(
             try:
                 observed = ctx.fresh_session(session.session_id, deadline - time.monotonic())
             except BellhopError:
-                break
+                observed = None
         if observed is not None:
             current = confirm_if_seen(ctx.conn, current, observed, reader, ctx.now())
         if current.state == "sent":
-            time.sleep(CONFIRM_POLL_SECONDS)
+            time.sleep(max(0, min(CONFIRM_POLL_SECONDS, deadline - time.monotonic())))
     if current.state == "sent":
         ctx.warnings.append(f"not confirmed within {seconds:g}s")
     return current

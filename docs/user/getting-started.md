@@ -96,8 +96,9 @@ then says "Running without the shared background server" and has no route. See
 **Antigravity.** Nothing to install. bellhop reaches an interactive `agy` through the language
 server it runs on 127.0.0.1, found by the file agy publishes for it in
 `~/.gemini/antigravity-cli/daemon`. A session started with `--print`, `stream-json` output or
-`--no-server` publishes none and cannot be reached. bellhop cannot launch agy, and it cannot
-confirm a message there: it stays `sent`. See [ADR 0009](../decisions/0009-antigravity-route.md).
+`--no-server` publishes none and cannot be reached. Bellhop cannot launch agy. For an interactive
+conversation, Bellhop can confirm an exact native input record on the pinned original root and
+process. Without that evidence the message stays `sent`. See [ADR 0009](../decisions/0009-antigravity-route.md).
 
 ## 4. Check
 
