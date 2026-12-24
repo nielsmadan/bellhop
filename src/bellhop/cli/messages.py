@@ -29,6 +29,7 @@ from bellhop.store import (
     EXPIRED_DETAIL,
     GONE_DETAIL,
     REPLACED_DETAIL,
+    SETTLED_DETAIL,
     find_by_key,
     get_binding,
     get_message,
@@ -395,6 +396,9 @@ def status(args: argparse.Namespace, ctx: Context) -> int:
 def settle(args: argparse.Namespace, ctx: Context) -> int:
     found = settle_pending(ctx.conn, args.ids, ctx.now())
     ctx.kick()
+    for message in found:
+        if message.detail == SETTLED_DETAIL:
+            ctx.trace("message", **message_object(message))
     return emit_messages(found, args, ctx)
 
 

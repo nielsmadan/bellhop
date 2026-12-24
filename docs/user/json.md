@@ -59,7 +59,7 @@ Returned by `send` (`message`), and in lists by `status`, `settle` and `inbox` (
 | `urgency` | `now`, `idle` or `hold` |
 | `state` | see below |
 | `degraded_from` | `now` when a `now` message went out as `idle` because the route cannot interrupt (by `send` or later by the drainer); the original urgency when `--or-hold` turned it into a `hold`; else null. Only `urgency: "hold"` means the message was held; a non-null `degraded_from` alone does not |
-| `route` | the route that took the push (`claude-relay`, `claude-socket`, `codex-app-server`, `pi-extension`, `antigravity-language-server`, …), `launch` for the first message of a start (passed as the agent's prompt argument), or `none` (the string; `sessions[].route` uses `null` instead) |
+| `route` | the route that took the push, or that last answered `busy` (`claude-relay`, `claude-socket`, `codex-app-server`, `pi-extension`, `antigravity-language-server`, …), `launch` for the first message of a start (passed as the agent's prompt argument), or `none` (the string; `sessions[].route` uses `null` instead) |
 | `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `settled before delivery`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
 | `created_at` | when it was stored |
 | `sent_at` | when the push was accepted; null unless `state` is `sent` or `confirmed` |
@@ -88,7 +88,7 @@ States:
 |---|---|
 | `send` | `message` |
 | `status <id>…` | `messages`: the known ids in the order asked; unknown ids go to `warnings`. A `sent` message whose session is live is checked against its transcript first, so `status` can return it `confirmed` |
-| `settle <id>…` | `messages`: as for `status`, the known ids in the order asked, unknown ids in `warnings`, but no transcript is checked and hooklinesinker is not asked. A `pending` message becomes `read`, except the first message of a start (route `launch`), which stays `pending`. A message in any other state is unchanged, and the exit code is 0 either way. A `sending` message can still return to `pending`: settle it again |
+| `settle <id>…` | `messages`: as for `status`, the known ids in the order asked, unknown ids in `warnings`, but no transcript is checked and hooklinesinker is not asked. A `pending` message becomes `read`, except the first message of a start (route `launch`), which stays `pending`. A message in any other state is unchanged, and the exit code is 0 either way. A `sending` message can still return to `pending`: settle it again while the answer says `sending` |
 | `inbox` | `messages`: the `hold` items taken (or seen, with `--peek`), each with its text in `body` |
 | `sessions` | `sessions`: `session_id`, `harness`, `title`, `cwd`, `phase` (`idle`, `working`, `permission`, `compacting`, `unknown`), `observed_at`, `agent` (bound name or null), `reachable`, `reachability_checked`, `route` (or null), `reason` (why a checked session is unreachable, otherwise null), `pending` (pending messages for the session and its agent). Checks run after filtering and stop after 5 s. Unchecked rows show `reachability_checked: false` and `reachable: false`. A warning counts rows skipped by the time limit. With `--no-probe`, all rows are unchecked |
 | `whoami` | `session`: `session_id`, `harness`, `title`, `agent` |

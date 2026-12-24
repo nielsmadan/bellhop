@@ -648,7 +648,7 @@ def record_outcome(
                 WHERE id = ? AND state = 'sending'""",
                 (state, result.detail, iso(now), finished, message_id),
             )
-    return get_message(conn, message_id)
+        return get_message(conn, message_id)
 
 
 def sweep_sending(conn: sqlite3.Connection, claimed_before: datetime) -> int:
@@ -916,7 +916,7 @@ def launch_message(conn: sqlite3.Connection, agent: str) -> Message | None:
     return _message(row) if row else None
 
 
-def _settle_start(
+def _update_start(
     conn: sqlite3.Connection, before: Binding, after: Binding, sets: str, values: list[object]
 ) -> bool:
     with write(conn):
@@ -931,7 +931,7 @@ def _settle_start(
 
 
 def open_start(conn: sqlite3.Connection, before: Binding, after: Binding) -> bool:
-    return _settle_start(
+    return _update_start(
         conn, before, after, "detail = ?", [f"{OPENED_DETAIL} {after.tmux_target}"]
     )
 
@@ -943,7 +943,7 @@ def finish_start(
     now: datetime,
     transcript: Path | None = None,
 ) -> bool:
-    return _settle_start(
+    return _update_start(
         conn,
         before,
         after,
@@ -957,14 +957,14 @@ def fail_start(
     conn: sqlite3.Connection, before: Binding, after: Binding, now: datetime, *, prompted: bool
 ) -> bool:
     if prompted:
-        return _settle_start(
+        return _update_start(
             conn,
             before,
             after,
             "state = 'sent', session_id = ?, sent_at = ?, detail = ?",
             [after.session_id, iso(now), f"{UNKNOWN_DETAIL}; {after.detail}"],
         )
-    return _settle_start(
+    return _update_start(
         conn,
         before,
         after,
@@ -994,7 +994,8 @@ def abandon_values(now: datetime) -> list[object]:
 def set_degraded(conn: sqlite3.Connection, message_id: str, degraded_from: Urgency) -> Message:
     with write(conn):
         conn.execute(
-            "UPDATE messages SET degraded_from = ? WHERE id = ? AND degraded_from IS NULL",
+            """UPDATE messages SET degraded_from = ?
+            WHERE id = ? AND degraded_from IS NULL AND state = 'pending'""",
             (degraded_from, message_id),
         )
     return get_message(conn, message_id)

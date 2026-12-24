@@ -24,6 +24,7 @@ from bellhop.routes import Route, RouteFinder
 from bellhop.store import (
     GONE_DETAIL,
     REPLACED_DETAIL,
+    SETTLED_DETAIL,
     abandon_starts,
     awaiting_confirmation,
     bindings,
@@ -224,7 +225,7 @@ def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view
     if not route.reachable(session):
         return
     channel = Channel(route, deps.readers(session, binding))
-    if push_waiting(deps.conn, message, session, channel, view.now).state != "read":
+    if push_waiting(deps.conn, message, session, channel, view.now).detail != SETTLED_DETAIL:
         state.pushed[session.session_id] = Pushed(view.now, session.observed_at)
 
 
@@ -244,7 +245,7 @@ def first_transcript(deps: Deps, live: Binding, sessions: Sequence[Session]) -> 
     return reader.path(session) if reader is not None and session is not None else None
 
 
-def _settle(
+def _apply_progress(
     deps: Deps, binding: Binding, progress: Progress, sessions: Sequence[Session], now: datetime
 ) -> None:
     if progress.state == "ready":
@@ -268,7 +269,7 @@ def _complete_start(
             return
         reason = f"not ready after {STARTUP.seconds}s ({type(error).__name__}: {error})"
         progress = failure(binding, reason, now)
-    _settle(deps, binding, progress, sessions, now)
+    _apply_progress(deps, binding, progress, sessions, now)
 
 
 def _complete_starts(

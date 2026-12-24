@@ -99,8 +99,8 @@ See [sharing or rolling back the store](getting-started.md#4-check).
 
 ## Settling
 
-When the receiver already has a text by another way, the sender can say so, and bellhop never
-pushes it:
+When the receiver already has a text by another way, the sender can say so, and bellhop does
+not push it if it is still waiting:
 
 ```sh
 bellhop settle bh_242e6d6e0aab bh_9c6a3ce596eb
@@ -109,7 +109,7 @@ bellhop settle bh_242e6d6e0aab bh_9c6a3ce596eb
 Each `pending` message, of any urgency, becomes `read` with detail `settled before delivery`, and
 no longer holds back the messages behind it. A repeated `--key` of a settled message pushes
 nothing. Messages in any other state are left as they are, which is not an error, so settling twice
-is fine. An unknown id gets a warning, as with `status`. Two cases stay deliverable:
+is fine. An unknown id gets a warning, as with `status`. There are two exceptions:
 
 - The first message of a start (route `launch`) stays `pending`: its text is already the agent's
   prompt argument.

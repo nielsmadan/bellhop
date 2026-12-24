@@ -68,7 +68,8 @@ middle of an edit.
 | `failed` | not delivered; `detail` says why |
 
 When the receiver already has your text by another way, `bellhop settle <id>...` keeps a `pending`
-message from being pushed.
+message from being pushed. It leaves the first message of an agent start `pending`. If it answers
+`sending`, settle again: that push may still return to `pending`.
 
 `sent` is not proof the receiver acted on it; `confirmed` means it reached the receiver's
 transcript. Do not resend a `sent` message: a repeat would arrive twice.

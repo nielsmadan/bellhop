@@ -1207,6 +1207,35 @@ def test_a_claim_lost_to_another_sender_still_paces(world: World) -> None:
     assert world.route.pushes == []
 
 
+def test_a_push_answered_busy_still_paces(world: World) -> None:
+    two_waiting(world)
+    world.route = FakeRoute(outcomes=["busy", "accepted"])
+    state = State()
+
+    tick(world.deps, state)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 1"]
+    assert get_message(world.conn, FIRST).state == "pending"
+
+
+def test_a_message_settled_during_a_busy_push_can_be_settled_again(world: World) -> None:
+    insert_message(world.conn, make_message(1))
+    world.route = HookedRoute(
+        outcomes=["busy"], during_push=lambda: settle_pending(world.conn, [FIRST], NOW)
+    )
+    state = State()
+
+    tick(world.deps, state)
+    assert get_message(world.conn, FIRST).state == "pending"
+    settle_pending(world.conn, [FIRST], NOW)
+    world.advance(3)
+    tick(world.deps, state)
+
+    assert get_message(world.conn, FIRST).state == "read"
+    assert pushed_bodies(world) == ["body 1"]
+
+
 def test_settled_messages_do_not_keep_the_drainer_running(world: World) -> None:
     two_waiting(world)
     settle_pending(world.conn, [FIRST, "bh_000000000002"], NOW)

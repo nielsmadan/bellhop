@@ -22,12 +22,6 @@ def busy(bell: Bell) -> None:
     bell.route(ALPHA, queues_until_idle=False, busy=True)
 
 
-def messages(payload: dict[str, object]) -> list[dict[str, object]]:
-    found = payload["messages"]
-    assert isinstance(found, list)
-    return found
-
-
 def test_settle_reads_what_waits_and_reports_every_known_id(bell: Bell) -> None:
     delivered = send(bell, "delivered")
     busy(bell)
@@ -38,11 +32,30 @@ def test_settle_reads_what_waits_and_reports_every_known_id(bell: Bell) -> None:
     code, payload = bell.run("settle", *asked, "bh_ffffffffffff")
 
     assert code == 0
-    assert [(m["id"], m["state"]) for m in messages(payload)] == list(
+    assert [(m["id"], m["state"]) for m in payload["messages"]] == list(
         zip(asked, ["read", "read", "sent"], strict=True)
     )
     assert payload["warnings"] == ["unknown message id bh_ffffffffffff"]
     check_golden("settle", payload)
+
+
+def test_the_log_shows_the_state_settle_left_a_message_in(bell: Bell) -> None:
+    busy(bell)
+    waiting = str(send(bell, "waiting")["id"])
+
+    delivered = str(send(bell, "delivered", "--urgency", "hold")["id"])
+    bell.run("inbox", "--target", ALPHA)
+
+    bell.run("settle", waiting, delivered)
+    _, payload = bell.run("log", waiting)
+    _, other = bell.run("log", delivered)
+
+    untouched = other["events"]
+    assert isinstance(untouched, list)
+    assert [e["state"] for e in untouched if e["event"] == "message"] == ["pending"]
+    events = payload["events"]
+    assert isinstance(events, list)
+    assert [e["state"] for e in events if e["event"] == "message"] == ["pending", "read"]
 
 
 def test_settle_takes_many_ids_at_once_and_again(bell: Bell) -> None:
@@ -53,8 +66,8 @@ def test_settle_takes_many_ids_at_once_and_again(bell: Bell) -> None:
     code, again = bell.run("settle", *ids)
 
     assert code == 0
-    assert [m["id"] for m in messages(first)] == ids
-    assert {m["state"] for m in messages(first)} == {"read"}
+    assert [m["id"] for m in first["messages"]] == ids
+    assert {m["state"] for m in first["messages"]} == {"read"}
     assert again == first
 
 
@@ -115,7 +128,7 @@ def test_settle_needs_no_hooklinesinker_and_rechecks_no_transcript(bell: Bell) -
 
     code, payload = bell.run("settle", str(sent["id"]))
 
-    assert (code, messages(payload)[0]["state"], payload["warnings"]) == (0, "sent", [])
+    assert (code, payload["messages"][0]["state"], payload["warnings"]) == (0, "sent", [])
     assert bell.hls.calls() == calls
 
 
@@ -162,7 +175,7 @@ def test_settle_leaves_the_message_that_starts_an_agent_and_takes_the_one_behind
 
     _, payload = bell.run("settle", *ids)
 
-    assert [(m["state"], m["route"]) for m in messages(payload)] == [
+    assert [(m["state"], m["route"]) for m in payload["messages"]] == [
         ("pending", "launch"),
         ("read", "none"),
     ]

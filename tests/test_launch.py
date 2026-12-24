@@ -520,8 +520,9 @@ def test_an_app_server_that_does_not_answer_has_no_thread_yet(short_tmp: Path) -
     assert find_thread(short_tmp / "missing.sock", "bh_1") is None
 
 
+@pytest.mark.parametrize("settled", [False, True], ids=["waiting", "settle asked"])
 def test_the_checker_finds_a_codex_thread_through_its_app_server(
-    short_tmp: Path, tmp_path: Path, fake_tmux: FakeTmux
+    short_tmp: Path, tmp_path: Path, fake_tmux: FakeTmux, settled: bool
 ) -> None:
     conn = connect(tmp_path / "s.sqlite")
     socket = short_tmp / "app.sock"
@@ -529,7 +530,8 @@ def test_the_checker_finds_a_codex_thread_through_its_app_server(
     begin_start(
         conn, binding, make_message(1, target_kind="agent", target="enki", route="launch"), NOW
     )
-    settle_pending(conn, ["bh_000000000001"], NOW)
+    if settled:
+        settle_pending(conn, ["bh_000000000001"], NOW)
     fake_tmux.show("› Ask Codex\n? for shortcuts\nContext 1% used\n")
     check = start_checker(
         conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)

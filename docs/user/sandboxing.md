@@ -52,7 +52,8 @@ text under the sender name the row carries:
 
 **What it allows:** a sandboxed agent can put any text, under any sender name, into any session
 bellhop can reach, including unsandboxed agents that may act on it. Messages are unauthenticated
-by design. It can also read every message in the store, and `trace.jsonl`, which records the
+by design. With `bellhop settle` it can mark any waiting message `read`, so that it is never
+pushed. It can also read every message in the store, and `trace.jsonl`, which records the
 bellhop command lines every session ran, message texts given as arguments included.
 
 hooklinesinker also asks tmux for each session's pane; without access to the tmux socket
