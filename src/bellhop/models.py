@@ -40,6 +40,7 @@ class Session:
     tmux_pane: str | None
     tmux_socket: str | None
     generation: ProcessGeneration | None = None
+    background_tasks: int = 0
 
 
 type Urgency = Literal["now", "idle", "hold"]

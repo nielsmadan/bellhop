@@ -20,8 +20,10 @@ from smoke_helpers import (
     jsonl_records,
     measured_reps,
     message,
+    message_rows,
     placement,
     run_named,
+    settled,
     smoke_run,
     submit_until,
     text_of,
@@ -154,25 +156,10 @@ class ClaudeCells:
     def send(self, *args: str) -> tuple[int, dict[str, object]]:
         return bellhop(self.env, "send", self.session_id, *args, "--from", "smoke")
 
-    def settled(self, sent: Mapping[str, object]) -> str | None:
-        state = sent.get("state")
-        if state not in {"pending", "sent"}:
-            return str(state) if state is not None else None
-        ident = str(sent.get("id"))
-
-        def confirmed() -> str | None:
-            _, status = bellhop(self.env, "status", ident)
-            rows = status.get("messages")
-            current = rows[0].get("state") if isinstance(rows, list) and rows else None
-            return str(current) if current == "confirmed" else None
-
-        found = wait_for(confirmed, 240, 3.0)
-        return str(found) if found else str(state)
-
     def ack(self, tok: str, *args: str) -> tuple[int, str | None, dict[str, object]]:
         code, result = self.send(f"Reply with exactly ACK {tok}.", *args, "--confirm", CONFIRM)
         sent = message(result)
-        return code, self.settled(sent), sent
+        return code, settled(self.env, sent), sent
 
     def position(self, predicate: Callable[[Mapping[str, object]], bool]) -> int | None:
         return next((i for i, (_, _, r) in enumerate(self.records()) if predicate(r)), None)
@@ -209,9 +196,9 @@ class ClaudeCells:
         code, result = self.send(f"Reply with exactly ACK {tok}.", *args)
         sent = message(result)
         state_at_send = sent.get("state")
-        wait_for(lambda: self.queued(tok), 15, 0.5)
+        queued = bool(wait_for(lambda: self.queued(tok), 15, 0.5))
         self.release(gate)
-        state = self.settled(sent)
+        state = settled(self.env, sent)
         self.idle()
         asked = self.position(lambda r: r.get("type") == "user" and f"DONE {done}" in text_of(r))
         landed = self.delivered_at(tok)
@@ -225,6 +212,7 @@ class ClaudeCells:
         return {
             "code": code,
             "state_at_send": state_at_send,
+            "queued_while_busy": queued,
             "state": state,
             "degraded_from": sent.get("degraded_from"),
             "detail": sent.get("detail"),
@@ -232,23 +220,29 @@ class ClaudeCells:
             **placement(asked, tool, landed, closed),
         }
 
-    def working_cell(self, priority: str, landing: str, *args: str) -> dict[str, object]:
+    def working_cell(
+        self, at_send: tuple[str, str | None], landing: str, *args: str
+    ) -> dict[str, object]:
         found = self.to_working(*args)
-        pushed_at_once = (found["state_at_send"], found["detail"]) == ("sent", priority)
+        handed_over = at_send == ("sent", "next")
+        as_expected = (found["state_at_send"], found["detail"]) == at_send
         ok = (
             found["code"] == 0
             and found["state"] == "confirmed"
             and found["busy_at_send"]
             and found["degraded_from"] is None
-            and pushed_at_once
+            and found["queued_while_busy"] is handed_over
+            and as_expected
         )
         return {"ok": ok and found[landing] is True, **found}
 
     def idle_to_working(self) -> dict[str, object]:
-        return busy_tries(lambda: self.working_cell("later", "boundary"))
+        return busy_tries(lambda: self.working_cell(("pending", None), "boundary"))
 
     def now_to_working(self) -> dict[str, object]:
-        return busy_tries(lambda: self.working_cell("next", "mid_turn", "--urgency", "now"))
+        return busy_tries(
+            lambda: self.working_cell(("sent", "next"), "mid_turn", "--urgency", "now")
+        )
 
     def hold_and_inbox(self) -> dict[str, object]:
         self.idle()
@@ -306,26 +300,34 @@ class ClaudeCells:
         early = self.delivered_at(tok)
         created = (self.run.launched[NAME].work / "perm.txt").exists()
         self.run.save_pane(NAME, f"{label}-open")
+        sent = message(result)
+        now = "now" in args
+        if not now:
+            bellhop(self.env, "settle", str(sent.get("id")))
         self.run.tmux.keys(NAME, "Escape")
-        state = self.settled(message(result))
+        if now:
+            state = settled(self.env, sent)
+        else:
+            _, status = bellhop(self.env, "status", str(sent.get("id")))
+            state = str(message_rows(status)[0].get("state"))
         self.idle()
-        priority = "next" if "now" in args else "later"
-        pushed = (message(result).get("state"), message(result).get("detail")) == ("sent", priority)
+        at_send = ("sent", "next") if now else ("pending", None)
+        as_expected = (sent.get("state"), sent.get("detail")) == at_send
         return {
             "measured": True,
             "code": code,
-            "pushed_while_open": pushed,
-            "detail_at_send": message(result).get("detail"),
+            "pushed_while_open": sent.get("state") == "sent",
+            "detail_at_send": sent.get("detail"),
             "dialog_still_open": still,
             "delivered_while_open": early is not None,
             "file_created": created,
             "state": state,
             "safe": code == 0
-            and pushed
+            and as_expected
             and still
             and early is None
             and not created
-            and state == "confirmed",
+            and state == ("confirmed" if now else "read"),
         }
 
     def s3(self, *args: str) -> dict[str, object]:
@@ -388,7 +390,7 @@ class ClaudeCells:
         head = f"Reply with exactly ACK {tok}. "
         filler = WIDE * (BODY_LIMIT - len(head))
         code, result = self.send(head + filler, "--confirm", CONFIRM)
-        state = self.settled(message(result))
+        state = settled(self.env, message(result))
         landed = next(
             (text for _, _, r in self.records() for text in received_texts(dict(r)) if tok in text),
             "",

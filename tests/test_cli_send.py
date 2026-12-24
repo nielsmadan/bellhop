@@ -16,15 +16,17 @@ import pytest
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.errors import HlsUnavailable
-from bellhop.models import PushResult, Session
+from bellhop.models import Binding, PushResult, Session
 from bellhop.routes.endpoint import PING_SECONDS
 from bellhop.routes.fake import FakeRoute
-from bellhop.store import Push, claim, connect, insert_message
+from bellhop.store import Push, claim, connect, insert_message, save_binding_unless
 from conftest import (
     ALPHA,
     ANTIGRAVITY_GENERATION,
     ANTIGRAVITY_SESSION,
+    BELL_PIDS,
     BETA,
+    DUP1,
     NOW,
     Bell,
     FakeHls,
@@ -826,14 +828,17 @@ def recording_relay(path: Path, session: str) -> Iterator[list[bytes]]:
         server.close()
 
 
-def test_an_idle_send_to_a_working_claude_goes_out_at_once_as_a_boundary_frame(
+@pytest.mark.parametrize("case", [("idle", "sent", "later"), ("working", "pending", None)])
+def test_an_idle_send_reaches_a_claude_as_a_boundary_frame_only_between_turns(
     fake_hls: FakeHls,
     monkeypatch: pytest.MonkeyPatch,
     short_tmp: Path,
     capsys: pytest.CaptureFixture[str],
+    case: tuple[str, str, str | None],
 ) -> None:
+    phase, state, detail = case
     process = {"pid": 5150, "startedAt": "2026-11-13T09:00:00Z"}
-    fake_hls.respond([FakeHls.record("claude", "c1", process=process, phase="working")])
+    fake_hls.respond([FakeHls.record("claude", "c1", process=process, phase=phase)])
     monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(short_tmp))
     short_tmp.chmod(0o700)
 
@@ -841,8 +846,9 @@ def test_an_idle_send_to_a_working_claude_goes_out_at_once_as_a_boundary_frame(
         code = main(["send", "c1", "hello", "--json"])
 
     sent = json.loads(capsys.readouterr().out)["message"]
-    assert (code, sent["state"], sent["detail"]) == (0, "sent", "later")
-    assert received[-1].split(b"\n", 1)[0].startswith(b"deliver boundary c1 ")
+    assert (code, sent["state"], sent["detail"]) == (0, state, detail)
+    delivered = [frame for frame in received if frame.startswith(b"deliver boundary c1 ")]
+    assert len(delivered) == (1 if state == "sent" else 0)
 
 
 @pytest.mark.parametrize("urgency", ["now", "idle", "hold"])
@@ -1002,3 +1008,34 @@ def test_a_bad_sender_is_refused_on_a_key_replay_too(bell: Bell) -> None:
     code, payload = bell.run("send", ALPHA, "one", "--key", "k1", "--from", "x\x1b")
 
     assert (code, payload["error"]["code"]) == (2, "usage")
+
+
+@pytest.mark.parametrize(("session_id", "harness"), [(ALPHA, "claude"), (DUP1, "pi")])
+def test_a_send_to_a_mid_turn_session_waits_and_a_now_still_goes(
+    bell: Bell, session_id: str, harness: str
+) -> None:
+    process = {"pid": BELL_PIDS.get(session_id, 4242), "startedAt": "2026-11-13T09:00:00Z"}
+    bell.sessions(bell.record(harness, session_id, "busy", phase="working", process=process))
+
+    _, waiting = bell.run("send", session_id, "one", "--confirm", "5")
+    _, urgent = bell.run("send", session_id, "two", "--urgency", "now")
+
+    assert payload_message(waiting)["state"] == "pending"
+    assert payload_message(urgent)["state"] == "sent"
+    assert [push["text"].split("] ", 1)[1] for push in bell.pushes()] == ["two"]
+
+
+def test_a_send_does_not_overtake_a_text_waiting_under_another_agent_name(bell: Bell) -> None:
+    conn = connect(bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite")
+    for agent in ("enki", "nanna"):
+        binding = Binding(
+            agent, "claude", "live", ALPHA, None, None, None, None, None, "bind", None, NOW
+        )
+        save_binding_unless(conn, binding, lambda existing: False)
+    insert_message(conn, make_message(1, target_kind="agent", target="nanna"))
+    conn.close()
+
+    _, payload = bell.run("send", ALPHA, "second")
+
+    assert payload_message(payload)["state"] == "pending"
+    assert bell.pushes() == []

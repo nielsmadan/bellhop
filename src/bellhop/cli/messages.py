@@ -16,7 +16,14 @@ from bellhop.cli.presentation import (
 )
 from bellhop.cli.waking import key_reused, replay_warnings, wake_locked
 from bellhop.codes import INTERNAL_ERROR, INTERRUPTED, LAUNCH_FAILED, NO_ROUTE, PUSH_REJECTED, USAGE
-from bellhop.delivery import Channel, confirm_if_seen, new_id, plan_send, push
+from bellhop.delivery import (
+    Channel,
+    confirm_if_seen,
+    holds_idle,
+    new_id,
+    plan_send,
+    push,
+)
 from bellhop.envelope import BODY_LIMIT, check_body, check_controls, clean_sender, render
 from bellhop.errors import BellhopError
 from bellhop.identity import whoami
@@ -46,6 +53,7 @@ from bellhop.targets import (
     agent_of,
     binding_for,
     live_session,
+    session_addresses,
 )
 
 CONFIRM_POLL_SECONDS = 0.2
@@ -140,7 +148,9 @@ def deliver(stored: Message, target: Target, delivery: Delivery, ctx: Context) -
     session, route = delivery.session, delivery.route
     if session is None or route is None or stored.urgency == "hold":
         return stored
-    older = older_pending(ctx.conn, addresses(target, session), stored.seq, stored.urgency)
+    held = stored.urgency == "idle" and holds_idle(route, session)
+    keys = session_addresses(session, ctx.bindings) if held else addresses(target, session)
+    older = older_pending(ctx.conn, keys, stored.seq, stored.urgency)
     plan = plan_send(stored.urgency, route, session, older_pending=older)
     if plan.degraded_from:
         stored = set_degraded(ctx.conn, stored.id, plan.degraded_from)

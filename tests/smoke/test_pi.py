@@ -16,6 +16,7 @@ from smoke_helpers import (
     message,
     placement,
     run_named,
+    settled,
     smoke_run,
     submit_until,
     text_of,
@@ -122,8 +123,7 @@ class PiCells:
 
     def ack(self, tok: str, *args: str) -> tuple[int, str | None]:
         code, payload = self.send(f"Reply with exactly ACK {tok}.", *args, "--confirm", CONFIRM)
-        state = message(payload).get("state")
-        return code, str(state) if state is not None else None
+        return code, settled(self.env, message(payload))
 
     def position(
         self, predicate: Callable[[Mapping[str, object]], bool]
@@ -163,7 +163,10 @@ class PiCells:
         busy = self.busy_with(done)
         wait_for(lambda: self.tool_started(done), TOOL_START_SECONDS, 0.5)
         tok = token()
-        code, state = self.ack(tok, *args)
+        code, payload = self.send(f"Reply with exactly ACK {tok}.", *args)
+        sent = message(payload)
+        state_at_send = sent.get("state")
+        state = settled(self.env, sent)
         self.idle()
         asked = self.index(lambda r: role(r) == "user" and f"DONE {done}" in text_of(r))
         after = -1 if asked is None else asked
@@ -175,7 +178,13 @@ class PiCells:
             )
         )
         found = placement(asked, self.index(ran_sleep, after), landed, self.index(ends_turn, after))
-        return {"code": code, "state": state, "busy_at_send": busy, **found}
+        return {
+            "code": code,
+            "state_at_send": state_at_send,
+            "state": state,
+            "busy_at_send": busy,
+            **found,
+        }
 
     def idle_to_working(self) -> dict[str, object]:
         return busy_tries(self.idle_to_working_once)
@@ -187,6 +196,7 @@ class PiCells:
         found = self.to_working()
         ok = (
             found["code"] == 0
+            and found["state_at_send"] == "pending"
             and found["state"] == "confirmed"
             and found["busy_at_send"] is True
             and found["boundary"] is True

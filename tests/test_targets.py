@@ -8,7 +8,7 @@ from bellhop.config import AgentConfig, Config
 from bellhop.errors import BellhopError
 from bellhop.identity import Proc
 from bellhop.models import Binding
-from bellhop.targets import Target, agent_of, refresh_bindings, resolve
+from bellhop.targets import Target, agent_of, refresh_bindings, resolve, session_addresses
 from conftest import NOW, STARTED, make_session
 
 CONFIG = Config(
@@ -223,3 +223,19 @@ def test_a_failed_codex_binding_stays_failed_while_its_thread_is_unlisted() -> N
     dropped = codex_binding(state="failed", detail="thread no longer listed")
 
     assert refresh_bindings([dropped], [], {}, NOW) == [dropped]
+
+
+def test_a_session_is_addressed_by_its_id_and_every_live_name_on_it() -> None:
+    live = Binding("enki", "claude", "live", "s1", None, None, None, None, None, "bind", None, NOW)
+    bindings = [
+        live,
+        replace(live, agent="nanna"),
+        replace(live, agent="utu", state="failed"),
+        replace(live, agent="ea", session_id="s2"),
+    ]
+
+    assert session_addresses(make_session("s1"), bindings) == [
+        ("session", "s1"),
+        ("agent", "enki"),
+        ("agent", "nanna"),
+    ]

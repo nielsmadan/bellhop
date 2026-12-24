@@ -293,8 +293,9 @@ relay and then bellhop's own:
 - **Delivery.** Claude's messaging socket sends no reply to a frame. A boundary frame
   (`priority: "later"`) is held by Claude until the turn ends; an interrupt (`"next"`) is absorbed
   mid-turn as a `queued_command` attachment. The route queues until idle (`queues_until_idle`) and
-  cannot tell busy (`busy()` is `None`), so the drainer pushes without waiting and never queues
-  twice.
+  cannot tell busy (`busy()` is `None`), so hooklinesinker's phase decides when bellhop writes a
+  boundary frame: between turns, or once the text has waited out its limit
+  ([ADR 0010](../decisions/0010-holding-idle-texts.md)). The same holds for Pi's `followUp`.
 - **Dialogs.** With a permission prompt or a question dialog open, both a `later` and a `next`
   frame were only enqueued (`queue-operation` `enqueue`); neither dialog was answered, and after
   Escape both were delivered and answered. Claude does not drop them, so the relay sends during a

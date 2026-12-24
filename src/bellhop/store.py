@@ -676,6 +676,18 @@ def oldest_pending(conn: sqlite3.Connection, kind: TargetKind, target: str) -> M
     return _message(row) if row else None
 
 
+def pending_idle(
+    conn: sqlite3.Connection, addresses: Sequence[tuple[TargetKind, str]]
+) -> list[Message]:
+    clause = " OR ".join("(target_kind = ? AND target = ?)" for _ in addresses)
+    rows = conn.execute(
+        f"""SELECT * FROM {_message_source(conn)} WHERE ({clause}) AND state = 'pending'
+        AND urgency = 'idle' ORDER BY seq""",
+        [value for address in addresses for value in address],
+    )
+    return [_message(row) for row in rows]
+
+
 def fail_replaced_retry(conn: sqlite3.Connection, message: Message, now: datetime) -> None:
     if message.generation is None:
         return

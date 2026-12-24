@@ -35,7 +35,15 @@ from bellhop.drain import (
 from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
 from bellhop.launch import Progress, StartCheck, expired, failure
-from bellhop.models import Binding, ProcessGeneration, PushResult, Session
+from bellhop.models import (
+    Binding,
+    Harness,
+    Phase,
+    ProcessGeneration,
+    PushResult,
+    Session,
+    TargetKind,
+)
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
@@ -131,6 +139,7 @@ class OpenLock:
 
 
 def test_pushes_in_order_and_paces_until_observed_at_advances(world: World) -> None:
+    world.sessions = [make_session("s1", harness="codex")]
     for number in (1, 2, 3):
         insert_message(world.conn, make_message(number, created_at=NOW))
     state = State()
@@ -1156,6 +1165,7 @@ class HookedRoute(FakeRoute):
 
 
 def two_waiting(world: World) -> None:
+    world.sessions = [make_session("s1", harness="codex")]
     insert_message(world.conn, make_message(1))
     insert_message(world.conn, make_message(2))
 
@@ -1258,3 +1268,233 @@ def test_a_start_still_goes_live_after_its_queue_is_settled(world: World) -> Non
     assert get_message(world.conn, FIRST).state == "sent"
     assert get_message(world.conn, "bh_000000000002").state == "read"
     assert world.route.pushes == []
+
+
+def numbered(number: int) -> str:
+    return f"bh_{number:012x}"
+
+
+def state_of(world: World, number: int) -> str:
+    return get_message(world.conn, numbered(number)).state
+
+
+def turn(world: World, phase: Phase, *, at: int = 0, harness: Harness | None = None) -> None:
+    current = world.sessions[0]
+    world.sessions = [
+        replace(
+            current,
+            phase=phase,
+            observed_at=NOW + timedelta(seconds=at),
+            harness=harness or current.harness,
+        )
+    ]
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+def test_a_text_settled_while_its_session_is_mid_turn_never_arrives(
+    world: World, harness: Harness
+) -> None:
+    turn(world, "working", harness=harness)
+    insert_message(world.conn, make_message(1))
+    state = State()
+
+    tick(world.deps, state)
+    assert (world.route.pushes, state_of(world, 1)) == ([], "pending")
+    settle_pending(world.conn, [numbered(1)], NOW)
+    turn(world, "idle", at=60)
+    tick(world.deps, state)
+
+    assert (world.route.pushes, state_of(world, 1)) == ([], "read")
+
+
+def test_an_idle_claude_gets_every_waiting_text_in_one_tick_in_send_order(world: World) -> None:
+    for agent in ("enki", "nanna"):
+        save_binding_unless(world.conn, replace(ENKI, agent=agent), never)
+    turn(world, "working")
+    addresses = ["s1", "enki", "nanna", "s1", "enki", "nanna"]
+    for number, target in enumerate(addresses, start=1):
+        kind: TargetKind = "session" if target == "s1" else "agent"
+        insert_message(world.conn, make_message(number, target_kind=kind, target=target))
+    state = State()
+
+    tick(world.deps, state)
+    assert world.route.pushes == []
+    turn(world, "idle", at=60)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == [f"body {number}" for number in range(1, 7)]
+
+
+def test_a_pi_gets_one_text_per_idle_moment_and_the_rest_can_be_settled(world: World) -> None:
+    turn(world, "working", harness="pi")
+    for number in (1, 2, 3):
+        insert_message(world.conn, make_message(number))
+    state = State()
+
+    tick(world.deps, state)
+    assert world.route.pushes == []
+    turn(world, "idle", at=60)
+    tick(world.deps, state)
+    tick(world.deps, state)
+    turn(world, "working", at=61)
+    tick(world.deps, state)
+    settle_pending(world.conn, [numbered(2), numbered(3)], NOW)
+    turn(world, "idle", at=120)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 1"]
+
+
+def test_a_pi_gets_its_waiting_texts_in_order_one_each_time_it_goes_idle(world: World) -> None:
+    turn(world, "idle", harness="pi")
+    for number in (1, 2):
+        insert_message(world.conn, make_message(number))
+    state = State()
+
+    tick(world.deps, state)
+    turn(world, "working", at=1)
+    world.advance(60)
+    tick(world.deps, state)
+    assert pushed_bodies(world) == ["body 1"]
+    turn(world, "idle", at=61)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 1", "body 2"]
+
+
+@pytest.mark.parametrize("phase", ["working", "permission", "compacting", "unknown"])
+@pytest.mark.parametrize(("harness", "minutes"), [("claude", 30), ("pi", 60)])
+def test_a_text_is_handed_over_at_the_limit_whatever_the_phase_says(
+    world: World, harness: Harness, minutes: int, phase: Phase
+) -> None:
+    turn(world, phase, harness=harness)
+    insert_message(world.conn, make_message(1, created_at=NOW))
+    state = State()
+
+    world.advance(minutes * 60 - 1)
+    tick(world.deps, state)
+    assert world.route.pushes == []
+    world.advance(1)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 1"]
+
+
+@pytest.mark.parametrize(("harness", "handed"), [("claude", [1, 2]), ("pi", [1])])
+def test_past_the_limit_claude_takes_the_whole_queue_and_pi_only_the_old_texts(
+    world: World, harness: Harness, handed: list[int]
+) -> None:
+    turn(world, "working", harness=harness)
+    insert_message(world.conn, make_message(1, created_at=NOW))
+    insert_message(world.conn, make_message(2, created_at=NOW + timedelta(minutes=29)))
+    state = State()
+
+    world.advance(60 * 60 if harness == "pi" else 30 * 60)
+    tick(world.deps, state)
+    world.advance(3)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == [f"body {number}" for number in handed]
+
+
+def test_a_claude_that_only_waits_for_background_agents_gets_its_texts(world: World) -> None:
+    world.sessions = [make_session("s1", phase="working", background_tasks=1)]
+    insert_message(world.conn, make_message(1))
+
+    tick(world.deps, State())
+
+    assert pushed_bodies(world) == ["body 1"]
+
+
+def test_a_now_text_reaches_a_busy_claude_while_idle_texts_wait(world: World) -> None:
+    turn(world, "working")
+    insert_message(world.conn, make_message(1))
+    insert_message(world.conn, make_message(2, urgency="now"))
+    state = State()
+
+    tick(world.deps, state)
+    world.advance(3)
+    tick(world.deps, state)
+
+    assert [(text.split("] ", 1)[1], interrupt) for _, text, interrupt in world.route.pushes] == [
+        ("body 2", True)
+    ]
+    assert state_of(world, 1) == "pending"
+
+
+def test_a_stuck_now_text_does_not_keep_an_idle_one_past_the_limit(world: World) -> None:
+    turn(world, "permission")
+    insert_message(world.conn, make_message(1, urgency="now"))
+    insert_message(world.conn, make_message(2, created_at=NOW))
+    state = State()
+
+    tick(world.deps, state)
+    assert world.route.pushes == []
+    world.advance(30 * 60)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 2"]
+    assert state_of(world, 1) == "pending"
+
+
+def test_a_busy_answer_stops_the_group_and_the_rest_follow_in_order(world: World) -> None:
+    for number in (1, 2, 3):
+        insert_message(world.conn, make_message(number))
+    world.route = FakeRoute(outcomes=["accepted", "busy"])
+    state = State()
+
+    tick(world.deps, state)
+    assert [state_of(world, n) for n in (1, 2, 3)] == ["sent", "pending", "pending"]
+    turn(world, "working", at=1)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 1", "body 2", "body 2", "body 3"]
+
+
+def test_a_group_whose_first_push_is_busy_is_not_released(world: World) -> None:
+    for number in (1, 2):
+        insert_message(world.conn, make_message(number))
+    world.route = FakeRoute(outcomes=["busy"])
+    state = State()
+
+    tick(world.deps, state)
+    turn(world, "working", at=1)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 1"]
+
+
+def test_texts_waiting_for_an_ended_session_fail_and_an_agents_wait_for_its_next(
+    world: World,
+) -> None:
+    save_binding_unless(world.conn, ENKI, never)
+    turn(world, "working")
+    insert_message(world.conn, make_message(1))
+    insert_message(world.conn, make_message(2, target_kind="agent", target="enki"))
+    state = State()
+    tick(world.deps, state)
+
+    world.sessions, world.table = [], {}
+    for _ in range(3):
+        tick(world.deps, state)
+
+    gone = get_message(world.conn, numbered(1))
+    assert (gone.state, gone.detail, state_of(world, 2)) == ("failed", "session gone", "pending")
+    assert world.route.pushes == []
+
+    world.sessions = [make_session("s2")]
+    world.table = {4242: Proc(4242, 1, STARTED)}
+    save_binding_unless(world.conn, replace(ENKI, session_id="s2"), lambda existing: False)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 2"]
+
+
+@pytest.mark.parametrize("harness", ["codex", "antigravity"])
+def test_a_working_codex_or_antigravity_session_is_not_held(world: World, harness: Harness) -> None:
+    turn(world, "working", harness=harness)
+    insert_message(world.conn, make_message(1, harness=harness))
+
+    tick(world.deps, State())
+
+    assert pushed_bodies(world) == ["body 1"]

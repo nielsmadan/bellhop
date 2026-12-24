@@ -1,10 +1,11 @@
 import secrets
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from bellhop.envelope import prefix, render
-from bellhop.models import Message, PushResult, Session, Urgency
+from bellhop.models import Harness, Message, PushResult, Session, Urgency
 from bellhop.routes import Route
 from bellhop.store import (
     LAUNCH_ROUTE,
@@ -20,6 +21,11 @@ from bellhop.transcripts import TranscriptReader
 from bellhop.transcripts.antigravity import checkpoint, contains_input, root_path
 
 BUSY_PHASES = frozenset({"permission", "compacting", "unknown"})
+# bellhop keeps an idle text this long before the harness queues it, in case the phase is wrong.
+HOLD_LIMITS: Mapping[Harness, timedelta] = {
+    "claude": timedelta(minutes=30),
+    "pi": timedelta(minutes=60),
+}
 
 
 @dataclass(frozen=True)
@@ -45,11 +51,23 @@ def new_id() -> str:
     return f"bh_{secrets.token_hex(6)}"
 
 
+def holds_idle(route: Route, session: Session) -> bool:
+    return route.queues_until_idle and session.harness in HOLD_LIMITS
+
+
+def turn_ended(session: Session) -> bool:
+    return session.phase == "idle" or (session.phase == "working" and session.background_tasks > 0)
+
+
+def overdue(session: Session, waiting: Message, now: datetime) -> bool:
+    return now - waiting.created_at >= HOLD_LIMITS[session.harness]
+
+
 def ready_for_idle(route: Route, session: Session) -> bool:
-    if route.queues_until_idle:
+    if route.queues_until_idle and not holds_idle(route, session):
         return True
     busy = route.busy(session)
-    return busy is False or (busy is None and session.phase == "idle")
+    return busy is False or (busy is None and turn_ended(session))
 
 
 def push_mode(urgency: Urgency, route: Route) -> Mode:

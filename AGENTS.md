@@ -94,7 +94,9 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   `"crossSessionInbound": "accept"`, through private directories and `codex_rpc.owned_socket`
   ([ADR 0008](docs/decisions/0008-claude-socket.md)). `Route.replaced` is true when
   the session's process now serves another session; the drainer then fails that session's
-  messages. A route may raise `BellhopError` for an unusable runtime dir: `send` lets it fail the
+  messages. A Claude or Pi `idle` message is pushed only between turns or past
+  `delivery.HOLD_LIMITS`, though both routes can queue
+  ([ADR 0010](docs/decisions/0010-holding-idle-texts.md)). A route may raise `BellhopError` for an unusable runtime dir: `send` lets it fail the
   command unless `--or-hold` (a warning and a hold; a `hold` never probes), `sessions` reports it
   as a warning, the drainer per target.
   `transcripts/pi` reads Pi session files incrementally and counts the envelope prefix only at the
