@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -48,6 +48,7 @@ from bellhop.store import (
     insert_message,
     record_outcome,
     save_binding_unless,
+    settle_pending,
 )
 from bellhop.transcripts import PlainTranscripts
 from conftest import FAKE_HLS, NOW, STARTED, FakeHls, FakeTmux, make_message, make_session
@@ -1138,3 +1139,93 @@ def test_the_drainer_logs_to_a_fresh_file_in_place_of_a_planted_link(
         stop(pid)
 
     assert (logged, target.read_text(), log.is_symlink()) == (True, "mine\n", False)
+
+
+@dataclass
+class HookedRoute(FakeRoute):
+    before_claim: Callable[[], object] = lambda: None
+    during_push: Callable[[], object] = lambda: None
+
+    def reachable(self, session: Session) -> bool:
+        self.before_claim()
+        return super().reachable(session)
+
+    def push(self, session: Session, text: str, *, interrupt: bool) -> PushResult:
+        self.during_push()
+        return super().push(session, text, interrupt=interrupt)
+
+
+def two_waiting(world: World) -> None:
+    insert_message(world.conn, make_message(1))
+    insert_message(world.conn, make_message(2))
+
+
+FIRST = "bh_000000000001"
+
+
+def test_a_message_settled_before_the_claim_is_not_pushed_and_does_not_pace(world: World) -> None:
+    two_waiting(world)
+    world.route = HookedRoute(before_claim=lambda: settle_pending(world.conn, [FIRST], NOW))
+    state = State()
+
+    tick(world.deps, state)
+    assert world.route.pushes == []
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 2"]
+    assert get_message(world.conn, FIRST).state == "read"
+
+
+def test_a_message_settled_during_its_push_is_delivered_and_paces(world: World) -> None:
+    two_waiting(world)
+    during: list[str] = []
+
+    def settle() -> None:
+        during.extend(m.state for m in settle_pending(world.conn, [FIRST], NOW))
+
+    world.route = HookedRoute(during_push=settle)
+    state = State()
+
+    tick(world.deps, state)
+    tick(world.deps, state)
+
+    assert during == ["sending"]
+    assert pushed_bodies(world) == ["body 1"]
+    assert get_message(world.conn, FIRST).state == "sent"
+
+
+def test_a_claim_lost_to_another_sender_still_paces(world: World) -> None:
+    two_waiting(world)
+    world.route = HookedRoute(
+        before_claim=lambda: claim(world.conn, FIRST, Push("s1", "fake"), NOW)
+    )
+    state = State()
+
+    tick(world.deps, state)
+    tick(world.deps, state)
+
+    assert world.route.pushes == []
+
+
+def test_settled_messages_do_not_keep_the_drainer_running(world: World) -> None:
+    two_waiting(world)
+    settle_pending(world.conn, [FIRST, "bh_000000000002"], NOW)
+
+    assert run(world.deps, OpenLock()) == 0
+
+    assert (world.sleeps, world.route.pushes) == ([], [])
+
+
+def test_a_start_still_goes_live_after_its_queue_is_settled(world: World) -> None:
+    launched(world)
+    insert_message(world.conn, make_message(2, target_kind="agent", target="enki"))
+    settle_pending(world.conn, [FIRST, "bh_000000000002"], NOW)
+    deps = replace(
+        world.deps, starts=checked("ready", state="live", pid=4242, process_started_at=STARTED)
+    )
+
+    tick(deps, State())
+
+    assert get_message(world.conn, FIRST).state == "sent"
+    assert get_message(world.conn, "bh_000000000002").state == "read"
+    assert world.route.pushes == []

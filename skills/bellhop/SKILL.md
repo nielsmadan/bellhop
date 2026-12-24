@@ -64,8 +64,11 @@ middle of an edit.
 | `sending` | being pushed right now |
 | `sent` | the receiver's route took it (or the outcome is unknown); it is never pushed again |
 | `confirmed` | it appeared in the receiver's own transcript |
-| `read` | a `hold` taken with `bellhop inbox` |
+| `read` | a `hold` taken with `bellhop inbox`, or a waiting message marked with `bellhop settle` |
 | `failed` | not delivered; `detail` says why |
+
+When the receiver already has your text by another way, `bellhop settle <id>...` keeps a `pending`
+message from being pushed.
 
 `sent` is not proof the receiver acted on it; `confirmed` means it reached the receiver's
 transcript. Do not resend a `sent` message: a repeat would arrive twice.

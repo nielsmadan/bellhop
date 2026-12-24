@@ -1001,3 +1001,111 @@ def test_read_listing_refuses_a_planted_wal_without_removing_it(tmp_path: Path, 
     assert caught.value.code == "store_error"
     assert wal.samefile(target)
     assert target.read_text() == "mine\n"
+
+
+def message_row(conn: sqlite3.Connection, message_id: str) -> dict[str, object]:
+    return dict(conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+
+
+@pytest.mark.parametrize("urgency", ["now", "idle", "hold"])
+def test_settling_a_pending_message_reads_it(tmp_path: Path, urgency: str) -> None:
+    with closing(store.connect(tmp_path / "s.sqlite")) as conn:
+        sent = store.insert_message(conn, make_message(1, urgency=urgency))
+
+        (settled,) = store.settle_pending(conn, [sent.id], NOW + timedelta(seconds=5))
+
+        assert (settled.state, settled.detail) == ("read", "settled before delivery")
+        assert message_row(conn, sent.id)["finished_at"] == "2026-11-14T09:00:05Z"
+
+
+def test_a_message_returned_busy_can_still_be_settled(tmp_path: Path) -> None:
+    with closing(store.connect(tmp_path / "s.sqlite")) as conn:
+        sent = store.insert_message(conn, make_message(1))
+        store.claim(conn, sent.id, store.Push("s1", "fake"), NOW)
+        store.record_outcome(conn, sent.id, PushResult("busy", "a turn is running"), NOW)
+
+        (settled,) = store.settle_pending(conn, [sent.id], NOW)
+
+        assert (settled.state, settled.route) == ("read", "fake")
+
+
+@pytest.mark.parametrize("state", ["sending", "sent", "confirmed", "read", "failed"])
+def test_settling_leaves_every_other_state_as_it_is(tmp_path: Path, state: str) -> None:
+    with closing(store.connect(tmp_path / "s.sqlite")) as conn:
+        sent = store.insert_message(conn, make_message(1, state=state, detail="earlier"))
+        before = message_row(conn, sent.id)
+
+        (answer,) = store.settle_pending(conn, [sent.id], NOW)
+
+        assert answer == sent
+        assert message_row(conn, sent.id) == before
+
+
+def test_settling_again_keeps_the_first_time(tmp_path: Path) -> None:
+    with closing(store.connect(tmp_path / "s.sqlite")) as conn:
+        sent = store.insert_message(conn, make_message(1))
+        first = store.settle_pending(conn, [sent.id], NOW)
+        before = message_row(conn, sent.id)
+
+        again = store.settle_pending(conn, [sent.id], NOW + timedelta(hours=1))
+
+        assert again == first
+        assert message_row(conn, sent.id) == before
+
+
+def test_settling_leaves_a_pending_start_message_to_its_start(tmp_path: Path) -> None:
+    with closing(store.connect(tmp_path / "s.sqlite")) as conn:
+        binding = Binding(
+            "enki", "claude", "starting", "s1", None, None, None, None, None, None, None, NOW
+        )
+        message = make_message(1, target_kind="agent", target="enki", route="launch")
+        store.begin_start(conn, binding, message, NOW)
+
+        (answer,) = store.settle_pending(conn, [message.id], NOW)
+
+        assert (answer.state, answer.detail) == ("pending", None)
+        assert store.launch_message(conn, "enki") == answer
+        store.finish_start(conn, binding, replace(binding, state="live"), NOW)
+        assert store.get_message(conn, message.id).state == "sent"
+
+
+def test_a_settled_message_is_no_longer_waiting_for_anything(tmp_path: Path) -> None:
+    with closing(store.connect(tmp_path / "s.sqlite")) as conn:
+        idle = store.insert_message(conn, make_message(1))
+        hold = store.insert_message(conn, make_message(2, urgency="hold"))
+        younger = store.insert_message(conn, make_message(3))
+
+        store.settle_pending(conn, [idle.id, hold.id], NOW)
+
+        assert not store.older_pending(conn, [("session", "s1")], younger.seq, "idle")
+        assert store.holds_for_session(conn, "s1") == 0
+        assert store.oldest_pending(conn, "session", "s1") == younger
+        store.settle_pending(conn, [younger.id], NOW)
+        assert store.pending_targets(conn) == []
+        assert not store.has_work(conn, NOW)
+
+
+def test_claiming_and_settling_at_once_never_both_take_a_message(tmp_path: Path) -> None:
+    path = tmp_path / "s.sqlite"
+    with closing(store.connect(path)) as conn:
+        ids = [store.insert_message(conn, make_message(n)).id for n in range(1, 61)]
+        start = threading.Barrier(2)
+
+        def settle_one_by_one() -> None:
+            with closing(store.connect(path)) as other:
+                start.wait()
+                for message_id in ids:
+                    store.settle_pending(other, [message_id], NOW)
+
+        settler = threading.Thread(target=settle_one_by_one)
+        settler.start()
+        start.wait()
+        claimed = {
+            message_id
+            for message_id in reversed(ids)
+            if store.claim(conn, message_id, store.Push("s1", "fake"), NOW)
+        }
+        settler.join(timeout=30)
+
+        states = {m.id: m.state for m in store.get_messages(conn, ids)}
+        assert states == {i: "sending" if i in claimed else "read" for i in ids}

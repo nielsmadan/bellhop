@@ -224,8 +224,8 @@ def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view
     if not route.reachable(session):
         return
     channel = Channel(route, deps.readers(session, binding))
-    push_waiting(deps.conn, message, session, channel, view.now)
-    state.pushed[session.session_id] = Pushed(view.now, session.observed_at)
+    if push_waiting(deps.conn, message, session, channel, view.now).state != "read":
+        state.pushed[session.session_id] = Pushed(view.now, session.observed_at)
 
 
 def _report(

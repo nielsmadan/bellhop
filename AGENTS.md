@@ -175,8 +175,11 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   `_codex_session` start without loading the command modules. `dispatch` starts the
   drainer (at most once per command) when the store has deliverable work (`store.DELIVERABLE`,
   which requires a live or starting binding for pending agent messages), except before `doctor`,
-  which checks for it itself, and `agents` or `sessions` with `--read-only`.
-  `send` and `bind` check again after they add work. A failed drainer start is a warning. Read-only
+  which checks for it itself, `settle`, and `agents` or `sessions` with `--read-only`.
+  `send` and `bind` check again after they add work; `settle` checks only after its write, so
+  that check cannot push a text being settled. `store.settle_pending` leaves a route `launch`
+  message `pending`: its text is already in the agent's argv, and `launch_message` needs it
+  pending, in older drainers too. A failed drainer start is a warning. Read-only
   listings suppress traces, refresh bindings in memory from a private store snapshot, and never
   create the runtime directory. Text output passes untrusted text through `escape_controls`.
 - `testing`: the live-smoke isolation helper (also used by callboard's smoke tests); the package

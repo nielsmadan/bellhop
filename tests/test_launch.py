@@ -36,7 +36,7 @@ from bellhop.launch import (
 )
 from bellhop.models import Binding, Session
 from bellhop.routes.fake import FakeRoute
-from bellhop.store import begin_start, connect
+from bellhop.store import begin_start, connect, settle_pending
 from bellhop.tmux import Tmux, tmux_executable
 from conftest import (
     CLAUDE_TRUST,
@@ -529,6 +529,7 @@ def test_the_checker_finds_a_codex_thread_through_its_app_server(
     begin_start(
         conn, binding, make_message(1, target_kind="agent", target="enki", route="launch"), NOW
     )
+    settle_pending(conn, ["bh_000000000001"], NOW)
     fake_tmux.show("› Ask Codex\n? for shortcuts\nContext 1% used\n")
     check = start_checker(
         conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)

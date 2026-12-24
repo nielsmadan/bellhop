@@ -33,6 +33,7 @@ harness needs. Changes are listed in the [changelog](CHANGELOG.md).
 bellhop send [--session-only] <target> [TEXT] [--urgency now|idle|hold] [--wake] [--or-hold]
                                              [--from NAME] [--key KEY] [--confirm SECONDS] [--json]
 bellhop status <message-id>... [--json]
+bellhop settle <message-id>... [--json]             # never push what the receiver already has
 bellhop inbox [--target TARGET] [--peek] [--json]   # hold items for the calling session
 bellhop sessions [--session ID] [--title TITLE] [--cwd PATH] [--no-probe] [--read-only] [--json]
 bellhop whoami [--json]

@@ -14,7 +14,7 @@ A successful command:
 ```
 
 `warnings` lists problems that did not stop the command: hooklinesinker `problems`, skipped hls
-records, unknown message ids for `status`, `cannot start the drainer: <reason>` (the command still
+records, unknown message ids for `status` and `settle`, `cannot start the drainer: <reason>` (the command still
 succeeds), and for `send --confirm` either `not confirmed within Ns` or `cannot confirm: no
 transcript to read for this session` (returned at once). Antigravity reports `cannot confirm: no usable pre-push transcript checkpoint for this session` when the required checkpoint is unavailable. A `send --wake` that starts or queues
 behind a start warns `--confirm does not wait for a message that starts its agent` when it was
@@ -49,7 +49,7 @@ such as a hooklinesinker warning or a key reused for another target or text.
 
 ## The message object
 
-Returned by `send` (`message`), and in lists by `status` and `inbox` (`messages`).
+Returned by `send` (`message`), and in lists by `status`, `settle` and `inbox` (`messages`).
 
 | Field | Meaning |
 |---|---|
@@ -60,7 +60,7 @@ Returned by `send` (`message`), and in lists by `status` and `inbox` (`messages`
 | `state` | see below |
 | `degraded_from` | `now` when a `now` message went out as `idle` because the route cannot interrupt (by `send` or later by the drainer); the original urgency when `--or-hold` turned it into a `hold`; else null. Only `urgency: "hold"` means the message was held; a non-null `degraded_from` alone does not |
 | `route` | the route that took the push (`claude-relay`, `claude-socket`, `codex-app-server`, `pi-extension`, `antigravity-language-server`, …), `launch` for the first message of a start (passed as the agent's prompt argument), or `none` (the string; `sessions[].route` uses `null` instead) |
-| `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
+| `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `settled before delivery`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
 | `created_at` | when it was stored |
 | `sent_at` | when the push was accepted; null unless `state` is `sent` or `confirmed` |
 | `confirmed_at` | when the receiver's transcript showed it, or null |
@@ -76,10 +76,10 @@ States:
 | `state` | Meaning |
 |---|---|
 | `pending` | stored, not pushed yet: a `hold`, a message waiting for the session to be idle, an `idle` behind an older pending message to the same session or a `now` behind an older pending `now` (under either its session id or its agent name), one to an agent with no live session, one the route answered `busy`, or the first message of a start (route `launch`) until the agent is ready |
-| `sending` | claimed for a push that is in flight |
+| `sending` | claimed for a push that is in flight; it goes back to `pending` when the route answers `busy` |
 | `sent` | the route accepted it, or the outcome is unknown (`detail` says which); never pushed again |
 | `confirmed` | the envelope prefix `[bellhop <id> from` appeared in the receiver's transcript after the push. bellhop keeps looking for a `sent` message for 10 minutes after it was sent, longer while its session is working (until 10 minutes after the session was last seen working), and never past 24 hours; `bellhop status` also looks again each time it is asked |
-| `read` | a `hold` taken by `bellhop inbox` |
+| `read` | a `hold` taken by `bellhop inbox`, or a waiting message of any urgency marked by `bellhop settle` (`detail` `settled before delivery`); never pushed |
 | `failed` | rejected by the receiver, `expired` (a session-target push pending over 24 hours), `session gone`, `session replaced in its process` (Pi `/new` and the like), the first message of a start that failed (`start failed: …`), or `start abandoned: …` when the agent's binding changed while it was starting; a `hold` never fails this way and waits for `bellhop inbox` |
 
 ## Commands
@@ -88,6 +88,7 @@ States:
 |---|---|
 | `send` | `message` |
 | `status <id>…` | `messages`: the known ids in the order asked; unknown ids go to `warnings`. A `sent` message whose session is live is checked against its transcript first, so `status` can return it `confirmed` |
+| `settle <id>…` | `messages`: as for `status`, the known ids in the order asked, unknown ids in `warnings`, but no transcript is checked and hooklinesinker is not asked. A `pending` message becomes `read`, except the first message of a start (route `launch`), which stays `pending`. A message in any other state is unchanged, and the exit code is 0 either way. A `sending` message can still return to `pending`: settle it again |
 | `inbox` | `messages`: the `hold` items taken (or seen, with `--peek`), each with its text in `body` |
 | `sessions` | `sessions`: `session_id`, `harness`, `title`, `cwd`, `phase` (`idle`, `working`, `permission`, `compacting`, `unknown`), `observed_at`, `agent` (bound name or null), `reachable`, `reachability_checked`, `route` (or null), `reason` (why a checked session is unreachable, otherwise null), `pending` (pending messages for the session and its agent). Checks run after filtering and stop after 5 s. Unchecked rows show `reachability_checked: false` and `reachable: false`. A warning counts rows skipped by the time limit. With `--no-probe`, all rows are unchecked |
 | `whoami` | `session`: `session_id`, `harness`, `title`, `agent` |

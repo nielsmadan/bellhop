@@ -211,6 +211,33 @@ def test_old_claim_losing_to_a_new_claim_leaves_its_evidence_intact(
         assert confirm_if_seen(conn, sent, session, None, NOW).state == "confirmed"
 
 
+def test_a_0_5_0_bellhop_neither_claims_nor_resends_a_settled_message(
+    bell: Bell, historical: dict[str, Historical]
+) -> None:
+    bell.route(ALPHA, queues_until_idle=False, busy=True)
+    args = ("send", ALPHA, "once", "--key", "k", "--from", "tester")
+    message_id = bell.run(*args)[1]["message"]["id"]
+    old = historical[V050]
+    claimer = old.argv(
+        "from pathlib import Path\n"
+        "from bellhop.store import connect, oldest_pending, claim, Push\n"
+        "conn = connect(Path(sys.argv[1])); m = oldest_pending(conn, 'session', sys.argv[2])\n"
+        "assert m.id == sys.argv[3]\nprint('open', flush=True); input()\n"
+        "assert not claim(conn, m.id, Push(m.target, 'old'), m.created_at)",
+        str(bell.tmp / "state-home" / "bellhop" / store.FILE_NAME),
+        ALPHA,
+        message_id,
+    )
+
+    with old_at_barrier(claimer):
+        assert bell.run("settle", message_id)[0] == 0
+    bell.route(ALPHA)
+    replay = old.cli(*args)["message"]
+
+    assert (replay["id"], replay["state"]) == (message_id, "read")
+    assert bell.pushes() == []
+
+
 def test_binary_rollback_can_send_and_launch_and_old_readers_can_list(
     bell: Bell,
     fake_tmux: FakeTmux,

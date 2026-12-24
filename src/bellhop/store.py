@@ -38,6 +38,7 @@ UNKNOWN_DETAIL = "outcome unknown"
 ABANDONED_DETAIL = "start abandoned: the agent's binding changed while it was starting"
 OPENED_DETAIL = "prompt passed to tmux"
 LAUNCH_ROUTE = "launch"
+SETTLED_DETAIL = "settled before delivery"
 
 V1 = (
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -767,6 +768,16 @@ def take_inbox(
                 )
             )
     return sorted((_message(row) for row in rows), key=lambda message: message.seq)
+
+
+def settle_pending(conn: sqlite3.Connection, ids: Sequence[str], now: datetime) -> list[Message]:
+    with write(conn):
+        conn.execute(
+            f"""UPDATE messages SET state = 'read', detail = ?, finished_at = ?
+            WHERE id IN ({",".join("?" * len(ids))}) AND state = 'pending' AND route IS NOT ?""",
+            [SETTLED_DETAIL, iso(now), *ids, LAUNCH_ROUTE],
+        )
+        return get_messages(conn, ids)
 
 
 def pending_count(conn: sqlite3.Connection, kind: TargetKind, target: str) -> int:

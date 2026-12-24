@@ -67,6 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     status = _command(commands, "status", "show stored messages")
     status.add_argument("ids", nargs="+", metavar="MESSAGE_ID", help="ids that send printed")
+    settle = _command(commands, "settle", "never push waiting messages the recipient already has")
+    settle.add_argument("ids", nargs="+", metavar="MESSAGE_ID", help="ids that send printed")
     inbox = _command(commands, "inbox", "read hold messages for this session and its agent")
     inbox.add_argument("--target", help="read another target's hold messages")
     inbox.add_argument("--peek", action="store_true", help="leave the messages unread")

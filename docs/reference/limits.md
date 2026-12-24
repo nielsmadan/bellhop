@@ -24,6 +24,11 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   the held messages for all of them.
 - **Messages queued behind a failed start wait.** They stay `pending` until the agent is launched
   again or a session binds the name; messages to an agent do not expire.
+- **`settle` cannot stop a push already claimed.** A `sending` message that the route answers
+  `busy` goes back to `pending` and is pushed later, although it was settled while it was
+  `sending`. Settle it again; `settle`'s answer shows `sending` when this can happen.
+- **`settle` does not reach the first message of a start.** It is the agent's prompt argument, so
+  it stays `pending` until the start ends.
 - **A session-target message can wait 24 hours, then fails as `expired`.** This hits a Codex
   thread that hooklinesinker stops listing (for example after a daemon restart, until its next
   turn): a message to its session id stays `pending` until then.
