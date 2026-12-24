@@ -86,7 +86,7 @@ bellhop inbox --peek   # shows them and leaves them
 | `sending` | a push is in flight |
 | `sent` | the route took it, or the outcome is unknown (`detail` says which); never pushed again. bellhop keeps checking for `confirmed` while the receiver works and for 10 minutes after; `bellhop status` checks again when asked |
 | `confirmed` | it appeared in the receiver's own transcript; for Antigravity, the exact envelope was recorded as explicit user input on the addressed root and matched its pre-push process generation and transcript checkpoint |
-| `read` | a `hold` taken by `bellhop inbox` |
+| `read` | a `hold` taken by `bellhop inbox`, or a waiting message marked by `bellhop settle` |
 | `failed` | not delivered; `detail` says why |
 
 A message is pushed at most once: bellhop never repeats a push whose outcome it does not know.
@@ -96,6 +96,27 @@ An Antigravity confirmation is for one logical message, not each retry, the fore
 When sharing a schema-3 store, older Bellhop writers can deliver but cannot establish a native
 Antigravity receipt. An older writer taking a retry clears any earlier evidence for that message.
 See [sharing or rolling back the store](getting-started.md#4-check).
+
+## Settling
+
+When the receiver already has a text by another way, the sender can say so, and bellhop does
+not push it if it is still waiting:
+
+```sh
+bellhop settle bh_242e6d6e0aab bh_9c6a3ce596eb
+```
+
+Each `pending` message, of any urgency, becomes `read` with detail `settled before delivery`, and
+no longer holds back the messages behind it. A repeated `--key` of a settled message pushes
+nothing. Messages in any other state are left as they are, which is not an error, so settling twice
+is fine. An unknown id gets a warning, as with `status`. There are two exceptions:
+
+- The first message of a start (route `launch`) stays `pending`: its text is already the agent's
+  prompt argument.
+- A `sending` message goes back to `pending`, and is pushed later, when the route answers `busy`.
+  Settle it again if the answer says `sending`.
+
+## Send options
 
 - `--confirm SECONDS` waits for `confirmed`, and warns when it does not come in time.
 - `--key KEY` makes a send idempotent: a second send with the same key returns the stored message

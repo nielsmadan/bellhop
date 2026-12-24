@@ -112,7 +112,7 @@ and `bellhop send <agent> TEXT --wake`, under one lock per agent:
 - The binding is `starting`: the message is stored `pending` behind the start and delivered, in
   order, once the agent is live. Concurrent requests share one start: each checks the binding
   and live sessions after taking the lock. `launch` starts the agent again when a binding has
-  been `starting` for more than two minutes; the old start's first message is then settled like
+  been `starting` for more than two minutes; the old start's first message then ends like
   an abandoned one (below) and the new start has its own.
 - No binding, a binding whose process is gone, or a failed start that `launch` retries: bellhop
   writes a `starting` binding (with `cause`: `--cause`, `launch`, or `send --wake from <sender>`)
@@ -132,6 +132,9 @@ and `bellhop send <agent> TEXT --wake`, under one lock per agent:
   first message, happen only once tmux was asked to open the session.
 - A `hold` message never starts an agent, and `--wake` does nothing for a session target.
   `--confirm` does not wait for a message that starts its agent (a warning says so).
+
+`bellhop settle` leaves the first message of a start `pending`, since the agent was started with
+it; messages queued behind the start can be [settled](sending.md#settling).
 
 The wake's own message is the start prompt, so it arrives first; messages to the agent that were
 already pending follow, in their own order, once the session is live. Messages queued behind a
@@ -181,7 +184,7 @@ text in the pane is the agent's own conversation, which can quote any of these p
 
 Its first message is `failed` when tmux refused the session. Once the prompt was passed to tmux,
 the agent may already hold it and act on it after the screen is answered, so the message is `sent`
-with detail `outcome unknown; start failed: …` rather than `failed`. The same rule settles the
+with detail `outcome unknown; start failed: …` rather than `failed`. The same rule applies to the
 first message of a start that was abandoned (its binding replaced, or a stale start launched
 again): `sent` with `outcome unknown; start abandoned: …` once it reached tmux, else `failed`.
 

@@ -21,7 +21,7 @@ from bellhop.delivery import Channel, confirm_if_seen, push
 from bellhop.envelope import render
 from bellhop.errors import BellhopError
 from bellhop.jsonout import message_object
-from bellhop.models import Binding, ProcessGeneration, PushResult
+from bellhop.models import Binding, Message, ProcessGeneration, PushResult
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
@@ -43,6 +43,7 @@ from bellhop.store import (
     fail_start,
     finish_start,
     get_binding,
+    get_message,
     get_messages,
     has_work,
     holds_for_session,
@@ -58,6 +59,8 @@ from bellhop.store import (
     record_outcome,
     save_binding_unless,
     schema_version,
+    set_degraded,
+    settle_pending,
     sweep_sending,
     take_inbox,
 )
@@ -1001,3 +1004,135 @@ def test_read_listing_refuses_a_planted_wal_without_removing_it(tmp_path: Path, 
     assert caught.value.code == "store_error"
     assert wal.samefile(target)
     assert target.read_text() == "mine\n"
+
+
+def message_row(conn: sqlite3.Connection, message_id: str) -> dict[str, object]:
+    return dict(conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone())
+
+
+@pytest.mark.parametrize("urgency", ["now", "idle", "hold"])
+def test_settling_a_pending_message_reads_it(tmp_path: Path, urgency: str) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sent = insert_message(conn, make_message(1, urgency=urgency))
+
+    (settled,) = settle_pending(conn, [sent.id], NOW + timedelta(seconds=5))
+
+    assert (settled.state, settled.detail) == ("read", "settled before delivery")
+    assert message_row(conn, sent.id)["finished_at"] == "2026-11-14T09:00:05Z"
+
+
+def test_a_message_returned_busy_can_still_be_settled(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sent = insert_message(conn, make_message(1))
+    claim(conn, sent.id, Push("s1", "fake"), NOW)
+    record_outcome(conn, sent.id, PushResult("busy", "a turn is running"), NOW)
+
+    (settled,) = settle_pending(conn, [sent.id], NOW)
+
+    assert (settled.state, settled.route) == ("read", "fake")
+
+
+@pytest.mark.parametrize("state", ["sending", "sent", "confirmed", "read", "failed"])
+def test_settling_leaves_every_other_state_as_it_is(tmp_path: Path, state: str) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sent = insert_message(conn, make_message(1, state=state, detail="earlier"))
+    before = message_row(conn, sent.id)
+
+    (answer,) = settle_pending(conn, [sent.id], NOW)
+
+    assert answer == sent
+    assert message_row(conn, sent.id) == before
+
+
+def test_a_busy_outcome_reports_the_row_it_wrote(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    other = connect(tmp_path / "s.sqlite")
+    sent = insert_message(conn, make_message(1))
+    claim(conn, sent.id, Push("s1", "fake"), NOW)
+    committed: list[str] = []
+
+    def settle_once_committed(sql: str) -> None:
+        if sql.startswith("COMMIT"):
+            committed.append(sql)
+        elif committed and sql.startswith("SELECT"):
+            settle_pending(other, [sent.id], NOW)
+
+    conn.set_trace_callback(settle_once_committed)
+    recorded = record_outcome(conn, sent.id, PushResult("busy", "a turn is running"), NOW)
+
+    assert (recorded.state, recorded.detail) == ("pending", "a turn is running")
+
+
+def test_settling_again_keeps_the_first_time(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sent = insert_message(conn, make_message(1))
+    first = settle_pending(conn, [sent.id], NOW)
+    before = message_row(conn, sent.id)
+
+    again = settle_pending(conn, [sent.id], NOW + timedelta(hours=1))
+
+    assert again == first
+    assert message_row(conn, sent.id) == before
+
+
+def test_settling_leaves_a_pending_start_message_to_its_start(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    started(conn)
+
+    (answer,) = settle_pending(conn, ["bh_000000000001"], NOW)
+
+    assert (answer.state, answer.detail) == ("pending", None)
+    assert launch_message(conn, "enki") == answer
+    finish_start(conn, STARTING, replace(STARTING, state="live"), NOW)
+    assert get_message(conn, answer.id).state == "sent"
+
+
+def test_a_settled_message_is_not_marked_degraded_afterwards(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sent = insert_message(conn, make_message(1, urgency="now"))
+    settle_pending(conn, [sent.id], NOW)
+
+    assert set_degraded(conn, sent.id, "now").degraded_from is None
+
+
+def test_a_settled_message_is_no_longer_waiting_for_anything(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    idle = insert_message(conn, make_message(1))
+    hold = insert_message(conn, make_message(2, urgency="hold"))
+    younger = insert_message(conn, make_message(3))
+
+    settle_pending(conn, [idle.id, hold.id], NOW)
+
+    assert not older_pending(conn, [("session", "s1")], younger.seq, "idle")
+    assert holds_for_session(conn, "s1") == 0
+    assert oldest_pending(conn, "session", "s1") == younger
+    settle_pending(conn, [younger.id], NOW)
+    assert pending_targets(conn) == []
+    assert not has_work(conn, NOW)
+
+
+def test_settling_waits_for_a_claim_in_progress(tmp_path: Path) -> None:
+    path = tmp_path / "s.sqlite"
+    conn = connect(path)
+    sent = insert_message(conn, make_message(1))
+    waiting = threading.Event()
+    answers: list[Message] = []
+
+    def traced(sql: str) -> None:
+        if sql.startswith("BEGIN"):
+            waiting.set()
+
+    def settle() -> None:
+        with closing(open_connection(path)) as other:
+            other.set_trace_callback(traced)
+            answers.extend(settle_pending(other, [sent.id], NOW))
+
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("UPDATE messages SET state = 'sending' WHERE id = ?", (sent.id,))
+    settler = threading.Thread(target=settle)
+    settler.start()
+    assert waiting.wait(timeout=10)
+    conn.execute("COMMIT")
+    settler.join(timeout=30)
+
+    assert [m.state for m in answers] == ["sending"]

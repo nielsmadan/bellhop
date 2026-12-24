@@ -29,6 +29,7 @@ from bellhop.store import (
     EXPIRED_DETAIL,
     GONE_DETAIL,
     REPLACED_DETAIL,
+    SETTLED_DETAIL,
     find_by_key,
     get_binding,
     get_message,
@@ -36,6 +37,7 @@ from bellhop.store import (
     insert_message,
     older_pending,
     set_degraded,
+    settle_pending,
     take_inbox,
 )
 from bellhop.targets import (
@@ -376,8 +378,7 @@ def rechecked(stored: list[Message], ctx: Context) -> list[Message]:
         return get_messages(ctx.conn, [m.id for m in stored])
 
 
-def status(args: argparse.Namespace, ctx: Context) -> int:
-    found = rechecked(get_messages(ctx.conn, args.ids), ctx)
+def emit_messages(found: Sequence[Message], args: argparse.Namespace, ctx: Context) -> int:
     known = {message.id for message in found}
     ctx.warnings += [f"unknown message id {i}" for i in args.ids if i not in known]
     if args.json:
@@ -386,6 +387,19 @@ def status(args: argparse.Namespace, ctx: Context) -> int:
     print_warnings(ctx.warnings)
     print_lines([message_line(message) for message in found] or ["no such messages"])
     return 0
+
+
+def status(args: argparse.Namespace, ctx: Context) -> int:
+    return emit_messages(rechecked(get_messages(ctx.conn, args.ids), ctx), args, ctx)
+
+
+def settle(args: argparse.Namespace, ctx: Context) -> int:
+    found = settle_pending(ctx.conn, args.ids, ctx.now())
+    ctx.kick()
+    for message in found:
+        if message.detail == SETTLED_DETAIL:
+            ctx.trace("message", **message_object(message))
+    return emit_messages(found, args, ctx)
 
 
 def inbox_targets(ctx: Context, target_text: str | None) -> list[tuple[TargetKind, str]]:

@@ -7,7 +7,7 @@ from bellhop.cli.info import agents, bind, sessions, whoami
 from bellhop.cli.integration import export, show
 from bellhop.cli.launching import launch
 from bellhop.cli.log import log
-from bellhop.cli.messages import inbox, send, status
+from bellhop.cli.messages import inbox, send, settle, status
 from bellhop.cli.parsing import MISSING_COMMAND
 from bellhop.codes import USAGE
 from bellhop.errors import BellhopError
@@ -16,6 +16,7 @@ from bellhop.trace import Emit, quiet
 COMMANDS: Mapping[str, Callable[[argparse.Namespace, Context], int]] = {
     "send": send,
     "status": status,
+    "settle": settle,
     "inbox": inbox,
     "sessions": sessions,
     "whoami": whoami,
@@ -29,7 +30,7 @@ COMMANDS: Mapping[str, Callable[[argparse.Namespace, Context], int]] = {
 }
 
 
-OWN_DRAINER_CHECK = frozenset({"doctor"})
+OWN_DRAINER_CHECK = frozenset({"doctor", "settle"})
 
 
 def run(
