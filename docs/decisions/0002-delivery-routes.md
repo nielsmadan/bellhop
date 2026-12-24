@@ -90,7 +90,8 @@ Known limits, each measured, with what bellhop does about it:
   restart after a 60 s grace. The drainer therefore treats a refused connection as `busy` (try again
   later), and a push cut off by the restart as outcome `unknown`, which is never repeated.
 - **Claude `idle` is not queued by bellhop.** With `priority: "later"` Claude itself holds the
-  message until the turn ends (`queues_until_idle` is true for this route).
+  message until the turn ends (`queues_until_idle` is true for this route). Superseded by
+  [ADR 0010](0010-holding-idle-texts.md): bellhop keeps the text while the session is mid-turn.
 - **`whoami`** reads `CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID` or `PI_SESSION_ID`. The Claude and
   Pi values follow `/clear` and `/new`; Codex's after `/new` was not verified.
 - **Launching with an initial prompt** works for all three harnesses. Claude's `--mcp-config` takes

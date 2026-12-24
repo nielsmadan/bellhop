@@ -197,6 +197,7 @@ def _session(raw: Mapping[str, object], harness: Harness) -> Session:
         tmux_pane=_optional_text(tmux.get("pane")),
         tmux_socket=_optional_text(tmux.get("socket")),
         generation=_generation(process) if harness == "antigravity" else None,
+        background_tasks=_background_tasks(raw) if harness == "claude" else 0,
     )
 
 
@@ -226,6 +227,10 @@ def _generation(process: Mapping[str, object]) -> ProcessGeneration | None:
     ):
         return None
     return ProcessGeneration(pid, start) if _optional_timestamp(start) is not None else None
+
+
+def _background_tasks(raw: Mapping[str, object]) -> int:
+    return _optional_int(_optional_object(raw.get("activity")).get("subagents")) or 0
 
 
 def _optional_text(value: object) -> str | None:

@@ -33,6 +33,19 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   thread that hooklinesinker stops listing (for example after a daemon restart, until its next
   turn): a message to its session id stays `pending` until then.
 
+## Waiting for a turn to end
+
+- **A mid-turn Claude or Pi session holds `idle` messages for at most 30 or 60 minutes.** Past that
+  the harness queues them, where `settle` cannot reach them
+  ([ADR 0010](../decisions/0010-holding-idle-texts.md)).
+- **Pi takes one waiting message each time it is idle**, so several arrive as one turn each.
+- **Claude can take two turns for several waiting messages.** It starts on the first before the
+  next is queued, and what was handed over with it can no longer be settled.
+- **A Pi whose sub-agents run in the background reports `working`** after its own turn has ended,
+  so its `idle` messages can wait up to the limit.
+- **The limit needs hooklinesinker's listing.** A session that it stops listing, or a
+  hooklinesinker that stops answering, leaves the messages `pending`.
+
 ## The drainer
 
 - **A drainer that is stopped or replaced forgets which sessions it saw working.** A `sent` message
@@ -59,9 +72,18 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 - **`/resume` inside a running Claude is not measured.** The binding of an agent may keep the old
   session id; `bellhop bind` from the resumed session fixes it.
-- **An `idle` message can arrive while a question dialog is open.** hooklinesinker reports `idle`
-  while Claude shows a question dialog; Claude holds the message and delivers it after the dialog
-  is answered or dismissed.
+- **An `idle` message is not held while a question dialog is open.** hooklinesinker reports `idle`
+  while Claude shows a question dialog, so bellhop hands the message over. Claude queues it,
+  `settle` can no longer take it back, and it arrives after the dialog is answered or dismissed.
+- **After Escape an `idle` message can wait 30 minutes.** Claude fires no `Stop` hook for it, so
+  hooklinesinker keeps reporting `working` after an interrupted turn, or `permission` after a
+  dismissed permission prompt, until the next turn. The message goes when that turn ends, or at the
+  limit. A `now` goes at once.
+- **A Claude mid-turn with sub-agents running is not held for.** hooklinesinker reports `working`
+  with a sub-agent count both there and when only the background agents run, so bellhop hands the
+  message over and Claude queues it.
+- **A compaction in the middle of a turn can release waiting messages.** hooklinesinker reports
+  `idle` after it; Claude queues what it is handed, as it does for any busy session.
 - **A Claude session without the relay has no route unless Claude accepts peer messages.**
   Without the relay and without `"crossSessionInbound": "accept"` in Claude's user settings,
   `send` answers `no_route`, or stores a `hold` with `--or-hold`. A running Claude keeps the relay

@@ -51,6 +51,27 @@ def message(payload: Mapping[str, object]) -> dict[str, object]:
     return value if isinstance(value, dict) else {}
 
 
+def message_rows(payload: Mapping[str, object]) -> list[dict[str, object]]:
+    rows = payload.get("messages")
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def settled(env: Mapping[str, str], sent: Mapping[str, object]) -> str | None:
+    state = sent.get("state")
+    if state not in {"pending", "sent"}:
+        return str(state) if state is not None else None
+    ident = str(sent.get("id"))
+
+    def confirmed() -> str | None:
+        _, status = bellhop(env, "status", ident)
+        rows = message_rows(status)
+        current = rows[0].get("state") if rows else None
+        return str(current) if current == "confirmed" else None
+
+    found = wait_for(confirmed, 240, 3.0)
+    return str(found) if found else str(state)
+
+
 def harness_rows(env: Mapping[str, str], root: Path, harness: str) -> list[dict[str, object]]:
     _, payload = bellhop(env, "sessions")
     rows = payload.get("sessions")

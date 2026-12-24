@@ -54,9 +54,9 @@ def conn(tmp_path: Path) -> Iterator[sqlite3.Connection]:
     [
         ("hold", FakeRoute(), "idle", False, Plan(False, False, None)),
         ("now", FakeRoute(), "working", False, Plan(True, True, None)),
-        ("now", FakeRoute(can_interrupt=False), "working", False, Plan(True, False, "now")),
+        ("now", FakeRoute(can_interrupt=False), "idle", False, Plan(True, False, "now")),
         ("now", FakeRoute(), "idle", True, Plan(False, True, None)),
-        ("idle", FakeRoute(queues_until_idle=True), "working", False, Plan(True, False, None)),
+        ("idle", FakeRoute(queues_until_idle=True), "working", False, Plan(False, False, None)),
         (
             "idle",
             FakeRoute(queues_until_idle=False, busy_answer=False),
@@ -84,12 +84,37 @@ def test_plan_send_follows_the_delivery_rules(
     assert plan_send(urgency, route, session, older_pending=older) == plan  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("harness", "phase", "background", "pushed"),
+    [
+        ("claude", "idle", 0, True),
+        ("claude", "working", 0, False),
+        ("claude", "working", 2, True),
+        ("claude", "permission", 2, False),
+        ("claude", "compacting", 0, False),
+        ("claude", "unknown", 0, False),
+        ("pi", "idle", 0, True),
+        ("pi", "working", 0, False),
+        ("antigravity", "working", 0, True),
+    ],
+)
+def test_an_idle_text_goes_to_claude_and_pi_only_between_turns(
+    harness: str, phase: str, background: int, pushed: bool
+) -> None:
+    session = make_session("s", harness=harness, phase=phase, background_tasks=background)
+
+    plan = plan_send("idle", FakeRoute(), session, older_pending=False)
+
+    assert plan.push is pushed
+
+
 def test_the_drainer_holds_for_busy_phases_and_lets_a_now_reach_an_interrupting_route() -> None:
     queueing = FakeRoute(queues_until_idle=True)
 
     busy = FakeRoute(queues_until_idle=False, busy_answer=True)
 
-    assert drainer_may_push(queueing, make_session("s", phase="working"), "idle") is True
+    working = make_session("s", harness="antigravity", phase="working")
+    assert drainer_may_push(queueing, working, "idle") is True
     for phase in ("permission", "compacting", "unknown"):
         assert drainer_may_push(queueing, make_session("s", phase=phase), "now") is False
     assert drainer_may_push(busy, make_session("s"), "idle") is False

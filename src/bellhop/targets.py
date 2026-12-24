@@ -37,6 +37,17 @@ def binding_for(session: Session, bindings: Sequence[Binding]) -> Binding | None
     )
 
 
+def session_addresses(
+    session: Session, bindings: Sequence[Binding]
+) -> list[tuple[TargetKind, str]]:
+    names: list[tuple[TargetKind, str]] = [
+        ("agent", b.agent)
+        for b in bindings
+        if b.state == "live" and b.session_id == session.session_id
+    ]
+    return [("session", session.session_id), *names]
+
+
 def agent_names(config: Config, bindings: Sequence[Binding]) -> list[str]:
     return sorted({*config.agents, *(binding.agent for binding in bindings)})
 

@@ -320,3 +320,21 @@ def test_a_failing_hls_is_quoted_by_its_first_line_at_most_200_characters(
         list_sessions(os.environ)
 
     assert str(caught.value) == f"hooklinesinker sessions --json exited 3: {'x' * 200}…"
+
+
+@pytest.mark.parametrize(
+    ("agent", "activity", "count"),
+    [
+        ("claude", {"subagents": 2}, 2),
+        ("claude", {"subagents": "2"}, 0),
+        ("claude", None, 0),
+        ("codex", {"subagents": 2}, 0),
+    ],
+)
+def test_only_a_claude_record_carries_its_background_count(
+    agent: str, activity: object, count: int
+) -> None:
+    record = FakeHls.record(agent, "s1", activity=activity)
+    text = json.dumps({"protocol": 1, "sessions": [record]})
+
+    assert parse_sessions(text).sessions[0].background_tasks == count

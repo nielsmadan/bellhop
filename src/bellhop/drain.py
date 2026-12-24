@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import IO, NamedTuple, Protocol
 
 from bellhop.config import Config, watched_config
-from bellhop.delivery import Channel, confirm_if_seen, drainer_may_push, push_waiting
+from bellhop.delivery import (
+    Channel,
+    confirm_if_seen,
+    drainer_may_push,
+    holds_idle,
+    overdue,
+    push_waiting,
+    ready_for_idle,
+)
 from bellhop.errors import HlsUnavailable
 from bellhop.files import drop_planted, open_private, read_private, write_private
 from bellhop.hls import find_binary, list_sessions
@@ -36,12 +44,19 @@ from bellhop.store import (
     has_work,
     oldest_pending,
     open_store,
+    pending_idle,
     pending_targets,
     save_binding_unless,
     sweep_sending,
     update_bindings,
 )
-from bellhop.targets import binding_for, follows_processes, live_session, refresh_bindings
+from bellhop.targets import (
+    binding_for,
+    follows_processes,
+    live_session,
+    refresh_bindings,
+    session_addresses,
+)
 from bellhop.tmux import Tmux, configured_server, tmux_for
 from bellhop.trace import Emit, quiet, tracer
 from bellhop.transcripts import ReaderFinder
@@ -128,6 +143,7 @@ class State:
     failures: int = 0
     working: dict[str, datetime] = field(default_factory=dict)
     watch_until: datetime | None = None
+    released: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -194,6 +210,33 @@ def paced(session: Session, state: State, now: datetime) -> bool:
     return last is not None and session.observed_at <= last.observed_at and now - last.at < PACE
 
 
+def _hand_over(
+    deps: Deps,
+    state: State,
+    session: Session,
+    binding: Binding | None,
+    route: Route,
+    view: View,
+) -> None:
+    sid = session.session_id
+    waiting = pending_idle(deps.conn, session_addresses(session, view.bindings))
+    batch = [message for message in waiting if message.seq <= state.released.get(sid, 0)]
+    if waiting and (ready_for_idle(route, session) or overdue(session, waiting[0], view.now)):
+        # Pi gives each queued prompt a turn of its own, so one handed over early cannot be settled.
+        batch = waiting[:1] if session.harness == "pi" else waiting
+    if not batch or not route.reachable(session):
+        return
+    channel = Channel(route, deps.readers(session, binding))
+    for message in batch:
+        pushed = push_waiting(deps.conn, message, session, channel, view.now)
+        if pushed.detail == SETTLED_DETAIL:
+            continue
+        state.pushed[sid] = Pushed(view.now, session.observed_at)
+        if pushed.state in ("pending", "sending"):
+            return
+        state.released[sid] = batch[-1].seq
+
+
 def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view: View) -> None:
     kind, name = target
     agent = next((b for b in view.bindings if b.agent == name), None) if kind == "agent" else None
@@ -218,11 +261,13 @@ def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view
     ):
         fail_replaced_retry(deps.conn, message, view.now)
         return
-    if paced(session, state, view.now):
+    if paced(session, state, view.now) or route is None:
         return
-    if route is None or not drainer_may_push(route, session, message.urgency):
+    may_push = drainer_may_push(route, session, message.urgency)
+    if holds_idle(route, session) and (message.urgency == "idle" or not may_push):
+        _hand_over(deps, state, session, binding, route, view)
         return
-    if not route.reachable(session):
+    if not may_push or not route.reachable(session):
         return
     channel = Channel(route, deps.readers(session, binding))
     if push_waiting(deps.conn, message, session, channel, view.now).detail != SETTLED_DETAIL:
@@ -352,6 +397,7 @@ def tick(deps: Deps, state: State) -> None:
     }
     state.seen = {name: state.seen[name] for name in state.absent if name in state.seen} | present
     state.pushed = {sid: last for sid, last in state.pushed.items() if now - last.at < PACE}
+    state.released = {sid: seq for sid, seq in state.released.items() if sid in present}
 
 
 def work_left(deps: Deps, state: State) -> bool:

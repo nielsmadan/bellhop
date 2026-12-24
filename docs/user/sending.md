@@ -43,7 +43,7 @@ target resolution, not the harness's delivery behavior; Claude's messaging frame
 
 | `--urgency` | What happens |
 |---|---|
-| `idle` (default) | delivered when the receiver's current turn ends; at once when it is idle |
+| `idle` (default) | delivered when the receiver's current turn ends; at once when it is idle. Until then it is `pending`, and [`settle`](#settling) can withdraw it |
 | `now` | pushed at once, into a running turn too (Codex steers the turn; Claude, Pi and Antigravity take it at their next step); a route that cannot interrupt delivers it as `idle` and the receipt says `degraded from now` |
 | `hold` | never pushed; kept until the receiver runs `bellhop inbox` |
 
@@ -53,6 +53,13 @@ not wait behind an older `idle` or `hold`: it is pushed at once, and waits only 
 waits: <why>`. A message that has to wait is
 delivered by a background drainer that bellhop starts by itself and that exits when nothing is
 left to deliver.
+
+A Claude or Pi session that is mid-turn is handed nothing: bellhop keeps the `idle` message until
+[hooklinesinker](https://github.com/nielsmadan/hooklinesinker) reports the turn ended. Claude is
+then handed everything waiting for it at once, starts a turn on the first and takes the rest after
+it; Pi gets one message each time it is idle. A message that has waited 30 minutes (Claude) or 60
+minutes (Pi) is handed over whatever the session is doing, and the harness queues it until the turn
+ends.
 
 ```sh
 bellhop send alpha "stop: the migration is running on prod" --urgency now
@@ -118,7 +125,8 @@ is fine. An unknown id gets a warning, as with `status`. There are two exception
 
 ## Send options
 
-- `--confirm SECONDS` waits for `confirmed`, and warns when it does not come in time.
+- `--confirm SECONDS` waits for `confirmed`, and warns when it does not come in time. A message that
+  is left `pending`, because the session is mid-turn for example, is returned at once.
 - `--key KEY` makes a send idempotent: a second send with the same key returns the stored message
   and pushes nothing. When that second send names another target or text, it still returns the
   stored message and warns `key '<KEY>' is already stored for <id> with another target or text`.
