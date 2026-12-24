@@ -55,10 +55,11 @@ delivered by a background drainer that bellhop starts by itself and that exits w
 left to deliver.
 
 A Claude or Pi session that is mid-turn is handed nothing: bellhop keeps the `idle` message until
-[hooklinesinker](https://github.com/nielsmadan/hooklinesinker) reports the turn ended. Claude then
-gets everything waiting for it together; Pi gets one message each time it is idle. A message that
-has waited 30 minutes (Claude) or 60 minutes (Pi) is handed over whatever the session is doing,
-and the harness queues it until the turn ends.
+[hooklinesinker](https://github.com/nielsmadan/hooklinesinker) reports the turn ended. Claude is
+then handed everything waiting for it at once, starts a turn on the first and takes the rest after
+it; Pi gets one message each time it is idle. A message that has waited 30 minutes (Claude) or 60
+minutes (Pi) is handed over whatever the session is doing, and the harness queues it until the turn
+ends.
 
 ```sh
 bellhop send alpha "stop: the migration is running on prod" --urgency now

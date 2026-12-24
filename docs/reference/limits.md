@@ -39,6 +39,8 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   the harness queues them, where `settle` cannot reach them
   ([ADR 0010](../decisions/0010-holding-idle-texts.md)).
 - **Pi takes one waiting message each time it is idle**, so several arrive as one turn each.
+- **Claude can take two turns for several waiting messages.** It starts on the first before the
+  next is queued, and what was handed over with it can no longer be settled.
 - **A Pi whose sub-agents run in the background reports `working`** after its own turn has ended,
   so its `idle` messages can wait up to the limit.
 - **The limit needs hooklinesinker's listing.** A session that it stops listing, or a
@@ -70,12 +72,13 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 - **`/resume` inside a running Claude is not measured.** The binding of an agent may keep the old
   session id; `bellhop bind` from the resumed session fixes it.
-- **An `idle` message can be handed over while a question dialog is open.** hooklinesinker reports
-  `idle` while Claude shows a question dialog; Claude holds the message and delivers it after the
-  dialog is answered or dismissed, and `settle` can no longer take it back.
-- **After an interrupted turn an `idle` message can wait 30 minutes.** Claude fires no `Stop` hook
-  for Escape, so hooklinesinker keeps reporting `working` until the next turn. The message goes
-  when that turn ends, or at the limit. A `now` goes at once.
+- **An `idle` message is not held while a question dialog is open.** hooklinesinker reports `idle`
+  while Claude shows a question dialog, so bellhop hands the message over. Claude queues it,
+  `settle` can no longer take it back, and it arrives after the dialog is answered or dismissed.
+- **After Escape an `idle` message can wait 30 minutes.** Claude fires no `Stop` hook for it, so
+  hooklinesinker keeps reporting `working` after an interrupted turn, or `permission` after a
+  dismissed permission prompt, until the next turn. The message goes when that turn ends, or at the
+  limit. A `now` goes at once.
 - **A Claude mid-turn with sub-agents running is not held for.** hooklinesinker reports `working`
   with a sub-agent count both there and when only the background agents run, so bellhop hands the
   message over and Claude queues it.

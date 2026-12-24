@@ -33,7 +33,9 @@ and the drainer hands it over once hooklinesinker says the turn has ended.
   and without this it would get nothing until the limit. A session that is itself mid-turn while
   its sub-agents run looks the same, so there bellhop at worst behaves as before.
 - **Claude** is handed everything waiting for the session, under its id and every agent name bound
-  to it, together and in the order sent. The combining is Claude's.
+  to it, together and in the order sent. Claude starts a turn on the first and takes what follows
+  after it, so several waiting texts can cost two turns. One text each time it is idle, as for Pi,
+  would cost a turn for every text still unread.
 - **Pi** is handed one text each time it is idle. The rest stay `pending`, so the sender can still
   settle them while Pi handles the first. It costs no extra turns, since Pi would have given each
   its own.
@@ -61,7 +63,21 @@ and the drainer hands it over once hooklinesinker says the turn has ended.
 - What hooklinesinker reports now matters to `idle` delivery; the cases where it is wrong are in
   [known limits](../reference/limits.md).
 
+## Measured after the change (2026-12-25)
+
+Claude Code 2.1.355 (Haiku), Pi 1.11.0 and hooklinesinker 1.8.0, in isolated sessions through the
+relay and the extension:
+
+- An `idle` text to a mid-turn Claude or Pi stayed `pending`, was not in the harness's queue and was
+  `confirmed` at the turn boundary.
+- Of three texts waiting for Claude one was settled and never arrived. The other two were handed
+  over in the same second and arrived in two turns: Claude started on the first before the second
+  was queued.
+- With a permission prompt open the text stayed `pending` and could be settled. After Escape
+  hooklinesinker still reported `permission` 15 s later.
+- With a question dialog open hooklinesinker reported `idle`, so the text was handed over, Claude
+  queued it, `settle` left it `sent`, and it arrived after the dialog closed.
+
 ## Not measured
 
-- Whether Claude, handed several texts while idle, takes them all in one turn, or starts a turn on
-  the first and takes the rest together after it.
+- Whether three or more texts handed to an idle Claude share the second turn.

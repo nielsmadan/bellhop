@@ -1498,3 +1498,33 @@ def test_a_working_codex_or_antigravity_session_is_not_held(world: World, harnes
     tick(world.deps, State())
 
     assert pushed_bodies(world) == ["body 1"]
+
+
+def test_a_text_settled_as_it_is_handed_over_does_not_pace_the_session(world: World) -> None:
+    insert_message(world.conn, make_message(1))
+    world.route = HookedRoute(before_claim=lambda: settle_pending(world.conn, [FIRST], NOW))
+    state = State()
+
+    tick(world.deps, state)
+    insert_message(world.conn, make_message(2))
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 2"]
+
+
+def test_a_text_settled_as_its_group_is_handed_over_does_not_release_the_group(
+    world: World,
+) -> None:
+    for number in (1, 2):
+        insert_message(world.conn, make_message(number))
+    world.route = HookedRoute(
+        outcomes=["busy"], before_claim=lambda: settle_pending(world.conn, [FIRST], NOW)
+    )
+    state = State()
+
+    tick(world.deps, state)
+    turn(world, "working", at=1)
+    tick(world.deps, state)
+
+    assert pushed_bodies(world) == ["body 2"]
+    assert (state_of(world, 1), state_of(world, 2)) == ("read", "pending")
