@@ -27,6 +27,7 @@ from bellhop.drain import (
     State,
     StatusFile,
     backoff,
+    can_connect_unix,
     drainer_argv,
     drainer_env,
     drainer_starts,
@@ -2098,3 +2099,242 @@ def test_sandbox_exec_refused_drainer_leaves_and_next_delivers(
             second.wait(5)
     assert len(delivered) == 1
     assert b"body 1" in delivered[0]
+
+
+def test_a_refused_drainer_with_a_held_idle_message_leaves_after_one_pass(
+    world: World, tmp_path: Path
+) -> None:
+    world.sessions = [make_session("s1", harness="pi", pid=4242, phase="working")]
+    insert_message(world.conn, make_message(1, target="s1", urgency="idle", body="held"))
+
+    refusals: list[str] = []
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("pi-extension: Operation not permitted")
+            return False
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    assert lock.try_acquire()
+    deps = replace(world.deps, routes=lambda s, b: RefusingRoute(), refused=refusals)
+    code = run(deps, lock)
+    lock.close()
+
+    assert code == 0
+    assert world.sleeps == []
+    assert get_message(world.conn, "bh_000000000001").state == "pending"
+
+
+def test_can_connect_unix_detects_refusal_and_ignores_unwritable_runtime_dir(
+    short_tmp: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert can_connect_unix(tmp_path / "missing") is None
+
+    monkeypatch.setattr("socket.socket.connect", lambda self, address: None)
+    assert can_connect_unix(short_tmp) is None
+
+    def deny(self: Any, address: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("socket.socket.connect", deny)
+    found = can_connect_unix(short_tmp)
+    assert found is not None
+    assert "Operation not permitted" in found
+
+
+def test_drainer_starts_wires_on_refusal_from_tmux(
+    world: World, tmp_path: Path, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_tmux.refuse_connection()
+    monkeypatch.setenv("PATH", f"{fake_tmux.directory / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    binding = Binding(
+        "enki",
+        "claude",
+        "starting",
+        "s1",
+        None,
+        None,
+        None,
+        None,
+        "-L bellhop-test enki:%0",
+        "launch",
+        None,
+        NOW,
+    )
+    refused: list[str] = []
+    checker = drainer_starts(
+        world.conn,
+        lambda s, b: world.route,
+        os.environ,
+        lambda: Config(Path("/c"), tmux_socket="bellhop-test"),
+        on_refusal=refused.append,
+    )
+
+    progress = checker(binding, [], NOW)
+
+    assert progress.state == "waiting"
+    assert len(refused) == 1
+    assert "Operation not permitted" in refused[0]
+
+
+def _claude_socket_setup(
+    process_env: dict[str, str],
+    short_tmp: Path,
+    tmp_path: Path,
+    sid: str,
+    *,
+    phase: Phase = "idle",
+) -> tuple[dict[str, str], list[bytes], pysock.socket]:
+    home = short_tmp / "h"
+    sessions_dir = home / ".claude" / "sessions"
+    sessions_dir.mkdir(parents=True)
+    (home / ".claude").chmod(0o700)
+    sessions_dir.chmod(0o700)
+    (home / ".claude" / "settings.json").write_text('{"crossSessionInbound":"accept"}')
+    pid = os.getpid()
+    sock = short_tmp / f"{pid}.sock"
+    (sessions_dir / f"{pid}.json").write_text(
+        json.dumps({"pid": pid, "sessionId": sid, "messagingSocketPath": str(sock)})
+    )
+    got: list[bytes] = []
+    srv = pysock.socket(pysock.AF_UNIX)
+    srv.bind(str(sock))
+    srv.listen(8)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn_sock, _ = srv.accept()
+            except OSError:
+                return
+            with conn_sock:
+                data = b""
+                while chunk := conn_sock.recv(65536):
+                    data += chunk
+                got.append(data)
+
+    threading.Thread(target=serve, daemon=True).start()
+    runtime = short_tmp / "rt"
+    runtime.mkdir(mode=0o700)
+    out = tmp_path / "hls.json"
+    rec = FakeHls.record(
+        "claude", sid, phase=phase, process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"}
+    )
+    out.write_text(json.dumps({"protocol": 1, "sessions": [rec], "problems": []}))
+    inherited = {
+        name: value
+        for name, value in process_env.items()
+        if not name.startswith("CLAUDE") and name != "BELLHOP_FAKE_ROUTES"
+    }
+    env = {
+        **inherited,
+        "HOME": str(home),
+        "BELLHOP_RUNTIME_DIR": str(runtime),
+        "BELLHOP_HOOKLINESINKER": str(FAKE_HLS),
+        "FAKE_HLS_OUTPUT": str(out),
+    }
+    return env, got, srv
+
+
+def test_claude_socket_refused_then_delivered_once_in_order(
+    process_env: dict[str, str], short_tmp: Path, tmp_path: Path
+) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("sandbox-exec is macOS-only")
+    profile = tmp_path / "deny-remote-unix.sb"
+    profile.write_text("(version 1)\n(allow default)\n(deny network-outbound (remote unix))\n")
+    probe = subprocess.run(
+        ["sandbox-exec", "-f", str(profile), "/usr/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+        pytest.skip("cannot nest sandbox-exec inside this sandbox")
+
+    sid = "11111111-1111-1111-1111-111111111111"
+    env, got, srv = _claude_socket_setup(process_env, short_tmp, tmp_path, sid)
+    conn = connect(Path(env["XDG_STATE_HOME"]) / "bellhop" / "bellhop.sqlite")
+    for n in (2, 3, 4):
+        insert_message(conn, make_message(n, target=sid, created_at=datetime.now(UTC)))
+
+    def user_texts() -> list[str]:
+        return [
+            json.loads(line)["message"]["content"]
+            for data in got
+            for line in data.decode().splitlines()
+            if json.loads(line)["type"] == "user"
+        ]
+
+    drain_cmd = [sys.executable, "-I", "-m", "bellhop", "_drain"]
+    try:
+        refused = subprocess.run(
+            ["sandbox-exec", "-f", str(profile), *drain_cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert refused.returncode == 0
+        assert "claude-socket" in refused.stderr
+        assert got == []
+        assert is_free(Path(env["XDG_STATE_HOME"]) / "bellhop" / "drain.lock")
+        assert [get_message(conn, f"bh_{n:012x}").state for n in (2, 3, 4)] == ["pending"] * 3
+
+        drainer = subprocess.Popen(drain_cmd, env=env, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 12
+            while len(user_texts()) < 3 and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(1.5)
+        finally:
+            drainer.terminate()
+            drainer.wait(5)
+        assert [text.split("] ")[-1][-6:] for text in user_texts()] == [
+            "body 2",
+            "body 3",
+            "body 4",
+        ]
+    finally:
+        conn.close()
+        srv.close()
+
+
+def test_claude_socket_refused_with_held_idle_message_leaves(
+    process_env: dict[str, str], short_tmp: Path, tmp_path: Path
+) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("sandbox-exec is macOS-only")
+    profile = tmp_path / "deny-remote-unix.sb"
+    profile.write_text("(version 1)\n(allow default)\n(deny network-outbound (remote unix))\n")
+    probe = subprocess.run(
+        ["sandbox-exec", "-f", str(profile), "/usr/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+        pytest.skip("cannot nest sandbox-exec inside this sandbox")
+
+    sid = "11111111-1111-1111-1111-111111111111"
+    env, got, srv = _claude_socket_setup(process_env, short_tmp, tmp_path, sid, phase="working")
+    conn = connect(Path(env["XDG_STATE_HOME"]) / "bellhop" / "bellhop.sqlite")
+    insert_message(conn, make_message(2, target=sid, urgency="idle", created_at=datetime.now(UTC)))
+    drain_cmd = [sys.executable, "-I", "-m", "bellhop", "_drain"]
+    try:
+        refused = subprocess.run(
+            ["sandbox-exec", "-f", str(profile), *drain_cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert refused.returncode == 0
+        assert got == []
+        assert is_free(Path(env["XDG_STATE_HOME"]) / "bellhop" / "drain.lock")
+        assert get_message(conn, "bh_000000000002").state == "pending"
+    finally:
+        conn.close()
+        srv.close()

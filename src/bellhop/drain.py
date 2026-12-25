@@ -2,6 +2,7 @@ import contextlib
 import fcntl
 import json
 import os
+import socket
 import sqlite3
 import sys
 import time
@@ -39,7 +40,7 @@ from bellhop.delivery import (
     push_waiting,
     ready_for_idle,
 )
-from bellhop.errors import HlsUnavailable
+from bellhop.errors import BellhopError, HlsUnavailable, is_refusal_errno
 from bellhop.files import drop_planted, open_private, read_private, write_private
 from bellhop.hls import find_binary, list_sessions
 from bellhop.identity import SESSION_VARS, ProcessTable, alive, process_table
@@ -47,6 +48,7 @@ from bellhop.launch import STARTUP, Progress, StartCheck, expired, failure, star
 from bellhop.models import Binding, Message, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
+from bellhop.runtime import resolve_runtime_dir
 from bellhop.store import (
     GONE_DETAIL,
     REPLACED_DETAIL,
@@ -278,7 +280,7 @@ def _hand_over(
     if waiting and (ready_for_idle(route, session) or overdue(session, waiting[0], view.now)):
         # Pi gives each queued prompt a turn of its own, so one handed over early cannot be settled.
         batch = waiting[:1] if session.harness == "pi" else waiting
-    if not batch or not route.reachable(session):
+    if not route.reachable(session) or not batch:
         return
     channel = Channel(route, deps.readers(session, binding))
     for message in batch:
@@ -321,7 +323,7 @@ def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view
     if holds_idle(route, session) and (message.urgency == "idle" or not may_push):
         _hand_over(deps, state, session, binding, route, view)
         return
-    if not may_push or not route.reachable(session):
+    if not route.reachable(session) or not may_push:
         return
     channel = Channel(route, deps.readers(session, binding))
     if push_waiting(deps.conn, message, session, channel, view.now).detail != SETTLED_DETAIL:
@@ -800,6 +802,39 @@ def watch(
     )
 
 
+def can_connect_unix(directory: Path) -> str | None:
+    path = directory / f"probe-{os.getpid()}.sock"
+    server: socket.socket | None = None
+    client: socket.socket | None = None
+    try:
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(str(path))
+        server.listen(1)
+        client = socket.socket(socket.AF_UNIX)
+        client.settimeout(0.5)
+        client.connect(str(path))
+    except OSError as error:
+        if client is not None and is_refusal_errno(error):
+            return f"unix connect: {path}: {reason(error)}"
+        return None
+    finally:
+        if client is not None:
+            client.close()
+        if server is not None:
+            server.close()
+        with contextlib.suppress(OSError):
+            path.unlink()
+    return None
+
+
+def probe_runtime_socket(env: Mapping[str, str], config: Callable[[], Config]) -> str | None:
+    try:
+        directory = resolve_runtime_dir(env, config())
+    except (BellhopError, OSError):
+        return None
+    return can_connect_unix(directory)
+
+
 def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
     if list(arguments) == [DESCRIBE]:
         print(describe(drainer_argv(sys.executable), sys.argv[0]))
@@ -822,6 +857,10 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
     def record_refusal(detail: str) -> None:
         if detail not in refusals:
             refusals.append(detail)
+
+    probed = probe_runtime_socket(env, config)
+    if probed is not None:
+        record_refusal(probed)
 
     wiring = wire(env, config, trace, on_refusal=record_refusal)
     deps = Deps(
