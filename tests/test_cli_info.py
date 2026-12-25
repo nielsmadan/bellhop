@@ -992,3 +992,65 @@ def test_whoami_still_names_agent_if_drainer_finishes_start_mid_check(
     code, payload = bell.run("whoami")
 
     assert (code, payload["session"]["agent"]) == (0, "nanna")
+
+
+def test_whoami_returns_null_when_two_starting_agents_match_or_harness_differs(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "11111111-1111-1111-1111-111111111111"
+    other_harness_sid = "22222222-2222-2222-2222-222222222222"
+    bell.sessions(
+        bell.record("claude", sid, "alpha"),
+        bell.record("pi", other_harness_sid, "beta"),
+    )
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        for index, agent in enumerate(("enki", "nanna"), start=1):
+            begin_start(
+                writer,
+                Binding(
+                    agent,
+                    "claude",
+                    "starting",
+                    sid,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    "launch",
+                    None,
+                    now,
+                ),
+                make_message(index, target_kind="agent", target=agent, route=LAUNCH_ROUTE),
+                now,
+            )
+        begin_start(
+            writer,
+            Binding(
+                "utu",
+                "claude",
+                "starting",
+                other_harness_sid,
+                None,
+                None,
+                None,
+                None,
+                None,
+                "launch",
+                None,
+                now,
+            ),
+            make_message(3, target_kind="agent", target="utu", route=LAUNCH_ROUTE),
+            now,
+        )
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", sid)
+    ambiguous_code, ambiguous_payload = bell.run("whoami")
+    assert (ambiguous_code, ambiguous_payload["session"]["agent"]) == (0, None)
+
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    monkeypatch.setenv("PI_SESSION_ID", other_harness_sid)
+    harness_code, harness_payload = bell.run("whoami")
+    assert (harness_code, harness_payload["session"]["agent"]) == (0, None)
