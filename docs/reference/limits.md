@@ -176,9 +176,6 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 ## Antigravity
 
-- **Agent-targeted messages stay `sent`.** Session-targeted messages can reach `confirmed` when
-  process generation and transcript checkpoint match, while messages to an Antigravity agent
-  (including its start prompt) stay `sent`.
 - **Only an interactive agy is reachable.** `--print`, `stream-json` and `--no-server` sessions
   publish no server file.
 - **After `/clear`, an agent stays on the old conversation until the next text is typed in the

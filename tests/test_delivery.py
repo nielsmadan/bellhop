@@ -411,3 +411,115 @@ def test_ambiguous_stored_history_cannot_confirm_even_with_an_exact_native_input
     sent = record_outcome(conn, pending.id, PushResult("unknown", "lost reply"), NOW)
     append_native_input(native_transcript, render(message.id, message.sender, message.body, 0))
     assert confirm_if_seen(conn, sent, session, PlainTranscripts(), NOW) == sent
+
+
+def test_antigravity_agent_message_confirms_only_from_its_conversation_process_and_prefix(
+    tmp_path: Path, conn: sqlite3.Connection, native_transcript: Path
+) -> None:
+    session = native_session(native_transcript)
+    cleared_transcript = (
+        tmp_path / "brain" / BETA / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    cleared_transcript.parent.mkdir(parents=True, exist_ok=True)
+    cleared_transcript.write_text("")
+    cleared_session = replace(
+        session, session_id=BETA, transcript_path=cleared_transcript.resolve()
+    )
+    message = make_message(1, target_kind="agent", target="ki", harness="antigravity")
+    pending = insert_message(conn, message)
+    route = FakeRoute(outcomes=["accepted"])
+
+    sent = push(conn, pending, session, Channel(route), NOW, interrupt=False)
+    envelope = route.pushes[0][1]
+    append_native_input(cleared_transcript, envelope)
+    assert confirm_if_seen(conn, sent, cleared_session, None, NOW) == sent
+    assert (
+        confirm_if_seen(
+            conn,
+            sent,
+            replace(session, generation=replace(ANTIGRAVITY_GENERATION, pid=999)),
+            None,
+            NOW,
+        )
+        == sent
+    )
+
+    append_native_input(native_transcript, envelope)
+    assert confirm_if_seen(conn, sent, session, None, NOW).state == "confirmed"
+
+    other_prefix = insert_message(
+        conn, make_message(2, target_kind="agent", target="ki", harness="antigravity")
+    )
+    sent_two = push(conn, other_prefix, session, Channel(FakeRoute()), NOW, interrupt=False)
+    tampered = replace(sent_two, transcript_prefix="0" * 64)
+    append_native_input(native_transcript, render(other_prefix.id, "sender", "body 2", 0))
+    assert confirm_if_seen(conn, tampered, session, None, NOW) == tampered
+
+
+def test_antigravity_agent_replaced_between_attempts_delivers_once_and_confirms_on_new_process(
+    tmp_path: Path, native_transcript: Path
+) -> None:
+    db = tmp_path / "bellhop.sqlite"
+    first_session = native_session(native_transcript)
+    second_transcript = (
+        tmp_path / "brain" / BETA / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    second_transcript.parent.mkdir(parents=True, exist_ok=True)
+    second_transcript.write_text("")
+    second_gen = ProcessGeneration(5252, "2026-11-13T09:05:00Z")
+    second_session = replace(
+        first_session,
+        session_id=BETA,
+        pid=5252,
+        generation=second_gen,
+        transcript_path=second_transcript.resolve(),
+    )
+    route = FakeRoute(outcomes=["busy", "accepted"])
+
+    with closing(connect(db)) as conn:
+        pending = insert_message(
+            conn, make_message(1, target_kind="agent", target="ki", harness="antigravity")
+        )
+        unpinned = replace(first_session, generation=None, process_started_at=None)
+        busy = push(conn, pending, unpinned, Channel(route), NOW, interrupt=False)
+        assert busy.state == "pending"
+
+    with closing(connect(db)) as reopened:
+        retry = get_message(reopened, pending.id)
+        sent = push(reopened, retry, second_session, Channel(route), NOW, interrupt=False)
+        assert len(route.pushes) == 2
+        assert (sent.state, sent.session_id, sent.generation) == ("sent", BETA, second_gen)
+        append_native_input(second_transcript, route.pushes[-1][1])
+        assert confirm_if_seen(reopened, sent, second_session, None, NOW).state == "confirmed"
+
+
+def test_agent_changing_harness_while_waiting_delivers_once_and_confirms_both_ways(
+    tmp_path: Path, conn: sqlite3.Connection, native_transcript: Path
+) -> None:
+    ag_session = native_session(native_transcript)
+    to_ag = insert_message(
+        conn, make_message(1, target_kind="agent", target="ki", harness="claude")
+    )
+    ag_route = FakeRoute()
+    sent_ag = push(conn, to_ag, ag_session, Channel(ag_route), NOW, interrupt=False)
+    append_native_input(native_transcript, ag_route.pushes[0][1])
+    assert confirm_if_seen(conn, sent_ag, ag_session, None, NOW).state == "confirmed"
+
+    claude_log = tmp_path / "claude.txt"
+    claude_log.write_text("")
+    claude_session = make_session("cl-1", harness="claude", transcript_path=claude_log)
+    to_claude = insert_message(
+        conn, make_message(2, target_kind="agent", target="ki", harness="antigravity")
+    )
+    sent_claude = push(
+        conn,
+        to_claude,
+        claude_session,
+        Channel(FakeRoute(echo=True), PlainTranscripts()),
+        NOW,
+        interrupt=False,
+    )
+    assert (
+        confirm_if_seen(conn, sent_claude, claude_session, PlainTranscripts(), NOW).state
+        == "confirmed"
+    )

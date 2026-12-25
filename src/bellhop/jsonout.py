@@ -64,7 +64,7 @@ def message_object(message: Message) -> dict[str, object]:
                         else None
                     )
                 }
-                if message.harness == "antigravity" and not is_agent
+                if message.harness == "antigravity"
                 else {}
             ),
             "title": message.title,

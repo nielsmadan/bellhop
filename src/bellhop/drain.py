@@ -45,7 +45,7 @@ from bellhop.files import drop_planted, open_private, read_private, write_privat
 from bellhop.hls import find_binary, list_sessions
 from bellhop.identity import SESSION_VARS, ProcessTable, alive, process_table
 from bellhop.launch import STARTUP, Progress, StartCheck, expired, failure, start_checker
-from bellhop.models import Binding, Message, Session, TargetKind
+from bellhop.models import Binding, Message, ProcessGeneration, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
 from bellhop.runtime import resolve_runtime_dir
@@ -81,6 +81,7 @@ from bellhop.text import reason
 from bellhop.tmux import Tmux, configured_server, tmux_for
 from bellhop.trace import Emit, quiet, tracer
 from bellhop.transcripts import ReaderFinder
+from bellhop.transcripts.antigravity import root_path
 from bellhop.wiring import wire
 
 TICK_SECONDS = 1.0
@@ -312,7 +313,8 @@ def _drain_target(deps: Deps, state: State, target: tuple[TargetKind, str], view
     if session is None or message is None:
         return
     if (
-        message.generation is not None
+        kind == "session"
+        and message.generation is not None
         and session.generation is not None
         and message.generation != session.generation
     ):
@@ -347,12 +349,23 @@ def first_transcript(deps: Deps, live: Binding, sessions: Sequence[Session]) -> 
     return reader.path(session) if reader is not None and session is not None else None
 
 
+def first_receipt(
+    deps: Deps, live: Binding, sessions: Sequence[Session]
+) -> tuple[Path | None, ProcessGeneration | None]:
+    session = next((s for s in sessions if s.session_id == live.session_id), None)
+    if session is None:
+        return None, None
+    if live.harness == "antigravity":
+        return root_path(session), session.generation
+    return first_transcript(deps, live, sessions), None
+
+
 def _apply_progress(
     deps: Deps, binding: Binding, progress: Progress, sessions: Sequence[Session], now: datetime
 ) -> None:
     if progress.state == "ready":
-        transcript = first_transcript(deps, progress.binding, sessions)
-        finish_start(deps.conn, binding, progress.binding, now, transcript)
+        transcript, generation = first_receipt(deps, progress.binding, sessions)
+        finish_start(deps.conn, binding, progress.binding, now, transcript, generation)
     elif progress.state == "failed":
         prompted = binding.tmux_target is not None
         fail_start(deps.conn, binding, progress.binding, now, prompted=prompted)

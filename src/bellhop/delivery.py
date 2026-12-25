@@ -18,7 +18,7 @@ from bellhop.store import (
     set_degraded,
 )
 from bellhop.transcripts import TranscriptReader
-from bellhop.transcripts.antigravity import checkpoint, contains_input, root_path
+from bellhop.transcripts.antigravity import checkpoint, contains_input, has_prompt_prefix, root_path
 
 BUSY_PHASES = frozenset({"permission", "compacting", "unknown"})
 # bellhop keeps an idle text this long before the harness queues it, in case the phase is wrong.
@@ -107,12 +107,23 @@ def push(
     offset = reader.size(session) if reader is not None else None
     transcript = reader.path(session) if reader is not None and offset is not None else None
     waiting = holds_for_session(conn, session.session_id)
-    generation = session.generation if message.target_kind == "session" else None
+    generation = session.generation if session.harness == "antigravity" else None
     native = checkpoint(session) if generation is not None else None
     capture = (
-        Push(session.session_id, route.name, native[1], native[0], generation, native[2], waiting)
+        Push(
+            session.session_id,
+            route.name,
+            native[1],
+            native[0],
+            generation,
+            native[2],
+            waiting,
+            harness=session.harness,
+        )
         if native is not None
-        else Push(session.session_id, route.name, offset, transcript, generation)
+        else Push(
+            session.session_id, route.name, offset, transcript, generation, harness=session.harness
+        )
     )
     if not claim(conn, message.id, capture, now):
         return get_message(conn, message.id)
@@ -137,16 +148,21 @@ def seen(message: Message, session: Session, reader: TranscriptReader | None) ->
     if message.transcript_offset is None:
         return False
     if message.harness == "antigravity" or session.harness == "antigravity":
-        return (
+        if not (
             message.harness == session.harness
-            and message.target_kind == "session"
-            and message.target == session.session_id
+            and message.session_id == session.session_id
+            and (message.target_kind == "agent" or message.target == session.session_id)
             and message.generation is not None
             and message.generation == session.generation
             and message.transcript is not None
-            and message.transcript_prefix is not None
-            and message.envelope_waiting is not None
             and message.transcript == root_path(session)
+        ):
+            return False
+        if message.route == LAUNCH_ROUTE:
+            return has_prompt_prefix(session, prefix(message.id))
+        return (
+            message.transcript_prefix is not None
+            and message.envelope_waiting is not None
             and contains_input(
                 message.transcript,
                 message.transcript_offset,

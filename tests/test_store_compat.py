@@ -321,3 +321,71 @@ def test_persisted_v4_store_is_refused_and_never_relabeled(
         assert conn.execute(
             "SELECT state, target_pid, target_started_at, transcript_prefix, envelope_waiting, transcript, transcript_offset FROM messages"
         ).fetchone() == ("sending", 73, "exact", "digest", 0, "/captured", 2)
+
+
+def test_a_busy_antigravity_agent_message_drops_its_pin_for_an_older_writer_while_session_keeps_it(
+    tmp_path: Path, historical: dict[str, Historical], native_transcript: Path
+) -> None:
+    session = native_session(native_transcript)
+    db_agent_old = tmp_path / "agent-old.sqlite"
+    with closing(store.connect(db_agent_old)) as conn:
+        agent_msg = store.insert_message(
+            conn, make_message(1, target_kind="agent", target="ki", harness="antigravity")
+        )
+        busy = push(
+            conn,
+            agent_msg,
+            session,
+            Channel(FakeRoute(outcomes=["busy"])),
+            NOW,
+            interrupt=False,
+        )
+        assert (busy.state, busy.generation) == ("pending", None)
+    subprocess.run(
+        historical[V050].argv(
+            "from pathlib import Path\n"
+            "from bellhop.store import connect, oldest_pending, claim, record_outcome, Push\n"
+            "from bellhop.models import PushResult\n"
+            "conn = connect(Path(sys.argv[1]))\n"
+            "m = oldest_pending(conn, 'agent', 'ki')\n"
+            "assert m is not None and m.id == sys.argv[2]\n"
+            "assert claim(conn, m.id, Push(sys.argv[3], 'old'), m.created_at)\n"
+            "assert record_outcome(conn, m.id, PushResult('accepted', 'old ok'), m.created_at).state == 'sent'\n",
+            str(db_agent_old),
+            agent_msg.id,
+            session.session_id,
+        ),
+        check=True,
+        timeout=10,
+    )
+
+    db_agent_new = tmp_path / "agent-new.sqlite"
+    with closing(store.connect(db_agent_new)) as conn:
+        msg_two = store.insert_message(
+            conn, make_message(1, target_kind="agent", target="ki", harness="antigravity")
+        )
+        route = FakeRoute(outcomes=["busy", "accepted"])
+        busy_two = push(conn, msg_two, session, Channel(route), NOW, interrupt=False)
+        assert (busy_two.state, busy_two.generation) == ("pending", None)
+        sent_two = push(conn, busy_two, session, Channel(route), NOW, interrupt=False)
+        assert (sent_two.state, sent_two.generation) == ("sent", session.generation)
+        append_native_input(native_transcript, route.pushes[-1][1])
+        assert confirm_if_seen(conn, sent_two, session, None, NOW).state == "confirmed"
+
+    db_session = tmp_path / "session.sqlite"
+    with closing(store.connect(db_session)) as conn:
+        sess_msg = store.insert_message(
+            conn,
+            make_message(
+                1, target_kind="session", target=session.session_id, harness="antigravity"
+            ),
+        )
+        busy_sess = push(
+            conn,
+            sess_msg,
+            session,
+            Channel(FakeRoute(outcomes=["busy"])),
+            NOW,
+            interrupt=False,
+        )
+        assert (busy_sess.state, busy_sess.generation) == ("pending", session.generation)

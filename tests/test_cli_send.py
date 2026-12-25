@@ -120,6 +120,7 @@ def test_antigravity_confirm_does_not_use_the_pre_push_session_snapshot(
     record = FakeHls.record(
         "antigravity",
         sid,
+        phase="idle",
         session={"id": sid, "transcriptPath": str(native_transcript)},
         process={"pid": ANTIGRAVITY_GENERATION.pid, "startedAt": ANTIGRAVITY_GENERATION.started_at},
     )
@@ -1039,3 +1040,39 @@ def test_a_send_does_not_overtake_a_text_waiting_under_another_agent_name(bell: 
 
     assert payload_message(payload)["state"] == "pending"
     assert bell.pushes() == []
+
+
+def test_antigravity_send_confirm_to_an_agent_confirms_and_includes_process_generation(
+    bell: Bell, native_transcript: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = ANTIGRAVITY_SESSION
+    record = FakeHls.record(
+        "antigravity",
+        sid,
+        phase="idle",
+        session={"id": sid, "transcriptPath": str(native_transcript)},
+        process={"pid": ANTIGRAVITY_GENERATION.pid, "startedAt": ANTIGRAVITY_GENERATION.started_at},
+    )
+    bell.sessions(record)
+    monkeypatch.setattr("bellhop.cli.context.process_table", lambda: None)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", sid)
+    assert bell.run("bind", "ki")[0] == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+
+    def deliver(route: FakeRoute, session: Session, text: str, *, interrupt: bool) -> PushResult:
+        append_native_input(native_transcript, text)
+        return PushResult("accepted", "synthetic submission")
+
+    monkeypatch.setattr(FakeRoute, "push", deliver)
+    code, payload = bell.run("send", "ki", "hello", "--confirm", "0.3")
+
+    message = payload_message(payload)
+    target = message["target"]
+    assert isinstance(target, dict)
+    assert code == 0
+    assert message["state"] == "confirmed"
+    assert target["kind"] == "agent"
+    assert target["process_generation"] == {
+        "pid": ANTIGRAVITY_GENERATION.pid,
+        "started_at": ANTIGRAVITY_GENERATION.started_at,
+    }

@@ -45,11 +45,13 @@ into already-running interactive `agy` sessions, while leaving configured and la
 4. **Startup screens.** `readiness` and `testing/screens` classify `antigravity` sign-in as
    `auth`, folder trust as `dialog` (`trust-folder`), and the idle TUI (`Antigravity CLI`,
    horizontal rule, `>`) as `ready`. No `permission` pattern is added because none was measured.
-5. **Receipts for `antigravity` agents stay `sent`.** Messages addressed to an `antigravity`
-   *session* continue to reach `confirmed` via `antigravity_receipts` when process generation and
-   transcript checkpoint match. Messages addressed to an `antigravity` *agent* (including the
-   first message of a start) stay `sent`, avoiding changes to `finish_start` in `store.py` and
-   `fail_replaced_retry` in `drain.py`.
+5. **Receipts for `antigravity` agents.** Messages addressed to an `antigravity` agent
+   (including the first message of a start) reach `confirmed` via `antigravity_receipts` when the
+   process generation and root transcript match. On a retry after `busy`, an agent-targeted
+   message re-pins the new process generation and checkpoint (unlike a session target, where a
+   different generation fails the retry), and `finish_start` writes the receipt row at offset 0 for
+   the start prompt (verified by message-ID prefix). If the transcript or generation is
+   unavailable, the message stays `sent`.
 
 ## Consequences
 
