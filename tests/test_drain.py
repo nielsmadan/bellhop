@@ -2341,6 +2341,103 @@ def test_claude_socket_refused_with_held_idle_message_leaves(
         srv.close()
 
 
+def test_a_drainer_that_cannot_run_hooklinesinker_leaves_after_consecutive_failures(
+    world: World, tmp_path: Path
+) -> None:
+    insert_message(world.conn, make_message(1, created_at=NOW))
+    starting = Binding(
+        "enki",
+        "claude",
+        "starting",
+        "s-start",
+        None,
+        None,
+        None,
+        None,
+        "-L bellhop-test enki:%0",
+        "launch",
+        None,
+        NOW,
+    )
+    begin_start(world.conn, starting, make_message(2, target_kind="agent", target="enki"), NOW)
+    calls = 0
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def failing_sessions() -> Sequence[Session]:
+        nonlocal calls
+        calls += 1
+        if calls > 15:
+            raise AssertionError("drainer kept retrying past consecutive failure limit")
+        raise HlsUnavailable("hooklinesinker not found")
+
+    def record_trace(event: str, /, **fields: object) -> None:
+        events.append((event, fields))
+
+    lock_file = tmp_path / "drain.lock"
+    lock1 = DrainLock(lock_file)
+    try:
+        assert lock1.try_acquire()
+        deps1 = replace(
+            world.deps,
+            sessions=failing_sessions,
+            trace=record_trace,
+        )
+        assert run(deps1, lock1) == 0
+        assert lock1.try_acquire()
+    finally:
+        lock1.close()
+
+    assert calls == 10
+    assert world.sleeps == [2.0, 4.0, 8.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    assert get_message(world.conn, "bh_000000000001").state == "pending"
+    still_starting = get_binding(world.conn, "enki")
+    assert still_starting is not None and still_starting.state == "starting"
+    assert [name for name, _ in events] == ["hls", "hls_leave"]
+    assert events[1][1] == {"error": "hooklinesinker not found", "failures": 10}
+
+    lock2 = DrainLock(lock_file)
+    try:
+        assert lock2.try_acquire()
+        deps2 = replace(
+            world.deps,
+            starts=lambda b, s, n: Progress(
+                "ready", "ok", replace(b, state="live", session_id="s1")
+            ),
+        )
+        assert run(deps2, lock2) == 0
+    finally:
+        lock2.close()
+    assert get_message(world.conn, "bh_000000000001").state == "sent"
+    assert get_message(world.conn, "bh_000000000002").state == "sent"
+    assert len(world.route.pushes) == 2
+
+
+def test_non_consecutive_hooklinesinker_failures_do_not_end_the_drainer(
+    world: World, tmp_path: Path
+) -> None:
+    insert_message(world.conn, make_message(1, created_at=NOW))
+    world.route = FakeRoute(outcomes=["busy", "accepted"])
+    calls = 0
+
+    def flaky_sessions() -> Sequence[Session]:
+        nonlocal calls
+        calls += 1
+        if calls in {6, 13}:
+            return world.sessions
+        raise HlsUnavailable("hooklinesinker busy")
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    try:
+        assert lock.try_acquire()
+        deps = replace(world.deps, sessions=flaky_sessions)
+        assert run(deps, lock) == 0
+    finally:
+        lock.close()
+
+    assert calls == 13
+    assert get_message(world.conn, "bh_000000000001").state == "sent"
+
+
 def test_main_takes_the_initial_look_before_reading_the_build(
     process_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

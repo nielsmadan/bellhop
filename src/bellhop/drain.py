@@ -91,6 +91,7 @@ CONFIRM_WINDOW = timedelta(minutes=10)
 STALE_CLAIM = timedelta(seconds=30)
 BACKOFF_MAX_SECONDS = 10.0
 BACKOFF_STEPS = 4
+HLS_FAILURES_LIMIT = 10
 STDERR_FD = 2
 LOCK_NAME = "drain.lock"
 STATUS_NAME = "drain.status.json"
@@ -504,10 +505,19 @@ def run(deps: Deps, lock: Lock, state: State | None = None) -> int:
             delay = TICK_SECONDS
         except HlsUnavailable as error:
             state.failures += 1
-            delay = backoff(state.failures)
-            print(f"bellhop: drainer: {error}; retrying in {delay:g}s", file=sys.stderr, flush=True)
             if state.failures == 1:
                 deps.trace("hls", error=str(error))
+            if state.failures >= HLS_FAILURES_LIMIT:
+                deps.trace("hls_leave", error=str(error), failures=state.failures)
+                print(
+                    f"bellhop: drainer: {error} ({state.failures} times in a row); leaving",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                lock.release()
+                return 0
+            delay = backoff(state.failures)
+            print(f"bellhop: drainer: {error}; retrying in {delay:g}s", file=sys.stderr, flush=True)
         if deps.refused:
             summary = "; ".join(deps.refused)
             deps.on_refused(deps.refused)
