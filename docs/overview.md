@@ -30,6 +30,7 @@ The [README](../README.md) is the entry page and the CLI synopsis; the user manu
 | [0008](decisions/0008-claude-socket.md) | Claude without a relay, when it accepts peer messages |
 | [0009](decisions/0009-antigravity-route.md) | Antigravity through the TUI's own language server |
 | [0010](decisions/0010-holding-idle-texts.md) | Holding an `idle` text until the receiver is between turns |
+| [0011](decisions/0011-drainer-handover.md) | The drainer changes to a newly installed build by itself |
 
 ## Maintenance
 

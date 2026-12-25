@@ -48,12 +48,37 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 ## The drainer
 
-- **A drainer that is stopped or replaced forgets which sessions it saw working.** A `sent` message
-  older than 10 minutes to a session that is still working is then no longer watched by the
-  drainer; `bellhop status <id>` still checks the transcript each time it is asked.
+- **After an install, the running drainer changes to the new build by itself**, about 10 seconds
+  later and also while messages wait ([ADR 0011](../decisions/0011-drainer-handover.md)). It follows
+  the path it was started through, such as `/opt/bin/bellhop` or Homebrew's link. A drainer started
+  by a build's own full path follows the first `bellhop` on its `PATH` that is not in a virtual
+  environment and is not a checkout; with a state directory other than the default it follows
+  only its own path. `bellhop doctor` names the build that drains, whether it is the one that asks,
+  and what the drainer follows.
+- **A drainer from before handovers does not change by itself.** `doctor` shows it as a build that
+  does not say which it is. It exits when no message waits and none is being confirmed, and the next
+  ordinary bellhop command that finds work starts the installed build. To retire it sooner, whoever
+  runs the machine can stop the pid `doctor` names. A push cut off by that ends as `sent` with
+  the detail `outcome unknown`: the receiver may or may not have the text. Waiting messages stay
+  `pending`.
+- **A drainer keeps running when it cannot change.** That is so when the new build does not start or
+  answer (it is asked again each minute, and `doctor` fails the `drainer` check with the reason),
+  when the path the drainer follows is gone, and when a checkout's drainer finds no installed
+  bellhop on its `PATH`.
+- **A new build that answers but then fails to start leaves no drainer.** An example is one that
+  cannot open the store. Nothing restarts it by itself: messages stay `pending`, and each ordinary
+  bellhop command that finds work starts it once more. `drain.log` has the reason.
+- **A drainer that is stopped or replaced forgets what it saw.** After a change of build the new
+  one looks at every session once before it may exit, so it goes on watching `sent` messages to a
+  session that is still working. Lost are: `sent` messages older than 10 minutes to a session that has
+  just stopped working, which stay `sent` until `bellhop status <id>` checks the transcript;
+  a session that ended just before the change, whose waiting messages fail as `expired` after 24
+  hours; and the rest of a group of texts for Claude that a busy answer cut short, which waits for
+  the next time Claude is idle. A drainer started afresh also stops watching `sent` messages older
+  than 10 minutes to a session that is still working.
 
 - **The drainer keeps the environment and the sandbox of whichever session first needed it, until
-  it exits.** Ordinary bellhop commands that find work can start it, including `send`, `status`
+  it exits.** A change of build keeps them too. Ordinary bellhop commands that find work can start it, including `send`, `status`
   and `doctor`. Listings with `--read-only` never start it. The drainer then delivers and confirms
   for every harness with that session's `PATH`, variables and sandbox. It finds `tmux` on its own
   `PATH`, else at

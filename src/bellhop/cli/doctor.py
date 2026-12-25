@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 
+from bellhop.build import build_of
 from bellhop.cli.context import Context
 from bellhop.cli.presentation import escape_controls, print_json, print_lines, print_warnings
 from bellhop.codes import DOCTOR_FAILED
 from bellhop.codex_session import remove_socket
-from bellhop.drain import drainer_running, lock_owner, read_status
+from bellhop.drain import DrainStatus, drainer_running, lock_owner, read_status
 from bellhop.errors import BellhopError
 from bellhop.jsonout import check_object, ok_payload
 from bellhop.models import FAKE_ROUTES_ENV, Harness
@@ -36,6 +37,7 @@ LONGEST_HARNESS = "claude"
 LONGEST_PID = 99_999 if sys.platform == "darwin" else 4_194_304
 NEWER_WIRE = "upgrade bellhop to match the integration"
 UNVERSIONED_WIRE = 1
+NAMELESS_BUILD = "a build that does not say which it is, such as one from before handovers"
 REFUSED = frozenset({errno.ECONNREFUSED, errno.ENOENT})
 
 
@@ -261,6 +263,16 @@ def _work(ctx: Context) -> Check:
         return Check("pending work", False, detail)
 
 
+def drainer_build(status: DrainStatus, asking: str | None) -> str:
+    if status.build is None:
+        return f"{NAMELESS_BUILD}; this one is {asking or 'unknown'}"
+    if asking is None:
+        return f"build {status.build}; this one is unknown"
+    if status.build == asking:
+        return f"this build, {asking}"
+    return f"another build, {status.build}; this one is {asking}"
+
+
 def _drainer_health(ctx: Context) -> list[Check]:
     status = read_status(ctx.env)
     running = status is not None and lock_owner(ctx.env) == status.pid
@@ -272,8 +284,17 @@ def _drainer_health(ctx: Context) -> list[Check]:
             f"): {status.last_error}; stop it; the next bellhop command starts a fresh one"
         )
         return [Check("drainer", False, detail)]
+    build = drainer_build(status, build_of())
+    if status.handover_error is not None:
+        detail = (
+            f"drainer {status.pid} could not hand over to the installed bellhop: "
+            f"{status.handover_error}; it keeps delivering; it is {build}"
+        )
+        return [Check("drainer", False, detail)]
     found = status.hooklinesinker or "lookup pending"
-    return [Check("drainer", True, f"pid {status.pid}, hooklinesinker {found}")]
+    follows = f"follows {status.follows}; " if status.follows else "stays until no message waits; "
+    detail = f"pid {status.pid}, hooklinesinker {found}; {follows}{build}"
+    return [Check("drainer", True, detail)]
 
 
 def _drainer(ctx: Context, waiting: int) -> Check:

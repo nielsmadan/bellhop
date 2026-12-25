@@ -14,20 +14,27 @@ from typing import Any
 
 import pytest
 
+from bellhop.build import Successor
 from bellhop.config import Config, config_path, watched_config
 from bellhop.drain import (
+    PACE,
     Deps,
     DrainLock,
     DrainStatus,
     State,
+    StatusFile,
     backoff,
     drainer_argv,
     drainer_env,
     drainer_starts,
+    read_status,
+    replacing,
     reporting_sessions,
     rotate_log,
     run,
     start_drainer,
+    status_path,
+    taking_over,
     tick,
     work_left,
     write_status,
@@ -58,6 +65,7 @@ from bellhop.store import (
     save_binding_unless,
     settle_pending,
 )
+from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
 from conftest import FAKE_HLS, NOW, STARTED, FakeHls, FakeTmux, make_message, make_session
 
@@ -1094,8 +1102,8 @@ def test_the_drainer_reports_the_hooklinesinker_selected_from_current_config(
     config.parent.mkdir(parents=True)
     config.write_text(f"hooklinesinker_path = {json.dumps(str(fake_hls.path))}\n")
     path = tmp_path / "drain.status.json"
-    first = DrainStatus(4242, "2026-11-14T09:00:00+00:00", None)
-    listed = reporting_sessions(os.environ, watched_config(os.environ), path, first)
+    status = StatusFile(path, DrainStatus(4242, "2026-11-14T09:00:00+00:00", None))
+    listed = reporting_sessions(os.environ, watched_config(os.environ), status)
     fake_hls.fail(3, "ledger locked")
     with pytest.raises(HlsUnavailable):
         listed()
@@ -1528,3 +1536,231 @@ def test_a_text_settled_as_its_group_is_handed_over_does_not_release_the_group(
 
     assert pushed_bodies(world) == ["body 2"]
     assert (state_of(world, 1), state_of(world, 2)) == ("read", "pending")
+
+
+NEXT = Successor(
+    "/main-2/bellhop bbb",
+    ("/main-2/bin/python", "-I", "-m", "bellhop", "_drain"),
+    "/opt/bin/bellhop",
+)
+
+
+class HandedOver(Exception):
+    pass
+
+
+@dataclass
+class Install:
+    world: World
+    done: bool = False
+    seen: list[tuple[datetime, list[str]]] = field(default_factory=list)
+
+    def install(self) -> None:
+        self.done = True
+
+    def successor(self, now: datetime) -> Successor | None:
+        return NEXT if self.done else None
+
+    def hand_over(self, successor: Successor) -> None:
+        rows = self.world.conn.execute("SELECT state FROM messages ORDER BY seq").fetchall()
+        self.seen.append((self.world.clock[0], [row["state"] for row in rows]))
+        raise HandedOver
+
+    def deps(self) -> Deps:
+        return replace(self.world.deps, successor=self.successor, hand_over=self.hand_over)
+
+
+def test_a_build_installed_during_a_push_takes_over_after_it_and_its_pace(world: World) -> None:
+    install = Install(world)
+    world.route = HookedRoute(during_push=install.install)
+    two_waiting(world)
+    lock = OpenLock()
+
+    with pytest.raises(HandedOver):
+        run(install.deps(), lock)
+
+    assert install.seen == [(NOW + PACE, ["sent", "pending"])]
+    assert lock.held is True
+    install.done = False
+    assert run(install.deps(), lock, taking_over(world.clock[0])) == 0
+    assert pushed_bodies(world) == ["body 1", "body 2"]
+
+
+def test_a_start_begun_before_a_handover_is_completed_after_it(world: World) -> None:
+    install = Install(world)
+    launched(world)
+
+    def installing(binding: Binding, sessions: Sequence[Session], now: datetime) -> Progress:
+        install.install()
+        return Progress("waiting", "checked", binding)
+
+    with pytest.raises(HandedOver):
+        run(replace(install.deps(), starts=installing), OpenLock())
+
+    assert get_binding(world.conn, "enki") == STARTING
+    ready = checked("ready", state="live", pid=4242, process_started_at=STARTED)
+    deps = replace(world.deps, starts=ready)
+    assert run(deps, OpenLock(), taking_over(world.clock[0])) == 0
+    started = get_binding(world.conn, "enki")
+    assert (started is not None and started.state, get_message(world.conn, FIRST).state) == (
+        "live",
+        "sent",
+    )
+
+
+def test_a_drainer_without_work_exits_and_hands_over_to_nobody(world: World) -> None:
+    install = Install(world, done=True)
+
+    assert run(install.deps(), OpenLock()) == 0
+
+    assert install.seen == []
+
+
+def test_a_handover_that_does_not_happen_leaves_the_drainer_delivering(world: World) -> None:
+    tried: list[Successor] = []
+    two_waiting(world)
+
+    def successor(now: datetime) -> Successor | None:
+        return NEXT if not tried else None
+
+    assert run(replace(world.deps, successor=successor, hand_over=tried.append), OpenLock()) == 0
+
+    assert (tried, pushed_bodies(world)) == ([NEXT], ["body 1", "body 2"])
+
+
+@pytest.mark.parametrize(("handed_over", "state"), [(True, "confirmed"), (False, "sent")])
+def test_a_drainer_that_takes_over_watches_older_messages_to_a_working_session(
+    world: World, tmp_path: Path, handed_over: bool, state: str
+) -> None:
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text("[bellhop bh_000000000001 from enki] body 1\n")
+    world.sessions = [make_session("s1", transcript_path=transcript, phase="working")]
+    world.reader = PlainTranscripts()
+    message_id = sent_at(world, 15, transcript)
+
+    assert run(world.deps, OpenLock(), taking_over(NOW) if handed_over else None) == 0
+
+    assert get_message(world.conn, message_id).state == state
+
+
+def is_free(path: Path, inherited: int | None = None) -> bool:
+    lock = DrainLock(path, inherited)
+    try:
+        return lock.try_acquire()
+    finally:
+        lock.close()
+
+
+@pytest.fixture
+def handing(tmp_path: Path) -> Iterator[tuple[DrainLock, StatusFile]]:
+    lock = DrainLock(tmp_path / "drain.lock")
+    assert lock.try_acquire()
+    status = DrainStatus(4242, "2026-11-14T09:00:00+00:00", None, build="/main-1/bellhop aaa")
+    yield lock, StatusFile(tmp_path / "drain.status.json", status)
+    lock.close()
+
+
+def test_the_next_build_gets_the_held_lock_and_the_environment(
+    handing: tuple[DrainLock, StatusFile], tmp_path: Path
+) -> None:
+    lock, status = handing
+    ran: list[tuple[str, list[str], dict[str, str], bool]] = []
+
+    def execute(path: str, argv: list[str], env: Any) -> None:
+        ran.append((path, argv, env, os.get_inheritable(lock.handle.fileno())))
+
+    env = {"PATH": "/p", "PYTHONPATH": "/worktree/src"}
+    replacing(lock, env, status, quiet, execute)(NEXT)
+
+    descriptor = str(lock.handle.fileno())
+    options = ["--from", "/opt/bin/bellhop", "--lock", descriptor, "--expect", NEXT.build]
+    assert ran == [(NEXT.argv[0], [*NEXT.argv, *options], {"PATH": "/p"}, True)]
+    assert is_free(tmp_path / "drain.lock") is False
+
+
+def test_a_build_from_before_handovers_gets_only_the_command_it_knows(
+    handing: tuple[DrainLock, StatusFile],
+) -> None:
+    lock, status = handing
+    ran: list[tuple[list[str], bool]] = []
+
+    def execute(path: str, argv: list[str], env: Any) -> None:
+        ran.append((argv, os.get_inheritable(lock.handle.fileno())))
+
+    older = Successor("before", ("/opt/bin/bellhop", "_drain"), takes_lock=False)
+    replacing(lock, {}, status, quiet, execute)(older)
+
+    assert ran == [(["/opt/bin/bellhop", "_drain"], False)]
+
+
+def test_a_handover_the_system_refuses_keeps_the_lock_and_is_reported(
+    handing: tuple[DrainLock, StatusFile], tmp_path: Path
+) -> None:
+    lock, status = handing
+    missing = str(tmp_path / "gone" / "python")
+
+    replacing(lock, {}, status, quiet)(replace(NEXT, argv=(missing,)))
+
+    reported = json.loads((tmp_path / "drain.status.json").read_text())
+    assert reported["handover_error"] == f"{missing} does not start: No such file or directory"
+    assert os.get_inheritable(lock.handle.fileno()) is False
+    assert is_free(tmp_path / "drain.lock") is False
+
+
+def test_an_inherited_lock_stays_held_and_is_kept_from_children(tmp_path: Path) -> None:
+    path = tmp_path / "drain.lock"
+    held = DrainLock(path)
+    assert held.try_acquire()
+
+    passed_on = os.dup(held.handle.fileno())
+    os.set_inheritable(passed_on, True)
+    held.close()
+
+    taken = DrainLock(path, passed_on)
+    try:
+        assert is_free(path) is False
+        assert (taken.handle.fileno(), taken.try_acquire()) == (passed_on, True)
+        assert os.get_inheritable(passed_on) is False
+    finally:
+        taken.close()
+
+
+def test_a_descriptor_that_is_not_the_lock_is_not_used(tmp_path: Path) -> None:
+    path = tmp_path / "drain.lock"
+    held = DrainLock(path)
+    assert held.try_acquire()
+    try:
+        with (tmp_path / "other").open("w") as other:
+            assert is_free(path, other.fileno()) is False
+        assert is_free(path, 9_999) is False
+    finally:
+        held.close()
+
+
+def test_the_drainer_is_told_the_path_the_command_was_called_by(
+    process_env: dict[str, str], tmp_path: Path
+) -> None:
+    script = tmp_path / "bin" / "bellhop"
+    script.parent.mkdir()
+    script.write_text("#!/bin/sh\n")
+    script.chmod(0o755)
+    spawned: list[list[str]] = []
+
+    def spawn(path: str, argv: list[str], env: dict[str, str], **options: Any) -> int:
+        spawned.append(argv)
+        return 1
+
+    start_drainer(process_env, spawn, called_by=str(script))
+    start_drainer(process_env, spawn, called_by=str(tmp_path / "pytest"))
+
+    assert [argv[4:] for argv in spawned] == [["_drain", "--from", str(script)], ["_drain"]]
+
+
+def test_a_status_from_a_newer_build_is_read_without_the_fields_it_added(tmp_path: Path) -> None:
+    env = {"XDG_STATE_HOME": str(tmp_path)}
+    path = status_path(env)
+    path.parent.mkdir()
+    status = {"pid": 7, "started_at": "t", "hooklinesinker": None, "added_later": 1}
+    path.write_text(json.dumps(status))
+
+    assert read_status(env) == DrainStatus(7, "t", None)

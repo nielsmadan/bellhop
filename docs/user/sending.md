@@ -51,7 +51,8 @@ Messages of one urgency to one receiver are delivered in the order they were sen
 not wait behind an older `idle` or `hold`: it is pushed at once, and waits only behind an older
 `now` to the same session; when a `now` has to wait after all, `send` warns `the now message
 waits: <why>`. A message that has to wait is
-delivered by a background drainer that bellhop starts by itself and that exits when nothing is
+delivered by a background drainer that bellhop starts by itself, that changes to a newly installed
+build by itself, and that exits when nothing is
 left to deliver.
 
 A Claude or Pi session that is mid-turn is handed nothing: bellhop keeps the `idle` message until

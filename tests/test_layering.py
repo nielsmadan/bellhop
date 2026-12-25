@@ -12,7 +12,7 @@ LAYERS: tuple[tuple[str, ...], ...] = (
     ("__init__", "codes", "models", "allowlist", "files", "text"),
     ("errors", "codex_rpc", "antigravity_rpc"),
     ("paths", "jsonout", "store", "envelope", "transcripts", "routes", "readiness", "codex_names"),
-    ("config", "identity", "hls", "tmux", "trace"),
+    ("config", "identity", "hls", "tmux", "trace", "build"),
     ("runtime", "targets", "codex_session"),
     ("delivery", "wiring", "launch"),
     ("drain", "relay"),
@@ -55,6 +55,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     ),
     "drain": frozenset(
         {
+            "build",
             "config",
             "delivery",
             "errors",
@@ -67,12 +68,14 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "routes",
             "store",
             "targets",
+            "text",
             "tmux",
             "trace",
             "transcripts",
             "wiring",
         }
     ),
+    "build": frozenset({"paths", "text"}),
     "relay": frozenset(
         {"config", "errors", "identity", "paths", "routes", "runtime", "trace", "transcripts"}
     ),
@@ -107,6 +110,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "codex_names": frozenset({"models"}),
     "cli": frozenset(
         {
+            "build",
             "codes",
             "codex_session",
             "config",

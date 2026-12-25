@@ -6,11 +6,28 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, NamedTuple, Protocol
 
+from bellhop.build import (
+    DESCRIBE,
+    DRAIN,
+    Followed,
+    Look,
+    Successor,
+    Watch,
+    build_of,
+    describe,
+    followed,
+    is_installed,
+    launcher,
+    leads_here,
+    look,
+    own_modules_only,
+    successor_of,
+)
 from bellhop.config import Config, watched_config
 from bellhop.delivery import (
     Channel,
@@ -57,6 +74,7 @@ from bellhop.targets import (
     refresh_bindings,
     session_addresses,
 )
+from bellhop.text import reason
 from bellhop.tmux import Tmux, configured_server, tmux_for
 from bellhop.trace import Emit, quiet, tracer
 from bellhop.transcripts import ReaderFinder
@@ -78,6 +96,9 @@ LOG_NAME = "drain.log"
 LOG_LIMIT = 1 << 20
 PRIVATE_FILE = 0o600
 CALLER_ONLY_PREFIXES = ("CLAUDE_CODE_MESSAGING_",)
+STARTED_THROUGH = "--from"
+LOCK_DESCRIPTOR = "--lock"
+EXPECTED_BUILD = "--expect"
 
 
 class Lock(Protocol):
@@ -86,10 +107,21 @@ class Lock(Protocol):
     def release(self) -> None: ...
 
 
+def same_file(one: int, other: int) -> bool:
+    try:
+        return os.path.samestat(os.fstat(one), os.fstat(other))
+    except OSError:
+        return False
+
+
 class DrainLock:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, inherited: int | None = None) -> None:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         descriptor = open_private(path, os.O_RDWR | os.O_CREAT, PRIVATE_FILE)
+        if inherited is not None and same_file(inherited, descriptor):
+            os.close(descriptor)
+            descriptor = inherited
+            os.set_inheritable(descriptor, False)
         self.handle: IO[str] = os.fdopen(descriptor, "r+", encoding="utf-8")
 
     def try_acquire(self) -> bool:
@@ -108,12 +140,24 @@ class DrainLock:
     def release(self) -> None:
         fcntl.flock(self.handle, fcntl.LOCK_UN)
 
+    def pass_on(self, passing: bool) -> int:
+        os.set_inheritable(self.handle.fileno(), passing)
+        return self.handle.fileno()
+
     def close(self) -> None:
         self.handle.close()
 
 
 def no_starts(binding: Binding, sessions: Sequence[Session], now: datetime) -> Progress:
     return Progress("waiting", "nothing checks starts here", binding)
+
+
+def no_successor(now: datetime) -> Successor | None:
+    return None
+
+
+def stay(successor: Successor) -> None:
+    return None
 
 
 @dataclass(frozen=True)
@@ -127,6 +171,8 @@ class Deps:
     sleep: Callable[[float], None]
     starts: StartCheck = no_starts
     trace: Emit = quiet
+    successor: Callable[[datetime], Successor | None] = no_successor
+    hand_over: Callable[[Successor], None] = stay
 
 
 class Pushed(NamedTuple):
@@ -312,8 +358,8 @@ def _complete_start(
         _report(state, ("agent", binding.agent), error, deps.trace)
         if not expired(binding, now):
             return
-        reason = f"not ready after {STARTUP.seconds}s ({type(error).__name__}: {error})"
-        progress = failure(binding, reason, now)
+        detail = f"not ready after {STARTUP.seconds}s ({type(error).__name__}: {error})"
+        progress = failure(binding, detail, now)
     _apply_progress(deps, binding, progress, sessions, now)
 
 
@@ -409,14 +455,31 @@ def backoff(failures: int) -> float:
     return min(TICK_SECONDS * float(2 ** min(failures, BACKOFF_STEPS)), BACKOFF_MAX_SECONDS)
 
 
-def run(deps: Deps, lock: Lock) -> int:
-    state = State()
+def pacing_left(state: State, now: datetime) -> float:
+    waits = [(PACE - (now - last.at)).total_seconds() for last in state.pushed.values()]
+    return max([0.0, *waits])
+
+
+def give_way(deps: Deps, state: State) -> None:
+    successor = deps.successor(deps.now())
+    if successor is not None:
+        deps.sleep(pacing_left(state, deps.now()))
+        deps.hand_over(successor)
+
+
+def taking_over(now: datetime) -> State:
+    return State(watch_until=now + CONFIRM_WINDOW)
+
+
+def run(deps: Deps, lock: Lock, state: State | None = None) -> int:
+    state = state or State()
     while True:
         if not work_left(deps, state):
             lock.release()
             if not work_left(deps, state) or not lock.try_acquire():
                 return 0
             continue
+        give_way(deps, state)
         try:
             tick(deps, state)
             state.failures = 0
@@ -458,6 +521,9 @@ class DrainStatus:
     hooklinesinker: str | None
     hls_ok: bool | None = None
     last_error: str | None = None
+    build: str | None = None
+    follows: str | None = None
+    handover_error: str | None = None
 
 
 def status_path(env: Mapping[str, str]) -> Path:
@@ -474,7 +540,8 @@ def write_status(path: Path, status: DrainStatus) -> None:
 def read_status(env: Mapping[str, str]) -> DrainStatus | None:
     try:
         raw = json.loads(read_private(status_path(env), STATUS_LIMIT))
-        return DrainStatus(**raw) if isinstance(raw, dict) else None
+        known = {item.name for item in fields(DrainStatus)}
+        return DrainStatus(**{name: raw[name] for name in raw if name in known})
     except (OSError, ValueError, TypeError):
         return None
 
@@ -487,16 +554,22 @@ def lock_owner(env: Mapping[str, str]) -> int | None:
     return int(text) if text.isdigit() else None
 
 
+class StatusFile:
+    def __init__(self, path: Path, first: DrainStatus) -> None:
+        self.path = path
+        self.current = first
+        write_status(path, first)
+
+    def update(self, **changes: str | bool | None) -> None:
+        status = replace(self.current, **changes)  # type: ignore[arg-type]
+        if status != self.current:
+            write_status(self.path, status)
+            self.current = status
+
+
 def reporting_sessions(
-    env: Mapping[str, str], config: Callable[[], Config], path: Path, first: DrainStatus
+    env: Mapping[str, str], config: Callable[[], Config], status: StatusFile
 ) -> Callable[[], Sequence[Session]]:
-    current = [first]
-
-    def record(status: DrainStatus) -> None:
-        if status != current[0]:
-            write_status(path, status)
-            current[0] = status
-
     def listed() -> Sequence[Session]:
         hooklinesinker = None
         try:
@@ -504,13 +577,9 @@ def reporting_sessions(
             hooklinesinker = str(binary)
             found = list_sessions(env, binary=binary).sessions
         except HlsUnavailable as error:
-            record(
-                replace(
-                    current[0], hooklinesinker=hooklinesinker, hls_ok=False, last_error=str(error)
-                )
-            )
+            status.update(hooklinesinker=hooklinesinker, hls_ok=False, last_error=str(error))
             raise
-        record(replace(current[0], hooklinesinker=hooklinesinker, hls_ok=True, last_error=None))
+        status.update(hooklinesinker=hooklinesinker, hls_ok=True, last_error=None)
         return found
 
     return listed
@@ -543,8 +612,9 @@ OWN_SESSION = (
 type Spawn = Callable[..., int]
 
 
-def drainer_argv(executable: str) -> list[str]:
-    return [executable, "-I", "-m", "bellhop", "_drain"]
+def drainer_argv(executable: str, started_through: Path | str | None = None) -> list[str]:
+    through = [STARTED_THROUGH, str(started_through)] if started_through is not None else []
+    return [executable, "-I", "-m", "bellhop", DRAIN, *through]
 
 
 def rotate_log(log: Path, limit: int = LOG_LIMIT) -> None:
@@ -585,9 +655,12 @@ def spawn_detached(
         return spawn(argv[0], own_session, env, file_actions=file_actions)
 
 
-def start_drainer(env: Mapping[str, str], spawn: Spawn = os.posix_spawn) -> int | None:
+def start_drainer(
+    env: Mapping[str, str], spawn: Spawn = os.posix_spawn, called_by: str | None = None
+) -> int | None:
     if drainer_running(env):
         return None
+    started_through = launcher(sys.argv[0] if called_by is None else called_by)
     log = state_dir(env) / LOG_NAME
     rotate_log(log)
     drop_planted(log)
@@ -597,7 +670,7 @@ def start_drainer(env: Mapping[str, str], spawn: Spawn = os.posix_spawn) -> int 
     try:
         closes = [(os.POSIX_SPAWN_CLOSE, fd) for fd in inherited_fds(open_fds())]
         return spawn_detached(
-            drainer_argv(sys.executable),
+            drainer_argv(sys.executable, started_through),
             drainer_env(env),
             [
                 (os.POSIX_SPAWN_DUP2, descriptor, 1),
@@ -611,22 +684,116 @@ def start_drainer(env: Mapping[str, str], spawn: Spawn = os.posix_spawn) -> int 
         os.close(descriptor)
 
 
-def main(env: Mapping[str, str]) -> int:
+def successor_argv(successor: Successor, lock: DrainLock) -> list[str]:
+    if not successor.takes_lock:
+        return list(successor.argv)
+    through = [STARTED_THROUGH, successor.launcher] if successor.launcher is not None else []
+    descriptor = str(lock.pass_on(True))
+    return [
+        *successor.argv,
+        *through,
+        *(LOCK_DESCRIPTOR, descriptor),
+        *(EXPECTED_BUILD, successor.build),
+    ]
+
+
+type Execute = Callable[[str, list[str], Mapping[str, str]], object]
+
+
+def replacing(
+    lock: DrainLock,
+    env: Mapping[str, str],
+    status: StatusFile,
+    trace: Emit,
+    execute: Execute = os.execve,
+) -> Callable[[Successor], None]:
+    def hand_over(successor: Successor) -> None:
+        trace("handover", build=successor.build, was=status.current.build)
+        print(f"bellhop: drainer: giving way to {successor.build}", file=sys.stderr, flush=True)
+        argv = successor_argv(successor, lock)
+        try:
+            execute(argv[0], argv, own_modules_only(env))
+        except (OSError, ValueError) as error:
+            lock.pass_on(False)
+            problem = f"{argv[0]} does not start: {reason(error)}"
+            status.update(handover_error=problem)
+            trace("error", error=problem)
+
+    return hand_over
+
+
+@dataclass(frozen=True)
+class Origin:
+    started_through: Path | None = None
+    lock: int | None = None
+    expected: str | None = None
+
+
+def origin(arguments: Sequence[str]) -> Origin:
+    given = dict(zip(arguments[::2], arguments[1::2], strict=False))
+    through, lock = given.get(STARTED_THROUGH), given.get(LOCK_DESCRIPTOR, "")
+    return Origin(
+        Path(through) if through is not None else None,
+        int(lock) if lock.isdecimal() else None,
+        given.get(EXPECTED_BUILD),
+    )
+
+
+def follows(env: Mapping[str, str], came: Origin) -> Followed:
+    return followed(env, came.started_through, executable=sys.executable, installed=is_installed())
+
+
+def first_status(env: Mapping[str, str], came: Origin, started: datetime) -> DrainStatus:
+    return DrainStatus(
+        os.getpid(),
+        started.isoformat(),
+        None,
+        build=build_of(),
+        follows=follows(env, came).shown,
+    )
+
+
+def watch(
+    env: Mapping[str, str], came: Origin, status: StatusFile, now: datetime, trace: Emit
+) -> Watch:
+    def looking() -> Look:
+        return look((follows(env, came).name, came.started_through))
+
+    def report(problem: str | None) -> None:
+        if problem is not None and problem != status.current.handover_error:
+            trace("error", error=problem)
+        status.update(follows=follows(env, came).shown, handover_error=problem)
+
+    build = status.current.build
+    misled = came.expected is not None and came.expected != build
+    first = looking()
+    known = first if misled or leads_here(follows(env, came).name, sys.executable) else None
+    return Watch(
+        build, looking, lambda: successor_of(follows(env, came), env), report, known=known, now=now
+    )
+
+
+def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
+    if list(arguments) == [DESCRIBE]:
+        print(describe(drainer_argv(sys.executable), sys.argv[0]))
+        return 0
+    came = origin(arguments)
     os.chdir("/")
-    lock = DrainLock(lock_path(env))
+    lock = DrainLock(lock_path(env), came.lock)
     if not lock.try_acquire():
         lock.close()
         return 0
     lock.record_owner()
-    status = DrainStatus(os.getpid(), datetime.now(UTC).isoformat(), None)
-    write_status(status_path(env), status)
+    started = datetime.now(UTC)
+    trace = tracer(env, "drain")
+    status = StatusFile(status_path(env), first_status(env, came, started))
+    watching = watch(env, came, status, started, trace)
     conn = open_store(state_dir(env))
     config = watched_config(env, on_error=keeping_config)
-    trace = tracer(env, "drain")
     wiring = wire(env, config, trace)
     deps = Deps(
         conn=conn,
-        sessions=reporting_sessions(env, config, status_path(env), status),
+        sessions=reporting_sessions(env, config, status),
         routes=wiring.routes,
         readers=wiring.readers,
         table=process_table,
@@ -634,10 +801,12 @@ def main(env: Mapping[str, str]) -> int:
         sleep=time.sleep,
         starts=drainer_starts(conn, wiring.routes, env, config),
         trace=trace,
+        successor=watching.successor,
+        hand_over=replacing(lock, env, status, trace),
     )
-    trace("start")
+    trace("start", build=status.current.build, handover=came.lock is not None or None)
     try:
-        code = run(deps, lock)
+        code = run(deps, lock, taking_over(started) if came.lock is not None else None)
         trace("exit", exit=code)
         return code
     except Exception as error:  # noqa: BLE001
