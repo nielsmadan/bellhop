@@ -48,6 +48,18 @@ def test_every_key_is_read_and_home_is_expanded(tmp_path: Path) -> None:
     assert config.agents["nanna"].server_command == ("/opt/ac/bin/fleet-codex-server",)
 
 
+def test_antigravity_is_a_valid_configured_harness(tmp_path: Path) -> None:
+    path = tmp_path / "bellhop" / "config.toml"
+    path.parent.mkdir()
+    path.write_text('[agents.ki]\nharness = "antigravity"\ncommand = ["/usr/bin/agy"]\n')
+
+    config = load_config({"XDG_CONFIG_HOME": str(tmp_path), "HOME": "/home/me"})
+
+    assert config.agents["ki"] == AgentConfig(
+        name="ki", harness="antigravity", command=("/usr/bin/agy",)
+    )
+
+
 @pytest.mark.parametrize(
     ("text", "message"),
     [
@@ -65,11 +77,7 @@ def test_every_key_is_read_and_home_is_expanded(tmp_path: Path) -> None:
         ("[agents.Enki]\nharness = 'claude'", "agents.Enki: agent names use lowercase"),
         (
             "[agents.enki]\nharness = 'droid'",
-            "agents.enki.harness: must be one of claude, codex, pi",
-        ),
-        (
-            "[agents.enki]\nharness = 'antigravity'",
-            "agents.enki.harness: must be one of claude, codex, pi",
+            "agents.enki.harness: must be one of claude, codex, pi, antigravity",
         ),
         (
             "[agents.enki]\nharness = 'pi'\ncommand = 'pi'",

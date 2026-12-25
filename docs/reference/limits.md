@@ -176,12 +176,15 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 ## Antigravity
 
-- **Messages stay `sent`.** bellhop reads no agy transcript, so `--confirm` always times out.
+- **Agent-targeted messages stay `sent`.** Session-targeted messages can reach `confirmed` when
+  process generation and transcript checkpoint match, while messages to an Antigravity agent
+  (including its start prompt) stay `sent`.
 - **Only an interactive agy is reachable.** `--print`, `stream-json` and `--no-server` sessions
   publish no server file.
-- **An agy that switches conversations in-process is not noticed** (not measured): a message for
-  the old conversation would go to one the TUI no longer shows.
-- **bellhop cannot configure or launch an Antigravity agent.**
+- **After `/clear`, an agent stays on the old conversation until the next text is typed in the
+  TUI**; then Bellhop follows to the new one by itself. A message sent to the agent in between
+  goes into the old conversation, which the TUI no longer shows, and is reported `sent`.
+- **An Antigravity permission prompt has not been measured**; no readiness pattern is defined for it.
 - **hooklinesinker's Antigravity support is new** (1.7.1) and may change what it reports.
 
 ## Launching agents

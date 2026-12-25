@@ -18,6 +18,32 @@ PI_READY = """──────────────────────
 0.0%/1.0M (auto)            (openrouter) deepseek/deepseek-v4.1-flash • thinking off
 """
 
+ANTIGRAVITY_READY = """      ▄▀▀▄        Antigravity CLI 1.6.2
+     ▀▀▀▀▀▀       someone@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini Hydrogen (Medium)
+   ▄▀▀    ▀▀▄     /private/tmp/example
+  ▄▀▀      ▀▀▄
+────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────
+"""
+
+ANTIGRAVITY_TRUST = """Accessing workspace:
+/private/tmp/example
+Do you trust the contents of this project?
+Antigravity CLI requires permission to read, edit, and execute files here.
+> Yes, I trust this folder
+  No, exit
+  ↑/↓ Navigate · enter Confirm
+"""
+
+ANTIGRAVITY_AUTH = """ Welcome to the Antigravity CLI. You are currently not signed in.
+ Select login method:
+ > 1. Continue with Google
+   2. Use enterprise SSO
+   ↑/↓ Navigate · enter Select
+"""
+
 CODEX_HOOKS = """  Hooks need review
   12 hooks are new or changed.
 › 1. Review hooks
@@ -30,6 +56,7 @@ def test_ready_screens_are_recognised() -> None:
     assert classify("claude", CLAUDE_READY) == Screen("ready")
     assert classify("codex", CODEX_READY) == Screen("ready")
     assert classify("pi", PI_READY) == Screen("ready")
+    assert classify("antigravity", ANTIGRAVITY_READY) == Screen("ready")
 
 
 def test_codex_hooks_review_is_answered_with_trust_all() -> None:
@@ -45,6 +72,8 @@ def test_login_screens_are_auth() -> None:
     assert classify("claude", "Select login method:\n") == Screen("auth", "Select login method")
     assert classify("codex", "Sign in with ChatGPT\n").state == "auth"
     assert classify("pi", "No API key found for openrouter\n").state == "auth"
+    assert classify("antigravity", ANTIGRAVITY_AUTH).state == "auth"
+    assert classify("antigravity", ANTIGRAVITY_TRUST) == Screen("dialog", "trust-folder", ())
 
 
 def test_codex_startup_placeholder_is_still_starting() -> None:

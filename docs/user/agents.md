@@ -41,7 +41,7 @@ reports the failure.
 
 | Key | Meaning |
 |---|---|
-| `harness` | `claude`, `codex` or `pi`; required |
+| `harness` | `claude`, `codex`, `pi` or `antigravity`; required (`antigravity` requires bellhop 0.6.0 or newer; older versions refuse a config with an unknown harness, and then the whole config) |
 | `cwd` | the directory the agent starts in; `~` is expanded; default `$HOME` |
 | `command` | the argv that starts the agent, never a shell string; usually a wrapper script. Its first element is a program, not `NAME=value`. An agent without `command` can be bound but not started |
 | `unavailable` | optional single-line text shown when `command` is absent and a sender tries to wake or launch the agent (bellhop 0.6.0 or newer; older versions refuse the unknown key). Must be non-empty and free of line breaks and control characters. Ignored when `command` is set (`bellhop doctor` reports the contradiction) |
@@ -96,6 +96,7 @@ reach its socket matters more there. Delivery into such a session has not been s
 | Claude | `--session-id <uuid> --mcp-config <bellhop-mcp.json> -- <prompt>` (no `--` and prompt without one) | keeps its own flags before `"$@"`, since `--` ends Claude's options; `bellhop` must be on `PATH`, because the MCP config starts `bellhop _relay` |
 | Codex | bellhop runs `python -I -m bellhop _codex_session`, which starts `server_command --listen unix://<socket>` and then `command --remote unix://<socket> <prompt>`, both with the agent's environment | `server_command` must start `codex app-server` with the arguments it is given; `CODEX_HOME` belongs in `env`, since both processes need it |
 | Pi | `--session-id <uuid> <prompt>` | hooklinesinker 1.5.3 or newer lists Pi automatically once its Pi hooks are installed (versions before 1.5.3 need `exec` of an executable named `pi`); bellhop's Pi extension is installed in the agent's `PI_CODING_AGENT_DIR` |
+| Antigravity | `--prompt-interactive <prompt>` | needs a first message (`launch --prompt`): hooklinesinker lists an `agy` session only after its first text |
 
 `_codex_session` stops the app server when the Codex TUI exits (or when its tmux pane is closed)
 and removes the socket; the app server's output goes to `$XDG_STATE_HOME/bellhop/codex-<agent>.log`,
@@ -162,7 +163,8 @@ id; Codex: the thread on its own app server whose first message is the prompt) a
 answers (the relay, the extension or the app server). The binding then goes `live` with the
 session's process, the first message becomes `sent` (detail `started with this prompt`), and the
 queue drains. The drainer then confirms the first message like any other, from the new
-session's transcript, so it reaches `confirmed`.
+session's transcript, so it reaches `confirmed`. Messages to an Antigravity agent (including its
+first message) stay `sent`, while messages to an Antigravity session can reach `confirmed`.
 
 ## Failures
 
@@ -170,10 +172,11 @@ A start fails when:
 
 - the pane shows a login screen, or a first-start screen bellhop never answers: Claude's folder
   trust, theme or development-channels screen; Codex's hook review, directory trust, model
-  notice or resume-directory choice. The binding's `detail` says which and how to attach, for
+  notice or resume-directory choice; Antigravity's folder trust or sign-in screen. The binding's `detail` says which and how to attach, for
   example `start failed: stopped at the trust-folder screen; attach with: tmux -S
   /private/tmp/tmux-501/fleet attach -t =enki`;
-- it is not ready after 90 s (a permission prompt left open counts as not ready);
+- it is not ready after 90 s (a permission prompt left open counts as not ready; an Antigravity
+  permission prompt has not been measured, so no pattern is defined for it);
 - its tmux pane closes first, or tmux refuses the session (or does not answer for 90 s);
 - hooklinesinker stays unavailable past the 90 s.
 

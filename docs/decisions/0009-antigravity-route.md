@@ -44,7 +44,7 @@ In 0.5.0 a successful push stayed `sent`. Bellhop can now mark a session-targete
 exact envelope as explicit user input after the pre-push checkpoint. This does not establish
 foreground selection or task completion. See [Receipts](../user/sending.md#receipts).
 
-An `antigravity` agent cannot be configured or launched; `whoami` names the session from
+An `antigravity` agent cannot be configured or launched *(amended by [ADR 0012](0012-antigravity-agents.md): `antigravity` agents can now be configured, launched, woken, and bound)*; `whoami` names the session from
 `ANTIGRAVITY_CONVERSATION_ID`.
 
 ## Consequences
@@ -52,8 +52,11 @@ An `antigravity` agent cannot be configured or launched; `whoami` names the sess
 - Only an interactive agy TUI is reachable. The `reason` in `sessions --json` says which file is
   missing.
 - `replaced` is always false: a TUI that switches to another conversation in-process keeps its
-  pid and server, and a push for the old conversation would go to a conversation the TUI no longer
-  shows. Not measured.
+  pid and server. For a session target, a push for the old conversation goes to a conversation the
+  TUI no longer shows; for a bound agent *(amended by [ADR 0012](0012-antigravity-agents.md))*,
+  after `/clear` the agent stays on the old conversation until the next text is typed in the TUI,
+  then Bellhop follows to the new one by itself (a message sent in between goes into the old
+  conversation and is reported `sent`).
 - The CSRF token is read from the file on every lookup and never printed; it is the only thing
   that keeps another local user's process out, and a process running as the same user can read
   it too.
