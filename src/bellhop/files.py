@@ -3,18 +3,28 @@ import os
 import stat
 from pathlib import Path
 
+OPEN_ATTEMPTS = 3
 
-def private_file(descriptor: int, path: Path) -> int:
-    info = os.fstat(descriptor)
-    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid():
-        return descriptor
-    os.close(descriptor)
-    raise OSError(errno.EPERM, "not a private regular file", str(path))
+
+def _is_private(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid()
+
+
+def _vanished(info: os.stat_result) -> bool:
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and info.st_uid == os.getuid()
 
 
 def open_private(path: Path, flags: int, mode: int = 0o600) -> int:
     safe = flags | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-    return private_file(os.open(path, safe, mode), path)
+    for attempt in range(OPEN_ATTEMPTS):
+        descriptor = os.open(path, safe, mode)
+        info = os.fstat(descriptor)
+        if _is_private(info):
+            return descriptor
+        os.close(descriptor)
+        if not _vanished(info) or attempt + 1 == OPEN_ATTEMPTS:
+            break
+    raise OSError(errno.EPERM, "not a private regular file", str(path))
 
 
 def read_private(path: Path, limit: int) -> str:
