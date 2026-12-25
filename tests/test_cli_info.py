@@ -15,6 +15,7 @@ from bellhop.errors import BellhopError
 from bellhop.models import Binding, Session
 from bellhop.routes import Route
 from bellhop.store import ListingView, connect, get_binding, insert_message, save_binding_unless
+from bellhop.tmux import Place, target_place, tmux_target
 from conftest import (
     ALPHA,
     BETA,
@@ -652,3 +653,60 @@ def test_bind_refuses_a_name_over_64_characters_as_usage(
     code, payload = bell.run("bind", "a" * 300)
 
     assert (code, payload["error"]["code"]) == (2, "usage")
+
+
+@pytest.mark.parametrize("session_name", ["main", "my work:1"])
+def test_bind_stores_full_tmux_target_and_round_trips_odd_session_names(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, session_name: str
+) -> None:
+    socket = "/sockets/tmux-501/default"
+    pane = "%266"
+    bell.sessions(
+        bell.record(
+            "claude",
+            ALPHA,
+            "alpha",
+            tmux={"pane": pane, "sessionName": session_name, "socket": socket},
+        )
+    )
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+
+    code, _ = bell.run("bind", "enki")
+
+    assert code == 0
+    conn = connect(bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite")
+    try:
+        binding = get_binding(conn, "enki")
+    finally:
+        conn.close()
+    assert binding is not None
+    expected = Place(socket, session_name, pane)
+    assert binding.tmux_target == tmux_target(expected)
+    assert target_place(binding.tmux_target) == expected
+
+
+@pytest.mark.parametrize(
+    "tmux",
+    [
+        None,
+        {"pane": "%266", "sessionName": "main"},
+        {"pane": "%266", "socket": "/sockets/tmux-501/default"},
+        {"sessionName": "main", "socket": "/sockets/tmux-501/default"},
+    ],
+)
+def test_bind_stores_no_tmux_target_when_any_part_is_missing_or_outside_tmux(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, tmux: dict[str, str] | None
+) -> None:
+    bell.sessions(bell.record("claude", ALPHA, "alpha", tmux=tmux))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+
+    code, _ = bell.run("bind", "enki")
+
+    assert code == 0
+    conn = connect(bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite")
+    try:
+        binding = get_binding(conn, "enki")
+    finally:
+        conn.close()
+    assert binding is not None
+    assert binding.tmux_target is None

@@ -39,6 +39,7 @@ class Session:
     process_started_at: datetime | None
     tmux_pane: str | None
     tmux_socket: str | None
+    tmux_session: str | None = None
     generation: ProcessGeneration | None = None
     background_tasks: int = 0
 

@@ -23,6 +23,7 @@ from bellhop.models import Binding, Harness, Session
 from bellhop.routes.codex import daemon_socket
 from bellhop.store import get_binding, save_binding_unless
 from bellhop.targets import agent_names, agent_of, binding_for
+from bellhop.tmux import Place, tmux_target
 from bellhop.wiring import codex_home
 
 PROBE_BUDGET_SECONDS = 5.0
@@ -184,6 +185,12 @@ def bound_socket(env: Mapping[str, str]) -> str | None:
     return str(socket) if socket is not None else None
 
 
+def bound_tmux_target(session: Session) -> str | None:
+    if session.tmux_socket and session.tmux_session and session.tmux_pane:
+        return tmux_target(Place(session.tmux_socket, session.tmux_session, session.tmux_pane))
+    return None
+
+
 def bind(args: argparse.Namespace, ctx: Context) -> int:
     name = args.agent
     if not valid_name(name):
@@ -209,7 +216,7 @@ def bind(args: argparse.Namespace, ctx: Context) -> int:
         process_started_at=session.process_started_at,
         app_server_socket=bound_socket(ctx.env) if codex else None,
         app_server_pid=session.pid if codex else None,
-        tmux_target=session.tmux_pane,
+        tmux_target=bound_tmux_target(session),
         cause="bind",
         detail=None,
         updated_at=ctx.now(),
