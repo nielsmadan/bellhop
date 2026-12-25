@@ -65,6 +65,7 @@ class Delivery:
     route: Route | None
     urgency: Urgency
     degraded_from: Urgency | None
+    refused: str | None = None
 
 
 def caller(ctx: Context) -> Session | None:
@@ -90,8 +91,12 @@ def choose(target: Target, urgency: Urgency, ctx: Context, *, or_hold: bool) -> 
     if urgency == "hold" or session is None:
         return Delivery(session, None, urgency, None)
     route = ctx.routes(session, binding_for(session, ctx.bindings))
-    if route is not None and ctx.reachable(route, session, strict=not or_hold):
-        return Delivery(session, route, urgency, None)
+    if route is not None:
+        reachable, refused = ctx.probe(route, session, strict=not or_hold)
+        if reachable:
+            return Delivery(session, route, urgency, None)
+        if refused is not None:
+            return Delivery(session, None, urgency, None, refused=refused)
     if or_hold:
         return Delivery(session, None, "hold", urgency)
     raise BellhopError(
@@ -317,9 +322,6 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
         ctx.warnings.append(
             f"'{target.agent}' is not running; the message waits (use --wake to start it)"
         )
-    elif now_waits(target, sent):
-        reason = sent.detail or "behind an older now message to the same session"
-        ctx.warnings.append(f"the now message waits: {reason}")
     return emit_message(sent, args, ctx)
 
 
@@ -366,7 +368,16 @@ def send_message(
     if stored.id != message.id:
         ctx.warnings += replay_warnings(message, stored)
         return stored
-    return finish(stored, target, delivery, confirm, ctx)
+    if delivery.refused is not None:
+        ctx.warnings.append(
+            f"sandbox refused the route ({delivery.refused}); "
+            "the message waits for a drainer outside it"
+        )
+    stored = finish(stored, target, delivery, confirm, ctx)
+    if delivery.refused is None and now_waits(target, stored):
+        reason = stored.detail or "behind an older now message to the same session"
+        ctx.warnings.append(f"the now message waits: {reason}")
+    return stored
 
 
 def recheck(message: Message, ctx: Context) -> Message:

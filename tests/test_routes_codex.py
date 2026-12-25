@@ -1,7 +1,10 @@
+import errno
+import os
 import socket
 import time
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -375,3 +378,59 @@ def test_a_bound_agents_own_server_comes_before_the_other_session_servers(
 
     assert result.outcome == "accepted"
     assert ("turn/start" in server.methods(), "turn/start" in stray.methods()) == (True, False)
+
+
+def test_stat_refusal_on_codex_socket_still_reports_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock = tmp_path / "codex.sock"
+    resolved_sock = sock.resolve()
+    real_stat = Path.stat
+    real_lstat = os.lstat
+
+    def deny_stat(self: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+        if self == sock:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        return real_stat(self, *args, **kwargs)
+
+    def deny_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(path, (str, os.PathLike)) and Path(path) == resolved_sock:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_stat)
+    monkeypatch.setattr("os.lstat", deny_lstat)
+
+    refused: list[str] = []
+    route = CodexRoute(sock, Probes(on_refusal=refused.append))
+    assert route.reachable(SESSION) is False
+    assert len(refused) == 1
+    assert str(sock) in refused[0]
+
+
+def test_codex_route_ignores_other_sessions_refused_socket_when_recipient_answers(
+    short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    refused_sock = short_tmp / "codex-other.sock"
+    refused_sock.touch()
+    own = short_tmp / "codex-77.sock"
+    refused: list[str] = []
+    real_connect = socket.socket.connect
+    resolved_refused = refused_sock.resolve()
+
+    def selective_connect(self: socket.socket, address: Any) -> None:
+        if isinstance(address, str) and Path(address).resolve() == resolved_refused:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        real_connect(self, address)
+
+    with app_server(own, loaded=[THREAD]):
+        monkeypatch.setattr("bellhop.codex_rpc.owned_socket", lambda path: path.resolve())
+        monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: True)
+        monkeypatch.setattr("socket.socket.connect", selective_connect)
+        route = CodexRoute(
+            None,
+            Probes(on_refusal=refused.append),
+            sessions=lambda: [refused_sock, own],
+        )
+        assert route.reachable(SESSION) is True
+    assert len(refused) == 1
