@@ -753,11 +753,11 @@ def test_send_to_pi_stays_under_ten_seconds_with_every_dependency_slow(
     )
     monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(short_tmp))
     short_tmp.chmod(0o700)
-    started = time.monotonic()
     with stalling_pi(short_tmp / "pi-5150.sock"):
+        started = time.monotonic()
         code = main(["send", "p1", "hello", "--json"])
+        elapsed = time.monotonic() - started
 
-    elapsed = time.monotonic() - started
     payload = json.loads(capsys.readouterr().out)
     assert elapsed < SEND_BUDGET
     assert (code, payload.get("message", payload).get("state", payload)) == (0, "sent")
@@ -775,11 +775,11 @@ def test_send_to_codex_stays_under_ten_seconds_with_every_dependency_slow(
     control.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(short_tmp))
     socket_path = control / "app-server-control.sock"
-    started = time.monotonic()
     with app_server(socket_path, loaded=["c1"], start_reply="silent", delay=0.1):
+        started = time.monotonic()
         code = main(["send", "c1", "hello", "--json"])
+        elapsed = time.monotonic() - started
 
-    elapsed = time.monotonic() - started
     payload = json.loads(capsys.readouterr().out)
     assert elapsed < SEND_BUDGET
     assert (code, payload.get("message", payload).get("state", payload)) == (0, "sent")

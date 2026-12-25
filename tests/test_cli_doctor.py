@@ -394,7 +394,8 @@ def test_doctor_fails_a_drainer_that_cannot_run_hooklinesinker(bell: Bell, runti
             False,
             (
                 f"drainer {os.getpid()} cannot run hooklinesinker (not found): hooklinesinker "
-                "not found; stop it; the next bellhop command starts a fresh one"
+                "not found; repair hooklinesinker; it leaves by itself after 10 consecutive "
+                "failures"
             ),
         ),
     )

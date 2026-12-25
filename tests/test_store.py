@@ -248,6 +248,31 @@ def test_two_processes_creating_the_store_at_once_both_succeed(tmp_path: Path) -
     assert schema_version(connect(path)) == SCHEMA_VERSION
 
 
+def test_connect_retries_when_a_companion_file_vanishes_before_fstat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    shm = path.with_name(f"{path.name}-shm")
+    shm.touch()
+    real_fstat = os.fstat
+    unlinked = False
+
+    def fstat_with_unlink(fd: int) -> os.stat_result:
+        nonlocal unlinked
+        info = real_fstat(fd)
+        if not unlinked and shm.exists() and info.st_ino == shm.stat().st_ino:
+            unlinked = True
+            shm.unlink()
+            return real_fstat(fd)
+        return info
+
+    monkeypatch.setattr("bellhop.files.os.fstat", fstat_with_unlink)
+
+    with closing(connect(path)) as conn:
+        assert schema_version(conn) == SCHEMA_VERSION
+    assert unlinked
+
+
 def test_the_wal_switch_is_retried_while_the_database_is_busy() -> None:
     calls: list[str] = []
 
