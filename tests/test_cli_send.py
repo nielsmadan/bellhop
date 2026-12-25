@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +20,15 @@ from bellhop.errors import HlsUnavailable
 from bellhop.models import Binding, PushResult, Session
 from bellhop.routes.endpoint import PING_SECONDS
 from bellhop.routes.fake import FakeRoute
-from bellhop.store import Push, claim, connect, insert_message, save_binding_unless
+from bellhop.store import (
+    LAUNCH_ROUTE,
+    Push,
+    begin_start,
+    claim,
+    connect,
+    insert_message,
+    save_binding_unless,
+)
 from conftest import (
     ALPHA,
     ANTIGRAVITY_GENERATION,
@@ -502,6 +511,31 @@ def test_the_sender_is_unknown_outside_a_session(bell: Bell) -> None:
     _, payload = bell.run("send", BETA, "x")
 
     assert payload_message(payload)["sender"] == "unknown"
+
+
+def test_the_sender_defaults_to_the_callers_starting_agent(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "11111111-1111-1111-1111-111111111111"
+    bell.sessions(bell.record("claude", sid, "alpha"), bell.record("claude", BETA, "beta"))
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    starting = Binding(
+        "enki", "claude", "starting", sid, None, None, None, None, None, "launch", None, now
+    )
+    with contextlib.closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target="enki", route=LAUNCH_ROUTE),
+            now,
+        )
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", sid)
+    code, payload = bell.run("send", BETA, "x")
+
+    assert code == 0
+    assert payload_message(payload)["sender"] == "enki"
 
 
 def test_an_interrupt_after_the_message_is_stored_still_reports_it(

@@ -437,6 +437,56 @@ def find_antigravity(
     return max(prompted, key=lambda s: (s.observed_at, s.process_started_at or epoch)).session_id
 
 
+def starting_session_id(
+    binding: Binding,
+    sessions: Sequence[Session],
+    conn: sqlite3.Connection,
+    place: Place | None = None,
+) -> str | None:
+    if binding.state != "starting":
+        return None
+    if binding.session_id is not None:
+        return binding.session_id
+    if binding.app_server_socket:
+        message = launch_message(conn, binding.agent)
+        return (
+            find_thread(Path(binding.app_server_socket), message.id)
+            if message is not None
+            else None
+        )
+    if binding.harness == "antigravity":
+        resolved_place = place if place is not None else target_place(binding.tmux_target)
+        if resolved_place is None:
+            return None
+        message = launch_message(conn, binding.agent)
+        started_at = message.created_at if message is not None else binding.updated_at
+        return find_antigravity(
+            sessions,
+            resolved_place,
+            started_at,
+            message.id if message is not None else None,
+        )
+    return None
+
+
+def starting_agent(
+    session: Session,
+    bindings: Sequence[Binding],
+    sessions: Sequence[Session],
+    conn: sqlite3.Connection,
+    now: datetime,
+) -> str | None:
+    matches = [
+        b.agent
+        for b in bindings
+        if b.state == "starting"
+        and not expired(b, now)
+        and b.harness == session.harness
+        and starting_session_id(b, sessions, conn) == session.session_id
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 def reachable(routes: RouteFinder, session: Session, binding: Binding) -> bool:
     route = routes(session, binding)
     try:
@@ -471,21 +521,11 @@ def start_checker(
             return Progress("waiting", f"tmux did not answer: {error}", binding)
         except BellhopError as error:
             return stalled(binding, f"tmux did not answer: {error}", hint, now)
-        thread = None
-        if binding.session_id is None:
-            if binding.app_server_socket:
-                message = launch_message(conn, binding.agent)
-                if message is not None:
-                    thread = find_thread(Path(binding.app_server_socket), message.id)
-            elif binding.harness == "antigravity":
-                message = launch_message(conn, binding.agent)
-                started_at = message.created_at if message is not None else binding.updated_at
-                thread = find_antigravity(
-                    sessions,
-                    place,
-                    started_at,
-                    message.id if message is not None else None,
-                )
+        thread = (
+            starting_session_id(binding, sessions, conn, place=place)
+            if binding.session_id is None
+            else None
+        )
         look = Look(
             captured, hint, sessions, thread, lambda session, live: reachable(routes, session, live)
         )
