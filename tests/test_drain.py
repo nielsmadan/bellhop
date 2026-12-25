@@ -2438,6 +2438,81 @@ def test_non_consecutive_hooklinesinker_failures_do_not_end_the_drainer(
     assert get_message(world.conn, "bh_000000000001").state == "sent"
 
 
+def test_main_wires_on_refusal_into_drainer_starts(
+    process_env: dict[str, str], fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_tmux.refuse_connection()
+    env = {
+        **process_env,
+        "PATH": f"{fake_tmux.directory / 'bin'}{os.pathsep}{process_env['PATH']}",
+    }
+    config_file = config_path(env)
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text('tmux_socket = "bellhop-test"\n')
+    binding = Binding(
+        "enki",
+        "claude",
+        "starting",
+        "s1",
+        None,
+        None,
+        None,
+        None,
+        "-L bellhop-test enki:%0",
+        "launch",
+        None,
+        NOW,
+    )
+    recorded: list[str] = []
+
+    def fake_run(deps: Deps, lock: DrainLock, state: State | None = None) -> int:
+        deps.starts(binding, [], deps.now())
+        recorded.extend(deps.refused)
+        return 0
+
+    monkeypatch.setattr("bellhop.drain.probe_runtime_socket", lambda given_env, cfg: None)
+    monkeypatch.setattr("bellhop.drain.run", fake_run)
+
+    cwd = os.getcwd()
+    try:
+        assert drain_main(env) == 0
+    finally:
+        os.chdir(cwd)
+
+    assert len(recorded) == 1
+    assert "Operation not permitted" in recorded[0]
+
+
+def test_a_refused_drainer_with_unheld_busy_message_still_probes_route(
+    world: World, tmp_path: Path
+) -> None:
+    world.sessions = [make_session("s1", harness="codex", pid=4242, phase="working")]
+    insert_message(world.conn, make_message(1, target="s1", urgency="idle", body="wait"))
+    refusals: list[str] = []
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("codex: Operation not permitted")
+            return False
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    try:
+        assert lock.try_acquire()
+        deps = replace(
+            world.deps,
+            routes=lambda s, b: RefusingRoute(queues_until_idle=False),
+            refused=refusals,
+        )
+        code = run(deps, lock)
+    finally:
+        lock.close()
+
+    assert code == 0
+    assert world.sleeps == []
+    assert refusals == ["codex: Operation not permitted"]
+    assert get_message(world.conn, "bh_000000000001").state == "pending"
+
+
 def test_main_takes_the_initial_look_before_reading_the_build(
     process_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
