@@ -95,6 +95,8 @@ BACKOFF_STEPS = 4
 HLS_FAILURES_LIMIT = 10
 STDERR_FD = 2
 LOCK_NAME = "drain.lock"
+WAIT_SECONDS = 1.5
+WAIT_POLL_SECONDS = 0.05
 STATUS_NAME = "drain.status.json"
 STATUS_LIMIT = 64 * 1024
 LOG_NAME = "drain.log"
@@ -169,6 +171,10 @@ def no_refused(reasons: Sequence[str]) -> None:
     return None
 
 
+def no_ready() -> None:
+    return None
+
+
 @dataclass(frozen=True)
 class Deps:
     conn: sqlite3.Connection
@@ -184,6 +190,7 @@ class Deps:
     hand_over: Callable[[Successor], None] = stay
     refused: Sequence[str] = ()
     on_refused: Callable[[Sequence[str]], None] = no_refused
+    on_ready: Callable[[], None] = no_ready
 
 
 class Pushed(NamedTuple):
@@ -538,6 +545,8 @@ def run(deps: Deps, lock: Lock, state: State | None = None) -> int:
             print(f"bellhop: drainer: refused ({summary}); leaving", file=sys.stderr, flush=True)
             lock.release()
             return 0
+        if state.failures == 0:
+            deps.on_ready()
         deps.sleep(delay)
 
 
@@ -575,6 +584,7 @@ class DrainStatus:
     follows: str | None = None
     handover_error: str | None = None
     refused: str | None = None
+    ready: bool | None = None
 
 
 def status_path(env: Mapping[str, str]) -> Path:
@@ -647,6 +657,40 @@ def drainer_running(env: Mapping[str, str]) -> bool:
         lock.close()
 
 
+def drainer_ready(env: Mapping[str, str]) -> bool:
+    owner = lock_owner(env)
+    status = read_status(env)
+    return (
+        owner is not None
+        and status is not None
+        and status.pid == owner
+        and status.ready is not False
+    )
+
+
+def acquire_or_wait(
+    lock: Lock,
+    is_ready: Callable[[], bool],
+    *,
+    timeout: float = WAIT_SECONDS,
+    poll: float = WAIT_POLL_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    if lock.try_acquire():
+        return True
+    if is_ready():
+        return False
+    deadline = clock() + timeout
+    while clock() < deadline:
+        sleep(min(poll, max(0.0, deadline - clock())))
+        if lock.try_acquire():
+            return True
+        if is_ready():
+            return False
+    return False
+
+
 def drainer_env(env: Mapping[str, str]) -> dict[str, str]:
     return {
         name: value
@@ -709,7 +753,7 @@ def spawn_detached(
 def start_drainer(
     env: Mapping[str, str], spawn: Spawn = os.posix_spawn, called_by: str | None = None
 ) -> int | None:
-    if drainer_running(env):
+    if drainer_running(env) and drainer_ready(env):
         return None
     started_through = launcher(sys.argv[0] if called_by is None else called_by)
     log = state_dir(env) / LOG_NAME
@@ -802,6 +846,7 @@ def first_status(env: Mapping[str, str], came: Origin, started: datetime) -> Dra
         None,
         build=build_of(),
         follows=follows(env, came).shown,
+        ready=came.lock is not None,
     )
 
 
@@ -871,7 +916,7 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
     came = origin(arguments)
     os.chdir("/")
     lock = DrainLock(lock_path(env), came.lock)
-    if not lock.try_acquire():
+    if not acquire_or_wait(lock, lambda: drainer_ready(env)):
         lock.close()
         return 0
     lock.record_owner()
@@ -907,6 +952,7 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
         hand_over=replacing(lock, env, status, trace),
         refused=refusals,
         on_refused=lambda reasons: status.update(refused="; ".join(reasons)),
+        on_ready=lambda: status.update(ready=True),
     )
     trace("start", build=status.current.build, handover=came.lock is not None or None)
     try:

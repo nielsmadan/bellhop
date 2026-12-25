@@ -26,12 +26,16 @@ from bellhop.drain import (
     DrainStatus,
     State,
     StatusFile,
+    acquire_or_wait,
     backoff,
     can_connect_unix,
     drainer_argv,
     drainer_env,
+    drainer_ready,
     drainer_running,
     drainer_starts,
+    lock_owner,
+    lock_path,
     read_status,
     replacing,
     reporting_sessions,
@@ -57,6 +61,7 @@ from bellhop.models import (
     Session,
     TargetKind,
 )
+from bellhop.paths import state_dir
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
@@ -583,6 +588,10 @@ def test_a_detached_drainer_is_started_and_restarted_after_a_kill(
         assert spawned[0] is not None
         assert time.monotonic() - started < 2
         assert drainer_pid(process_env) == spawned[0]
+        ready_deadline = time.monotonic() + 5
+        while not drainer_ready(process_env) and time.monotonic() < ready_deadline:
+            time.sleep(0.05)
+        assert drainer_ready(process_env)
         assert start_drainer(process_env) is None
         stop(spawned[0])
         deadline = time.monotonic() + 5
@@ -2706,3 +2715,259 @@ def test_drainer_delivers_pending_antigravity_agent_message_after_process_replac
     )
     tick(deps, state)
     assert get_message(world.conn, FIRST).state == "confirmed"
+
+
+def test_outside_start_delivers_when_refused_drainer_holds_lock(
+    process_env: dict[str, str],
+) -> None:
+    require_detached_signal()
+    lock = DrainLock(lock_path(process_env))
+    assert lock.try_acquire()
+    lock.record_owner()
+    write_status(
+        status_path(process_env),
+        DrainStatus(os.getpid(), NOW.isoformat(), None, ready=False),
+    )
+    spawned: int | None = None
+    try:
+        spawned = start_drainer(process_env)
+        assert spawned is not None
+        time.sleep(0.15)
+        lock.release()
+        lock.close()
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if lock_owner(process_env) == spawned:
+                break
+            time.sleep(0.05)
+        assert lock_owner(process_env) == spawned
+    finally:
+        lock.close()
+        stop(spawned)
+
+
+def test_healthy_running_drainer_skips_start_and_second_waiter_leaves(
+    process_env: dict[str, str],
+) -> None:
+    lock = DrainLock(lock_path(process_env))
+    assert lock.try_acquire()
+    lock.record_owner()
+    write_status(
+        status_path(process_env),
+        DrainStatus(os.getpid(), NOW.isoformat(), "/bin/hls", hls_ok=True, ready=True),
+    )
+    try:
+        assert start_drainer(process_env) is None
+        sleeps: list[float] = []
+        other = DrainLock(lock_path(process_env))
+        try:
+            assert (
+                acquire_or_wait(other, lambda: drainer_ready(process_env), sleep=sleeps.append)
+                is False
+            )
+            assert sleeps == []
+        finally:
+            other.close()
+    finally:
+        lock.close()
+
+
+def test_drainer_ready_handles_stale_missing_and_older_status(tmp_path: Path) -> None:
+    env = {"XDG_STATE_HOME": str(tmp_path)}
+    lock = DrainLock(lock_path(env))
+    try:
+        assert lock.try_acquire()
+        lock.record_owner()
+        # Missing status file -> not ready, no error.
+        assert drainer_ready(env) is False
+
+        # Stale status from another pid -> not ready.
+        write_status(
+            status_path(env),
+            DrainStatus(os.getpid() + 1, NOW.isoformat(), "/bin/hls", hls_ok=True, ready=True),
+        )
+        assert drainer_ready(env) is False
+
+        # Current pid with ready=False -> not ready.
+        write_status(
+            status_path(env),
+            DrainStatus(os.getpid(), NOW.isoformat(), "/bin/hls", hls_ok=True, ready=False),
+        )
+        assert drainer_ready(env) is False
+
+        # Older bellhop without ready field (ready=None) -> treated as ready.
+        write_status(
+            status_path(env),
+            DrainStatus(os.getpid(), NOW.isoformat(), "/bin/hls", hls_ok=True, ready=None),
+        )
+        assert drainer_ready(env) is True
+    finally:
+        lock.close()
+
+
+def test_refusal_on_first_push_never_marks_drainer_ready(world: World) -> None:
+    insert_message(world.conn, make_message(1))
+    ready_calls: list[bool] = []
+    refused: list[str] = []
+
+    class RefusingRoute(FakeRoute):
+        def push(self, session: Session, text: str, *, interrupt: bool) -> PushResult:
+            refused.append("claude-socket: /tmp/x.sock: Operation not permitted")
+            return PushResult("busy", "Operation not permitted")
+
+    world.route = RefusingRoute()
+    deps = replace(
+        world.deps,
+        refused=refused,
+        on_ready=lambda: ready_calls.append(True),
+    )
+
+    class SingleLock:
+        def try_acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            pass
+
+    assert run(deps, SingleLock()) == 0
+    assert ready_calls == []
+    assert get_message(world.conn, FIRST).state == "pending"
+
+
+def test_outside_waiter_first_sandboxed_waiter_after_delivers_once(
+    process_env: dict[str, str], short_tmp: Path, tmp_path: Path
+) -> None:
+    require_detached_signal()
+    pushes_log = tmp_path / "pushes.jsonl"
+    Path(process_env["BELLHOP_FAKE_ROUTES"]).write_text(
+        json.dumps({"log": str(pushes_log), "default": {"outcomes": ["accepted"]}})
+    )
+    bad_sock = short_tmp / f"claude-{os.getpid()}.sock"
+    with pysock.socket(pysock.AF_UNIX) as sock_server:
+        sock_server.bind(str(bad_sock))
+        sock_server.listen(1)
+        bad_sock.chmod(0o000)
+
+        lock = DrainLock(lock_path(process_env))
+        assert lock.try_acquire()
+        lock.record_owner()
+        write_status(
+            status_path(process_env),
+            DrainStatus(os.getpid(), NOW.isoformat(), None, ready=False),
+        )
+        outside: int | None = None
+        sandboxed: subprocess.Popen[bytes] | None = None
+        try:
+            outside = start_drainer(process_env)
+            assert outside is not None
+            time.sleep(0.05)
+            bad_env = {
+                name: value for name, value in process_env.items() if name != "BELLHOP_FAKE_ROUTES"
+            }
+            bad_env["BELLHOP_RUNTIME_DIR"] = str(short_tmp)
+            sandboxed = subprocess.Popen(
+                [sys.executable, "-I", "-m", "bellhop", "_drain"],
+                env=bad_env,
+                stderr=subprocess.DEVNULL,
+            )
+            time.sleep(0.1)
+            lock.release()
+            lock.close()
+
+            deadline = time.monotonic() + 5
+            sent = None
+            while time.monotonic() < deadline:
+                check = connect(state_dir(process_env) / "bellhop.sqlite")
+                try:
+                    sent = get_message(check, FIRST)
+                finally:
+                    check.close()
+                if sent.state == "sent":
+                    break
+                time.sleep(0.05)
+            assert sent is not None and sent.state == "sent"
+            assert len(pushes_log.read_text().splitlines()) == 1
+        finally:
+            bad_sock.chmod(0o600)
+            lock.close()
+            stop(outside)
+            if sandboxed is not None:
+                if sandboxed.poll() is None:
+                    sandboxed.kill()
+                sandboxed.wait(5)
+
+
+def test_waiter_behaviour_on_release_ready_and_timeout() -> None:
+    class FakeLock:
+        def __init__(self, acquire_on: int | None) -> None:
+            self.calls = 0
+            self.acquire_on = acquire_on
+
+        def try_acquire(self) -> bool:
+            self.calls += 1
+            return self.acquire_on is not None and self.calls >= self.acquire_on
+
+        def release(self) -> None:
+            pass
+
+    now = [0.0]
+
+    def advance(dt: float) -> None:
+        now[0] += dt
+
+    # 1. Refused holder releases lock -> waiter acquires it.
+    assert (
+        acquire_or_wait(
+            FakeLock(acquire_on=3),
+            lambda: False,
+            timeout=1.0,
+            poll=0.05,
+            clock=lambda: now[0],
+            sleep=advance,
+        )
+        is True
+    )
+
+    # 2. Holder becomes ready -> waiter exits immediately.
+    ready = [False]
+    sleeps: list[float] = []
+
+    def flip_ready(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+        ready[0] = True
+
+    assert (
+        acquire_or_wait(
+            FakeLock(acquire_on=None),
+            lambda: ready[0],
+            timeout=1.0,
+            poll=0.05,
+            clock=lambda: now[0],
+            sleep=flip_ready,
+        )
+        is False
+    )
+    assert len(sleeps) == 1
+
+    # 3. Timeout expires while holder stays unready -> waiter exits cleanly.
+    sleeps.clear()
+    now[0] = 0.0
+
+    def record_sleep(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    assert (
+        acquire_or_wait(
+            FakeLock(acquire_on=None),
+            lambda: False,
+            timeout=0.15,
+            poll=0.05,
+            clock=lambda: now[0],
+            sleep=record_sleep,
+        )
+        is False
+    )
+    assert len(sleeps) == 3
