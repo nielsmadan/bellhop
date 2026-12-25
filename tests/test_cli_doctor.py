@@ -2,11 +2,13 @@ import hashlib
 import json
 import os
 import socket
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from bellhop.build import build_of
 from bellhop.cli import main
 from bellhop.cli.doctor import NEWER_WIRE, inside, remove_if_unchanged, socket_inode
 from bellhop.config import config_path
@@ -380,6 +382,66 @@ def test_doctor_fails_a_drainer_that_cannot_run_hooklinesinker(bell: Bell, runti
             ),
         ),
     )
+
+
+THIS_BUILD = build_of()
+OTHER_BUILD = "/main-1/bellhop aaa"
+
+
+@pytest.mark.parametrize(
+    ("build", "changes", "ok", "said"),
+    [
+        (
+            THIS_BUILD,
+            {"follows": "/opt/bin/bellhop"},
+            True,
+            "hooklinesinker /hls; follows /opt/bin/bellhop; this build, {mine}",
+        ),
+        (
+            OTHER_BUILD,
+            {},
+            True,
+            (
+                "hooklinesinker /hls; stays until no message waits; another build, {other}; "
+                "this one is {mine}"
+            ),
+        ),
+        (
+            None,
+            {},
+            True,
+            (
+                "hooklinesinker /hls; stays until no message waits; a build that does not say "
+                "which it is, such as one from before handovers; this one is {mine}"
+            ),
+        ),
+        (
+            OTHER_BUILD,
+            {"handover_error": "gone"},
+            False,
+            (
+                "could not hand over to the installed bellhop: gone; it keeps delivering; "
+                "it is another build, {other}; this one is {mine}"
+            ),
+        ),
+    ],
+)
+def test_doctor_says_which_build_drains_and_whether_it_is_the_one_that_asks(
+    bell: Bell, runtime: Path, build: str | None, changes: dict[str, str], ok: bool, said: str
+) -> None:
+    env = {"HOME": str(bell.tmp), "XDG_STATE_HOME": str(bell.tmp / "state-home")}
+    lock = DrainLock(lock_path(env))
+    assert lock.try_acquire()
+    lock.record_owner()
+    status = DrainStatus(os.getpid(), "2026-11-14T09:00:00+00:00", "/hls", True, build=build)
+    write_status(status_path(env), replace(status, **changes))  # type: ignore[arg-type]
+    try:
+        _, payload = bell.run("doctor")
+    finally:
+        lock.close()
+
+    who = f"pid {os.getpid()}, " if ok else f"drainer {os.getpid()} "
+    assert checks(payload)["drainer"] == (ok, who + said.format(mine=THIS_BUILD, other=OTHER_BUILD))
 
 
 def test_a_dead_codex_session_link_is_reported_and_pruned_with_its_target(

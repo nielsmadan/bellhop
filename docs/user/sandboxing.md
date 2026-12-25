@@ -12,7 +12,8 @@ grant the resolved path.
 
 The background drainer that delivers waiting messages inherits the environment and sandbox of
 whichever bellhop command started it ([Known limits](../reference/limits.md#the-drainer)), and
-then delivers and confirms for every harness until it exits. What a profile grants therefore
+then delivers and confirms for every harness until it exits, also across a change of build after an
+install. What a profile grants therefore
 decides what every waiting message can do while a drainer started from that profile runs.
 
 To keep the sandboxed profiles at messaging access only, run the drainer, and any `send --wake`
@@ -26,7 +27,10 @@ text under the sender name the row carries:
 
 - It never runs a program the store or those directories name. It runs `tmux` from its own `PATH`,
   else `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux` or `/usr/bin/tmux`, and finds
-  hooklinesinker as every bellhop command does.
+  hooklinesinker as every bellhop command does. After an install it runs the new `bellhop`, which it
+  finds through the path it was started through or on its own `PATH`, never through a file in the
+  state directory. No command can make a running drainer leave: not one in a narrower sandbox, and
+  not a `--read-only` listing.
 - It never writes through a planted link. `bellhop.sqlite`, `drain.lock`, `drain.log`,
   `drain.status.json`, `trace.jsonl` and `codex-<agent>.log` are opened without following a
   symlink and refused unless each is a regular file of yours with one link; the status file and

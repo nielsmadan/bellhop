@@ -10,10 +10,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from bellhop.relay import main as relay_main
 
         return relay_main(os.environ)
-    if arguments == ["_drain"]:
+    if arguments[:1] == ["_drain"]:
         from bellhop.drain import main as drain_main
 
-        return drain_main(os.environ)
+        return drain_main(os.environ, arguments[1:])
     if arguments[:1] == ["_codex_session"]:
         from bellhop.codex_session import main as codex_session_main
 

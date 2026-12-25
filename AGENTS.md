@@ -167,9 +167,20 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   Its loop takes its clock, hls, routes, readers, process table and start check as arguments, and
   one failing target never stops the others. It keeps `drain.status.json` next to its lock (pid,
   start, the hooklinesinker it resolved, whether its last call worked, its last error), which
-  `doctor` reads. It is spawned with `python -I` from
+  `doctor` reads. Between passes `give_way` replaces the process with a newly installed build
+  (`os.execve`, the locked descriptor passed on as `--lock`, so the lock never lapses and the pid,
+  environment and sandbox stay); `taking_over` makes the new one do a full pass before it may exit.
+  It is spawned with `python -I` from
   `/`, without the caller's session-identity variables, and logs to `drain.log` (rotated at 1 MiB).
   `follow_bindings` updates bindings in one write transaction for the drainer and the CLI.
+- `build`: which build this is (`build_of`: the resolved package folder and a digest of its Python
+  files, never the version), which `bellhop` a drainer follows (`followed`: the path it was started
+  through, passed as `--from`; `PATH` only after a start by a build's own full path, on the default
+  store, and never a virtual environment or a checkout), and `Watch`, which looks with `stat` every
+  5 s and asks a changed `bellhop` for its build (`bellhop _drain --build`) only after the change has
+  stood for one more look. Later builds must keep answering `_drain --build` and accepting `--from`,
+  `--lock` and `--expect`. No command makes a drainer leave
+  ([ADR 0011](docs/decisions/0011-drainer-handover.md)).
 - `cli`: `parsing`, `presentation`, `context` (lazy config, store, sessions, process table,
   bindings; reading them starts nothing) and one module per command family (`messages`,
   `launching`, `info`, `integration`, `doctor`, `log`), wired in `dispatch`; `command` parses and reports
@@ -206,7 +217,8 @@ only (`dependencies = []`).
   `make_session`, `check_golden`, the session ids and `NOW`) live in `conftest.py`, never in a test
   module.
 - Unit tests use fakes (`tests/fakes/hooklinesinker`, the Codex app server in
-  `tests/fake_app_server.py`, agy's language server in `tests/fake_antigravity_server.py`) and never spend inference credits. Live tests
+  `tests/fake_app_server.py`, agy's language server in `tests/fake_antigravity_server.py`, installed
+  copies of bellhop in `tests/builds.py`) and never spend inference credits. Live tests
   are marked `smoke` and run only through `just smoke`.
 - New code normally needs no comments or docstrings. Use names and small typed functions. No
   `logging` module.
