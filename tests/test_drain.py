@@ -30,6 +30,7 @@ from bellhop.drain import (
     can_connect_unix,
     drainer_argv,
     drainer_env,
+    drainer_running,
     drainer_starts,
     read_status,
     replacing,
@@ -550,6 +551,7 @@ def stop(pid: int | None) -> None:
             deadline = time.monotonic() + 5
             while alive_pid(pid) and time.monotonic() < deadline:
                 time.sleep(0.05)
+        assert not alive_pid(pid), f"drainer {pid} still alive after SIGKILL"
 
 
 def test_two_drainers_started_together_leave_one_running(process_env: dict[str, str]) -> None:
@@ -583,6 +585,10 @@ def test_a_detached_drainer_is_started_and_restarted_after_a_kill(
         assert drainer_pid(process_env) == spawned[0]
         assert start_drainer(process_env) is None
         stop(spawned[0])
+        deadline = time.monotonic() + 5
+        while drainer_running(process_env) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not drainer_running(process_env)
 
         spawned.append(start_drainer(process_env))
         assert spawned[1] is not None
