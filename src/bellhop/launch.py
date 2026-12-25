@@ -6,7 +6,7 @@ import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from importlib.resources import files
 from pathlib import Path
 from typing import Literal
@@ -18,7 +18,7 @@ from bellhop.codex_session import session_argv
 from bellhop.config import VARIABLE, AgentConfig
 from bellhop.envelope import prefix, render
 from bellhop.errors import BellhopError
-from bellhop.models import AGENT_HARNESSES, Binding, Message, Session
+from bellhop.models import AGENT_HARNESSES, AgentHarness, Binding, Message, Session
 from bellhop.paths import state_dir
 from bellhop.readiness import Screen, classify
 from bellhop.routes import RouteFinder
@@ -36,13 +36,16 @@ from bellhop.tmux import (
     Tmux,
     TmuxRefused,
     TmuxTimeout,
+    server_path,
     target_place,
     tmux_executable,
     tmux_target,
 )
+from bellhop.transcripts.antigravity import has_prompt_prefix
 
 STARTUP = timedelta(seconds=90)
 STALE_START = STARTUP + timedelta(seconds=30)
+START_TOLERANCE = timedelta(seconds=1)
 START_FAILED = "start failed"
 ENV_PROGRAM = "/usr/bin/env"
 PANE_NAMES = frozenset({"TMUX", "TMUX_PANE"})
@@ -141,6 +144,14 @@ def plan_start(
             tui = [*agent.command, "--remote", listen, *tail]
             wrapper = [python, "-I", "-m", "bellhop", *session_argv(socket, server, tui)]
             return Start(wrapper, None, socket)
+        case "antigravity":
+            if prompt is None:
+                raise BellhopError(
+                    f"'{agent.name}' is an antigravity agent; launch it with --prompt, since "
+                    "hooklinesinker lists an antigravity session only after its first turn",
+                    code=USAGE,
+                )
+            return Start([*agent.command, "--prompt-interactive", prompt], None, None)
 
 
 def failed_start(binding: Binding) -> bool:
@@ -337,10 +348,14 @@ def ready_binding(binding: Binding, session: Session, now: datetime) -> Binding:
     )
 
 
-def waiting_reason(session_id: str | None, listed: Session | None, screen: Screen) -> str:
+def waiting_reason(
+    harness: AgentHarness, session_id: str | None, listed: Session | None, screen: Screen
+) -> str:
     if screen.state == "permission":
         return "a permission prompt is open"
     if session_id is None:
+        if harness == "antigravity":
+            return "waiting for hooklinesinker to list the antigravity session"
         return "waiting for the codex app server to open the thread"
     if listed is None:
         return f"waiting for hooklinesinker to list {session_id}"
@@ -373,7 +388,7 @@ def check_start(binding: Binding, look: Look, now: datetime) -> Progress:
     stuck = screen_failure(screen, look.hint) if listed is None else None
     if stuck is not None:
         return failure(binding, stuck, now)
-    return stalled(known, waiting_reason(session_id, listed, screen), look.hint, now)
+    return stalled(known, waiting_reason(harness, session_id, listed, screen), look.hint, now)
 
 
 def find_thread(socket: Path, message_id: str) -> str | None:
@@ -386,6 +401,40 @@ def find_thread(socket: Path, message_id: str) -> str | None:
             )
     except (OSError, RpcError, ValueError):
         return None
+
+
+def find_antigravity(
+    sessions: Sequence[Session],
+    place: Place,
+    started_at: datetime,
+    message_id: str | None,
+) -> str | None:
+    expected_socket = server_path({}, place.socket).resolve()
+    matches = [
+        s
+        for s in sessions
+        if s.harness == "antigravity"
+        and s.tmux_pane == place.pane
+        and s.tmux_socket is not None
+        and Path(s.tmux_socket).resolve() == expected_socket
+        and (
+            s.process_started_at >= started_at - START_TOLERANCE
+            if s.process_started_at is not None
+            else s.observed_at >= started_at
+        )
+    ]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0].session_id
+    if message_id is None:
+        return None
+    wanted = prefix(message_id)
+    prompted = [s for s in matches if has_prompt_prefix(s, wanted)]
+    if not prompted:
+        return None
+    epoch = datetime.min.replace(tzinfo=UTC)
+    return max(prompted, key=lambda s: (s.observed_at, s.process_started_at or epoch)).session_id
 
 
 def reachable(routes: RouteFinder, session: Session, binding: Binding) -> bool:
@@ -423,10 +472,20 @@ def start_checker(
         except BellhopError as error:
             return stalled(binding, f"tmux did not answer: {error}", hint, now)
         thread = None
-        if binding.session_id is None and binding.app_server_socket:
-            message = launch_message(conn, binding.agent)
-            if message is not None:
-                thread = find_thread(Path(binding.app_server_socket), message.id)
+        if binding.session_id is None:
+            if binding.app_server_socket:
+                message = launch_message(conn, binding.agent)
+                if message is not None:
+                    thread = find_thread(Path(binding.app_server_socket), message.id)
+            elif binding.harness == "antigravity":
+                message = launch_message(conn, binding.agent)
+                started_at = message.created_at if message is not None else binding.updated_at
+                thread = find_antigravity(
+                    sessions,
+                    place,
+                    started_at,
+                    message.id if message is not None else None,
+                )
         look = Look(
             captured, hint, sessions, thread, lambda session, live: reachable(routes, session, live)
         )

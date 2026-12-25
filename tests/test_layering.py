@@ -102,6 +102,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "routes",
             "store",
             "tmux",
+            "transcripts",
         }
     ),
     "runtime": frozenset({"codes", "config", "errors"}),

@@ -45,6 +45,9 @@ DIALOGS: Mapping[AgentHarness, tuple[tuple[str, re.Pattern[str]], ...]] = {
         ),
     ),
     "pi": (),
+    "antigravity": (
+        ("trust-folder", re.compile(r"Do you trust the contents of this project\?", re.IGNORECASE)),
+    ),
 }
 
 PERMISSION: Mapping[AgentHarness, re.Pattern[str]] = {
@@ -61,6 +64,9 @@ AUTH: Mapping[AgentHarness, re.Pattern[str]] = {
         r"(Sign in with ChatGPT|Provide your own API key|Please run `?codex login)", re.IGNORECASE
     ),
     "pi": re.compile(r"No API key (found|configured)", re.IGNORECASE),
+    "antigravity": re.compile(
+        r"(You are currently not signed in|Select login method)", re.IGNORECASE
+    ),
 }
 
 READY: Mapping[AgentHarness, tuple[re.Pattern[str], ...]] = {
@@ -74,6 +80,11 @@ READY: Mapping[AgentHarness, tuple[re.Pattern[str], ...]] = {
         re.compile(r"^\s*\S+ (?:minimal|low|medium|high|xhigh) · |Context \d+% used", re.MULTILINE),
     ),
     "pi": (re.compile(r"^─{20,}$", re.MULTILINE), re.compile(r"\S+ • thinking \w+")),
+    "antigravity": (
+        re.compile(r"Antigravity CLI"),
+        re.compile(r"^─{20,}$", re.MULTILINE),
+        re.compile(r"^>", re.MULTILINE),
+    ),
 }
 
 STARTING: Mapping[AgentHarness, re.Pattern[str]] = {

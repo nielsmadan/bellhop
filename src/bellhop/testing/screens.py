@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 type Agent = Literal["claude", "codex", "pi"]
+type ScreenAgent = Agent | Literal["antigravity"]
 type ScreenState = Literal["ready", "dialog", "auth", "starting"]
 
 
@@ -20,7 +21,7 @@ class Screen:
     keys: tuple[str, ...] = ()
 
 
-DIALOGS: dict[Agent, tuple[Dialog, ...]] = {
+DIALOGS: dict[ScreenAgent, tuple[Dialog, ...]] = {
     "claude": (
         Dialog(
             "trust-folder",
@@ -63,9 +64,16 @@ DIALOGS: dict[Agent, tuple[Dialog, ...]] = {
         ),
     ),
     "pi": (),
+    "antigravity": (
+        Dialog(
+            "trust-folder",
+            re.compile(r"Do you trust the contents of this project\?", re.IGNORECASE),
+            (),
+        ),
+    ),
 }
 
-AUTH: dict[Agent, re.Pattern[str]] = {
+AUTH: dict[ScreenAgent, re.Pattern[str]] = {
     "claude": re.compile(
         r"(Select login method|Please run /login|Invalid API key|OAuth token (has )?expired)",
         re.IGNORECASE,
@@ -74,9 +82,12 @@ AUTH: dict[Agent, re.Pattern[str]] = {
         r"(Sign in with ChatGPT|Provide your own API key|Please run `?codex login)", re.IGNORECASE
     ),
     "pi": re.compile(r"No API key (found|configured)", re.IGNORECASE),
+    "antigravity": re.compile(
+        r"(You are currently not signed in|Select login method)", re.IGNORECASE
+    ),
 }
 
-READY: dict[Agent, tuple[re.Pattern[str], ...]] = {
+READY: dict[ScreenAgent, tuple[re.Pattern[str], ...]] = {
     "claude": (
         re.compile(r"^❯", re.MULTILINE),
         re.compile(r"(\? for shortcuts|permissions on|mode on)"),
@@ -87,14 +98,19 @@ READY: dict[Agent, tuple[re.Pattern[str], ...]] = {
         re.compile(r"^\s*\S+ (?:minimal|low|medium|high|xhigh) · |Context \d+% used", re.MULTILINE),
     ),
     "pi": (re.compile(r"^─{20,}$", re.MULTILINE), re.compile(r"\S+ • thinking \w+")),
+    "antigravity": (
+        re.compile(r"Antigravity CLI"),
+        re.compile(r"^─{20,}$", re.MULTILINE),
+        re.compile(r"^>", re.MULTILINE),
+    ),
 }
 
-STARTING: dict[Agent, re.Pattern[str]] = {
+STARTING: dict[ScreenAgent, re.Pattern[str]] = {
     "codex": re.compile(r"Waiting for startup|OpenAI Codex \(v[\d.]+\)\s+loading"),
 }
 
 
-def classify(agent: Agent, pane: str) -> Screen:
+def classify(agent: ScreenAgent, pane: str) -> Screen:
     auth = AUTH[agent].search(pane)
     if auth:
         return Screen("auth", auth.group(0))

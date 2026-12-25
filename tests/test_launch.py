@@ -8,6 +8,7 @@ import time
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -34,7 +35,7 @@ from bellhop.launch import (
     start_checker,
     supports_pane_env,
 )
-from bellhop.models import Binding, Session
+from bellhop.models import AgentHarness, Binding, Session
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import begin_start, connect, settle_pending
 from bellhop.tmux import Tmux, tmux_executable
@@ -702,11 +703,234 @@ def test_tmux_on_path_wins_over_the_system_locations(
 
 
 def test_a_start_bellhop_cannot_make_fails() -> None:
-    binding = starting(harness="antigravity")
+    binding = starting(harness=cast(AgentHarness, "droid"))
 
     progress = check_start(binding, look(sessions=[]), NOW)
 
     assert (progress.state, progress.binding.detail) == (
         "failed",
-        f"{START_FAILED}: bellhop cannot start antigravity sessions",
+        f"{START_FAILED}: bellhop cannot start droid sessions",
     )
+
+
+def _ag_transcript(root: Path, session_id: str, envelope: str) -> Path:
+    path = root / "brain" / session_id / ".system_generated" / "logs" / "transcript_full.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "type": "USER_INPUT",
+        "source": "USER_EXPLICIT",
+        "status": "DONE",
+        "content": f"<USER_REQUEST>\n{envelope}\n</USER_REQUEST>",
+    }
+    path.write_text(json.dumps(record) + "\n")
+    return path.resolve()
+
+
+@pytest.mark.parametrize("command", [("agy",), ("agy", "--model", "gemini-3")])
+def test_launching_an_antigravity_agent_requires_a_prompt_and_uses_prompt_interactive(
+    command: tuple[str, ...],
+) -> None:
+    agent = AgentConfig("ki", "antigravity", command=command)
+    with pytest.raises(BellhopError) as missing:
+        plan_start(agent, None, runtime_dir=Path, python="py", new_id=str)
+
+    start = plan_start(agent, "hello", runtime_dir=Path, python="py", new_id=str)
+
+    assert missing.value.code == "usage"
+    assert (start.argv, start.session_id, start.socket) == (
+        [*command, "--prompt-interactive", "hello"],
+        None,
+        None,
+    )
+
+
+def test_an_antigravity_start_becomes_live_with_the_conversation_of_its_own_pane(
+    tmp_path: Path, fake_tmux: FakeTmux
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    real_sock = (tmp_path / "real.sock").resolve()
+    real_sock.touch()
+    link_sock = tmp_path / "link.sock"
+    link_sock.symlink_to(real_sock)
+    binding = starting(
+        harness="antigravity",
+        session_id=None,
+        tmux_target=f"-S {link_sock} ki:%7",
+    )
+    begin_start(
+        conn, binding, make_message(1, target_kind="agent", target="ki", route="launch"), NOW
+    )
+    fake_tmux.show("Antigravity CLI 1.6.2\n" + "─" * 25 + "\n> ")
+    check = start_checker(
+        conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)
+    )
+    ours = make_session(
+        "ag-ours",
+        harness="antigravity",
+        pid=8181,
+        process_started_at=NOW,
+        tmux_socket=str(real_sock),
+        tmux_pane="%7",
+        observed_at=NOW + timedelta(seconds=1),
+    )
+
+    progress = check(binding, [ours], NOW + timedelta(seconds=2))
+    conn.close()
+
+    assert (progress.state, progress.binding.session_id, progress.binding.pid) == (
+        "ready",
+        "ag-ours",
+        8181,
+    )
+
+
+def test_an_antigravity_start_ignores_other_panes_sockets_harnesses_and_older_conversations(
+    tmp_path: Path, fake_tmux: FakeTmux
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sock = (tmp_path / "tmux.sock").resolve()
+    sock.touch()
+    other_sock = (tmp_path / "other.sock").resolve()
+    other_sock.touch()
+    binding = starting(
+        harness="antigravity",
+        session_id=None,
+        tmux_target=f"-S {sock} ki:%7",
+    )
+    begin_start(
+        conn, binding, make_message(1, target_kind="agent", target="ki", route="launch"), NOW
+    )
+    fake_tmux.show("Antigravity CLI 1.6.2\n" + "─" * 25 + "\n> ")
+    check = start_checker(
+        conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)
+    )
+    other_pane = make_session(
+        "ag-other",
+        harness="antigravity",
+        pid=8182,
+        process_started_at=NOW,
+        tmux_socket=str(sock),
+        tmux_pane="%8",
+    )
+    other_socket = make_session(
+        "ag-other-sock",
+        harness="antigravity",
+        pid=8183,
+        process_started_at=NOW,
+        tmux_socket=str(other_sock),
+        tmux_pane="%7",
+    )
+    other_harness = make_session(
+        "cl-same-pane",
+        harness="claude",
+        pid=8184,
+        process_started_at=NOW,
+        tmux_socket=str(sock),
+        tmux_pane="%7",
+    )
+    older_same_pane = make_session(
+        "ag-old",
+        harness="antigravity",
+        pid=8180,
+        process_started_at=NOW - timedelta(seconds=10),
+        tmux_socket=str(sock),
+        tmux_pane="%7",
+    )
+
+    waiting_other_pane = check(binding, [other_pane], NOW + timedelta(seconds=5))
+    waiting_other_sock = check(binding, [other_socket], NOW + timedelta(seconds=5))
+    waiting_other_harness = check(binding, [other_harness], NOW + timedelta(seconds=5))
+    waiting_older = check(binding, [older_same_pane], NOW + timedelta(seconds=5))
+    timed_out = check(
+        binding,
+        [other_pane, other_socket, other_harness, older_same_pane],
+        NOW + timedelta(seconds=91),
+    )
+    conn.close()
+
+    assert (
+        waiting_other_pane.state,
+        waiting_other_sock.state,
+        waiting_other_harness.state,
+        waiting_older.state,
+    ) == ("waiting", "waiting", "waiting", "waiting")
+    assert timed_out.state == "failed"
+    assert "waiting for hooklinesinker to list the antigravity session" in timed_out.detail
+
+
+def test_an_antigravity_start_waits_for_a_readable_prompt_transcript_when_two_share_a_pane(
+    tmp_path: Path, fake_tmux: FakeTmux
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    sock = (tmp_path / "tmux.sock").resolve()
+    sock.touch()
+    binding = starting(
+        agent="ki",
+        harness="antigravity",
+        session_id=None,
+        tmux_target=f"-S {sock} ki:%7",
+    )
+    begin_start(
+        conn, binding, make_message(1, target_kind="agent", target="ki", route="launch"), NOW
+    )
+    fake_tmux.show("Antigravity CLI 1.6.2\n" + "─" * 25 + "\n> ")
+    check = start_checker(
+        conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)
+    )
+    sid_prompted = "11111111-1111-1111-1111-111111111111"
+    sid_cleared = "22222222-2222-2222-2222-222222222222"
+    first = make_session(
+        sid_prompted,
+        harness="antigravity",
+        pid=8181,
+        process_started_at=NOW,
+        tmux_socket=str(sock),
+        tmux_pane="%7",
+        observed_at=NOW + timedelta(seconds=1),
+    )
+    cleared = make_session(
+        sid_cleared,
+        harness="antigravity",
+        pid=8181,
+        process_started_at=NOW,
+        tmux_socket=str(sock),
+        tmux_pane="%7",
+        observed_at=NOW + timedelta(seconds=3),
+    )
+
+    waits = check(binding, [first, cleared], NOW + timedelta(seconds=4))
+    readable = replace(
+        first,
+        transcript_path=_ag_transcript(
+            tmp_path, sid_prompted, "[bellhop bh_000000000001 from x] hi"
+        ),
+    )
+    picked_prompted = check(binding, [readable, cleared], NOW + timedelta(seconds=5))
+    conn.close()
+
+    assert (waits.state, waits.binding.session_id) == ("waiting", None)
+    assert (picked_prompted.state, picked_prompted.binding.session_id) == ("ready", sid_prompted)
+
+
+@pytest.mark.parametrize(
+    ("pane", "expected"),
+    [
+        (
+            "Do you trust the contents of this project?\n> Yes, I trust this folder\n",
+            "stopped at the trust-folder screen",
+        ),
+        (
+            "Welcome to the Antigravity CLI. You are currently not signed in.\nSelect login method:\n",
+            "stopped at a login screen (You are currently not signed in)",
+        ),
+    ],
+)
+def test_antigravity_trust_and_sign_in_screens_fail_the_start_with_their_name(
+    pane: str, expected: str
+) -> None:
+    progress = check_start(
+        starting(harness="antigravity", session_id=None), look(pane, sessions=[]), NOW
+    )
+
+    assert progress.state == "failed"
+    assert expected in progress.detail

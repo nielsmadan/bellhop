@@ -9,7 +9,7 @@ from bellhop.models import Session
 LIMIT = 8 * 1024 * 1024
 
 
-def recorded_input(record: Mapping[str, object], envelope: str) -> bool:
+def _explicit_input(record: Mapping[str, object]) -> str | None:
     content = record.get("content")
     if (
         record.get("type") != "USER_INPUT"
@@ -17,9 +17,36 @@ def recorded_input(record: Mapping[str, object], envelope: str) -> bool:
         or record.get("status") != "DONE"
         or not isinstance(content, str)
     ):
+        return None
+    return content
+
+
+def recorded_input(record: Mapping[str, object], envelope: str) -> bool:
+    content = _explicit_input(record)
+    if content is None:
         return False
     request = f"<USER_REQUEST>\n{envelope}\n</USER_REQUEST>"
     return content == request or content.startswith(f"{request}\n<ADDITIONAL_METADATA>\n")
+
+
+def has_prompt_prefix(session: Session, message_prefix: str) -> bool:
+    path = root_path(session)
+    if path is None:
+        return False
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(LIMIT + 1)
+        if len(data) > LIMIT:
+            return False
+        wanted = f"<USER_REQUEST>\n{message_prefix}"
+        for line in data.split(b"\n")[:-1]:
+            record = json.loads(line)
+            content = _explicit_input(record) if isinstance(record, dict) else None
+            if content is not None and content.startswith(wanted):
+                return True
+    except (OSError, ValueError, RecursionError):
+        return False
+    return False
 
 
 def root_path(session: Session) -> Path | None:

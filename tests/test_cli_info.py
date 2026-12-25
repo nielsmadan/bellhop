@@ -710,3 +710,24 @@ def test_bind_stores_no_tmux_target_when_any_part_is_missing_or_outside_tmux(
         conn.close()
     assert binding is not None
     assert binding.tmux_target is None
+
+
+def test_bind_and_whoami_work_for_an_antigravity_agent(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ag_sid = "11111111-1111-1111-1111-111111111111"
+    (bell.tmp / "config-home" / "bellhop" / "config.toml").parent.mkdir(parents=True, exist_ok=True)
+    (bell.tmp / "config-home" / "bellhop" / "config.toml").write_text(
+        '[agents.ki]\nharness = "antigravity"\ncommand = ["/bin/agy"]\n'
+    )
+    bell.sessions(bell.record("antigravity", ag_sid, "ki", pid=8181))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", ag_sid)
+
+    bind_code, bind_payload = bell.run("bind", "ki")
+    who_code, who_payload = bell.run("whoami")
+
+    assert (bind_code, who_code) == (0, 0)
+    assert bind_payload["agent"]["harness"] == "antigravity"
+    assert bind_payload["agent"]["binding"]["session_id"] == ag_sid
+    assert who_payload["session"]["agent"] == "ki"
+    assert who_payload["session"]["harness"] == "antigravity"
