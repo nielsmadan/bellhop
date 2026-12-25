@@ -14,6 +14,16 @@ def is_refusal_errno(error: BaseException) -> bool:
     return isinstance(error, OSError) and error.errno in REFUSAL_ERRNOS
 
 
+def own_path(path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        return is_refusal_errno(error)
+    return info.st_uid == os.getuid()
+
+
 def own_unix_socket(path: Path) -> bool:
     try:
         target = path.resolve()

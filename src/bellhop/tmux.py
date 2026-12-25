@@ -22,6 +22,7 @@ GONE_PANE = (
     "no current target",
     *NO_SERVER,
 )
+REFUSED_TMUX = ("Operation not permitted", "Permission denied")
 CLIENT_ENV = frozenset(
     {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM", "TMUX_TMPDIR"}
 )
@@ -187,7 +188,9 @@ class Tmux:
         if any(sign in done.stderr for sign in GONE_PANE):
             return None
         message = done.stderr.strip() or f"exit {done.returncode}"
-        raise TmuxRefused(f"tmux capture-pane failed: {message}", code=LAUNCH_FAILED)
+        if any(sign in done.stderr for sign in REFUSED_TMUX):
+            raise TmuxRefused(f"tmux capture-pane failed: {message}", code=LAUNCH_FAILED)
+        raise BellhopError(f"tmux capture-pane failed: {message}", code=LAUNCH_FAILED)
 
     def attach_hint(self, name: str) -> str:
         return shlex.join(["tmux", *self.server(), "attach", "-t", f"={name}"])

@@ -221,6 +221,35 @@ def test_claude_socket_route_records_refusal_on_connect_and_ignores_other_failur
     assert "Operation not permitted" in refused[0]
 
 
+def test_claude_socket_route_ignores_eacces_on_foreign_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude_dir = tmp_path / ".claude"
+    sessions = claude_dir / "sessions"
+    sessions.mkdir(parents=True)
+    settings = claude_dir / "settings.json"
+    settings.write_text("{}")
+
+    def deny_read(self: Path, *args: Any, **kwargs: Any) -> str:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    own_box = [False]
+    monkeypatch.setattr("bellhop.routes.claude.own_path", lambda path: own_box[0])
+
+    refused: list[str] = []
+    route = ClaudeSocketRoute(lambda _: claude_dir, on_refusal=refused.append)
+    session = make_session("11111111-1111-1111-1111-111111111111", harness="claude", pid=42)
+
+    assert route.reachable(session) is False
+    assert refused == []
+
+    own_box[0] = True
+    assert route.reachable(session) is False
+    assert len(refused) == 1
+    assert str(settings) in refused[0]
+
+
 def test_codex_route_records_refusal_only_for_own_socket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

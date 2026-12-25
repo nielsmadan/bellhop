@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from bellhop.codex_rpc import owned_socket, private_directory
-from bellhop.errors import BellhopError, is_own_socket_refusal, is_refusal_errno
+from bellhop.errors import BellhopError, is_own_socket_refusal, is_refusal_errno, own_path
 from bellhop.models import PushResult, Session
 from bellhop.routes.unix import remaining
 from bellhop.text import reason
@@ -71,7 +71,7 @@ def read_object(
     try:
         value = json.loads(path.read_text())
     except OSError as error:
-        if on_refusal is not None and is_refusal_errno(error):
+        if on_refusal is not None and is_refusal_errno(error) and own_path(path):
             on_refusal(f"{SOCKET_ROUTE}: {path}: {reason(error)}")
         return None
     except ValueError:
@@ -112,7 +112,7 @@ def shared(directory: Path, *, on_refusal: Callable[[str], None] | None = None) 
     except FileNotFoundError:
         return None
     except OSError as error:
-        if on_refusal is not None and is_refusal_errno(error):
+        if on_refusal is not None and is_refusal_errno(error) and own_path(directory):
             on_refusal(f"{SOCKET_ROUTE}: {directory}: {reason(error)}")
         return str(error.strerror or error)
     return None

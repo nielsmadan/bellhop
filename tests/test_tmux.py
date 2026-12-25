@@ -1,3 +1,4 @@
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
@@ -192,3 +193,20 @@ def test_a_refused_tmux_capture_raises_tmux_refused(fake: Fake, fake_tmux: FakeT
 
     with pytest.raises(TmuxRefused, match="Operation not permitted"):
         fake().capture("%0")
+
+
+def test_an_unknown_tmux_capture_error_raises_plain_bellhop_error(
+    fake: Fake, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        Tmux,
+        "_run",
+        lambda self, *args: subprocess.CompletedProcess(
+            ["tmux", *args], 1, stdout="", stderr="protocol version mismatch"
+        ),
+    )
+
+    with pytest.raises(BellhopError, match="protocol version mismatch") as raised:
+        fake().capture("%0")
+
+    assert not isinstance(raised.value, TmuxRefused)

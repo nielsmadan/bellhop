@@ -2041,78 +2041,60 @@ def test_sandbox_exec_refused_drainer_leaves_and_next_delivers(
     if sys.platform != "darwin":
         pytest.skip("sandbox-exec is macOS-only")
     profile = tmp_path / "deny-unix.sb"
-    profile.write_text("(version 1)\n(allow default)\n(deny network-outbound (local unix))\n")
-    probe = subprocess.run(
-        ["sandbox-exec", "-f", str(profile), "/usr/bin/true"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+    profile.write_text("(version 1)\n(allow default)\n(deny network-outbound (remote unix))\n")
+    sandboxed = ["sandbox-exec", "-f", str(profile)]
+    probe = subprocess.run([*sandboxed, "/usr/bin/true"], capture_output=True, check=False)
+    if probe.returncode != 0:
         pytest.skip("cannot nest sandbox-exec inside this sandbox")
 
-    sock = short_tmp / "pi-4242.sock"
-    received: list[bytes] = []
-    srv = pysock.socket(pysock.AF_UNIX)
-    srv.bind(str(sock))
-    srv.listen(1)
-
-    hls_bin = tmp_path / "bin" / "hooklinesinker"
-    hls_bin.parent.mkdir(parents=True)
-    hls_bin.write_text(
-        "#!/bin/sh\n"
-        'cat <<EOF\n{"schema_version":1,"sessions":[{"session_id":"s1","binding_id":"b1",'
-        '"harness":"pi","phase":"idle","observed_at":"2026-11-14T09:00:00Z",'
-        '"pid":4242,"process_started_at":"2026-11-14T08:00:00Z"}]}\nEOF\n'
+    record = FakeHls.record(
+        "pi", "s1", process={"pid": os.getpid(), "startedAt": "2026-11-13T09:00:00Z"}
     )
-    hls_bin.chmod(0o755)
-    env = {
-        **process_env,
-        "BELLHOP_RUNTIME_DIR": str(short_tmp),
-        "PATH": f"{hls_bin.parent}{os.pathsep}{process_env['PATH']}",
-    }
-    conn = connect(Path(env["XDG_STATE_HOME"]) / "bellhop" / "bellhop.sqlite")
-    insert_message(conn, make_message(1, target="s1", body="hello from qa"))
-    conn.close()
+    Path(process_env["FAKE_HLS_OUTPUT"]).write_text(
+        json.dumps({"protocol": 1, "sessions": [record], "problems": []})
+    )
+    env = {name: value for name, value in process_env.items() if name != "BELLHOP_FAKE_ROUTES"}
+    env["BELLHOP_RUNTIME_DIR"] = str(short_tmp)
+    store = Path(env["XDG_STATE_HOME"]) / "bellhop" / "bellhop.sqlite"
+    delivered: list[bytes] = []
 
-    try:
-        refused = subprocess.run(
-            ["sandbox-exec", "-f", str(profile), sys.executable, "-I", "-m", "bellhop", "_drain"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert refused.returncode == 0
-        assert "refused" in refused.stderr
-        assert read_status(env) is not None
-        assert read_status(env).refused is not None  # type: ignore[union-attr]
-
-        # Outside sandbox: drainer delivers.
-        def serve() -> None:
-            for _ in range(2):
-                c, _ = srv.accept()
-                data = c.recv(4096)
-                received.append(data)
+    def serve(server: pysock.socket) -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                data = conn.recv(4096)
                 if data.startswith(b"ping"):
-                    c.sendall(b'ok pong {"wire":2,"session":"s1"}\n')
+                    conn.sendall(b'ok pong {"wire":2,"session":"s1"}\n')
                 else:
-                    c.sendall(b"ok delivered\n")
-                c.close()
+                    delivered.append(data)
+                    conn.sendall(b"ok delivered\n")
 
-        t = threading.Thread(target=serve, daemon=True)
-        t.start()
-        delivered = subprocess.run(
-            [sys.executable, "-I", "-m", "bellhop", "_drain"],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
+    drain = [sys.executable, "-I", "-m", "bellhop", "_drain"]
+    with pysock.socket(pysock.AF_UNIX) as server:
+        server.bind(str(short_tmp / f"pi-{os.getpid()}.sock"))
+        server.listen(8)
+        threading.Thread(target=serve, args=(server,), daemon=True).start()
+
+        refused = subprocess.run(
+            [*sandboxed, *drain], env=env, capture_output=True, text=True, timeout=20, check=False
         )
-        t.join(timeout=5)
-        assert delivered.returncode == 0
-        assert any(b"hello from qa" in chunk for chunk in received)
-    finally:
-        srv.close()
+        status = read_status(env)
+        assert (refused.returncode, delivered) == (0, [])
+        assert status is not None
+        assert "Operation not permitted" in (status.refused or "")
+        assert is_free(store.parent / "drain.lock")
+
+        second = subprocess.Popen(drain, env=env, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 15
+            while not delivered and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(2)
+        finally:
+            second.terminate()
+            second.wait(5)
+    assert len(delivered) == 1
+    assert b"body 1" in delivered[0]
