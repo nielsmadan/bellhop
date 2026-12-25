@@ -66,6 +66,7 @@ def test_maps_every_session_field(fake_hls: FakeHls) -> None:
             process_started_at=datetime(2026, 11, 13, 9, 0, 0, tzinfo=UTC),
             tmux_pane="%3",
             tmux_socket="/sockets/tmux-501/default",
+            tmux_session="main",
         ),
     )
 
@@ -80,7 +81,7 @@ def test_missing_optional_details_map_to_none(fake_hls: FakeHls) -> None:
 
     assert (session.title, session.cwd, session.transcript_path) == (None, None, None)
     assert (session.pid, session.process_started_at) == (None, None)
-    assert (session.tmux_pane, session.tmux_socket) == (None, None)
+    assert (session.tmux_pane, session.tmux_socket, session.tmux_session) == (None, None, None)
     assert session.phase == "unknown"
 
 
