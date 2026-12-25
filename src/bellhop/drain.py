@@ -1,3 +1,4 @@
+import contextlib
 import fcntl
 import json
 import os
@@ -190,6 +191,7 @@ class State:
     working: dict[str, datetime] = field(default_factory=dict)
     watch_until: datetime | None = None
     released: dict[str, int] = field(default_factory=dict)
+    handover_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -457,14 +459,22 @@ def backoff(failures: int) -> float:
 
 def pacing_left(state: State, now: datetime) -> float:
     waits = [(PACE - (now - last.at)).total_seconds() for last in state.pushed.values()]
-    return max([0.0, *waits])
+    return min(max([0.0, *waits]), PACE.total_seconds())
 
 
 def give_way(deps: Deps, state: State) -> None:
-    successor = deps.successor(deps.now())
-    if successor is not None:
-        deps.sleep(pacing_left(state, deps.now()))
-        deps.hand_over(successor)
+    try:
+        successor = deps.successor(deps.now())
+        if successor is not None:
+            deps.sleep(pacing_left(state, deps.now()))
+            deps.hand_over(successor)
+    except Exception as error:  # noqa: BLE001
+        text = f"{type(error).__name__}: {error}"
+        if text != state.handover_error:
+            state.handover_error = text
+            deps.trace("error", error=f"handover: {text}")
+            with contextlib.suppress(OSError):
+                print(f"bellhop: drainer: handover: {text}", file=sys.stderr, flush=True)
 
 
 def taking_over(now: datetime) -> State:
@@ -710,14 +720,15 @@ def replacing(
     def hand_over(successor: Successor) -> None:
         trace("handover", build=successor.build, was=status.current.build)
         print(f"bellhop: drainer: giving way to {successor.build}", file=sys.stderr, flush=True)
-        argv = successor_argv(successor, lock)
         try:
+            argv = successor_argv(successor, lock)
             execute(argv[0], argv, own_modules_only(env))
         except (OSError, ValueError) as error:
-            lock.pass_on(False)
-            problem = f"{argv[0]} does not start: {reason(error)}"
+            problem = f"{successor.argv[0]} does not start: {reason(error)}"
             status.update(handover_error=problem)
             trace("error", error=problem)
+        finally:
+            lock.pass_on(False)
 
     return hand_over
 

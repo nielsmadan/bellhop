@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import select
@@ -1545,7 +1546,7 @@ NEXT = Successor(
 )
 
 
-class HandedOver(Exception):
+class HandedOver(BaseException):
     pass
 
 
@@ -1628,6 +1629,53 @@ def test_a_handover_that_does_not_happen_leaves_the_drainer_delivering(world: Wo
     assert (tried, pushed_bodies(world)) == ([NEXT], ["body 1", "body 2"])
 
 
+class FullDisk:
+    def write(self, text: str) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def flush(self) -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@pytest.mark.parametrize("step", ["look", "handover"])
+def test_a_look_or_handover_that_fails_on_a_full_disk_leaves_the_drainer_delivering(
+    world: World, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    traced: list[object] = []
+    two_waiting(world)
+
+    def full(*given: object) -> None:
+        print("cannot write", file=sys.stderr, flush=True)
+
+    def trace(event: str, /, **fields: object) -> None:
+        traced.append((event, fields.get("error")))
+
+    failing = {"successor": full} if step == "look" else {"hand_over": full}
+    deps = replace(world.deps, successor=lambda now: NEXT, trace=trace)
+    monkeypatch.setattr(sys, "stderr", FullDisk())
+
+    assert run(replace(deps, **failing), OpenLock()) == 0  # type: ignore[arg-type]
+
+    assert pushed_bodies(world) == ["body 1", "body 2"]
+    assert traced == [("error", "handover: OSError: [Errno 28] No space left on device")]
+
+
+def test_a_clock_set_back_does_not_stretch_the_wait_before_a_handover(world: World) -> None:
+    install = Install(world)
+
+    def install_and_set_the_clock_back() -> None:
+        install.install()
+        world.advance(-3600)
+
+    world.route = HookedRoute(during_push=install_and_set_the_clock_back)
+    two_waiting(world)
+
+    with pytest.raises(HandedOver):
+        run(install.deps(), OpenLock())
+
+    assert max(world.sleeps) == PACE.total_seconds()
+
+
 @pytest.mark.parametrize(("handed_over", "state"), [(True, "confirmed"), (False, "sent")])
 def test_a_drainer_that_takes_over_watches_older_messages_to_a_working_session(
     world: World, tmp_path: Path, handed_over: bool, state: str
@@ -1703,6 +1751,21 @@ def test_a_handover_the_system_refuses_keeps_the_lock_and_is_reported(
 
     reported = json.loads((tmp_path / "drain.status.json").read_text())
     assert reported["handover_error"] == f"{missing} does not start: No such file or directory"
+    assert os.get_inheritable(lock.handle.fileno()) is False
+    assert is_free(tmp_path / "drain.lock") is False
+
+
+def test_a_handover_that_fails_in_any_way_keeps_the_lock_from_children(
+    handing: tuple[DrainLock, StatusFile], tmp_path: Path
+) -> None:
+    lock, status = handing
+
+    def execute(path: str, argv: list[str], env: Any) -> None:
+        raise RuntimeError("not expected")
+
+    with pytest.raises(RuntimeError, match="not expected"):
+        replacing(lock, {}, status, quiet, execute)(NEXT)
+
     assert os.get_inheritable(lock.handle.fileno()) is False
     assert is_free(tmp_path / "drain.lock") is False
 
