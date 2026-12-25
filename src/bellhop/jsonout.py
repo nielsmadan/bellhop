@@ -109,13 +109,19 @@ def binding_object(binding: Binding | None) -> dict[str, object] | None:
 
 
 def agent_object(
-    name: str, harness: Harness | None, *, configured: bool, binding: Binding | None
+    name: str,
+    harness: Harness | None,
+    *,
+    configured: bool,
+    binding: Binding | None,
+    waiting: int = 0,
 ) -> dict[str, object]:
     return {
         "agent": name,
         "harness": harness,
         "configured": configured,
         "binding": binding_object(binding),
+        "waiting": waiting,
     }
 
 

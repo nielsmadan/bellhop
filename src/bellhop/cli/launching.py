@@ -23,7 +23,7 @@ from bellhop.delivery import new_id
 from bellhop.envelope import check_body, check_controls, clean_sender
 from bellhop.errors import BellhopError
 from bellhop.jsonout import agent_object, message_object, ok_payload
-from bellhop.launch import STARTUP, agent_lock, failed_start
+from bellhop.launch import STARTUP, agent_lock, failed_start, no_command_reason
 from bellhop.models import Binding, Harness, Message
 from bellhop.store import find_by_key, get_binding
 
@@ -69,7 +69,7 @@ def launch(args: argparse.Namespace, ctx: Context) -> int:
         )
     if not agent.command:
         raise BellhopError(
-            f"cannot launch '{name}': it has no command to start it with ({ctx.config.path})",
+            f"cannot launch '{name}': {no_command_reason(agent)} ({ctx.config.path})",
             code=INVALID_CONFIG,
         )
     with agent_lock(ctx.env, name):
@@ -113,7 +113,8 @@ def emit_launch(
     ctx: Context,
 ) -> int:
     if args.json:
-        row = agent_object(name, harness, configured=True, binding=binding)
+        waiting = ctx.waiting_count(name, binding.session_id if binding else None)
+        row = agent_object(name, harness, configured=True, binding=binding, waiting=waiting)
         message = message_object(stored) if stored is not None else None
         print_json(ok_payload(ctx.warnings, {"agent": row, "message": message}))
         return 0

@@ -692,6 +692,11 @@ def test_a_launch_over_a_stale_start_settles_the_old_prompt_and_keeps_one_new_on
 @pytest.mark.parametrize(
     ("agent_config", "reason"),
     [
+        ("", "it has no command to start it with"),
+        (
+            'unavailable = "paused: the provider is out until 14:00"',
+            "paused: the provider is out until 14:00",
+        ),
         (
             'cwd = "/no/such/dir"\ncommand = ["/opt/fleet/claude"]',
             "its cwd /no/such/dir is not a directory",
@@ -716,10 +721,30 @@ def test_a_wake_that_cannot_start_stores_its_message_and_leaves_the_binding(
         [f"cannot launch 'enki': {reason}; the message waits"],
     )
     assert (launch_code, launched["error"]["code"]) == (2, "invalid_config")
+    assert reason in launched["error"]["message"]
     _, listed = bell.run("agents")
     assert [row["binding"] for row in listed["agents"]] == [None]
     if "cwd" in agent_config:
         check_golden("send-wake-cannot-launch", payload)
+
+
+def test_agent_with_both_command_and_unavailable_ignores_unavailable_on_launch(
+    bell: Bell, fake_tmux: FakeTmux
+) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '[agents.enki]\nharness = "claude"\ncommand = ["/opt/fleet/claude"]\n'
+        'unavailable = "paused"\n'
+        '[agents.other]\nharness = "claude"\ncommand = ["/opt/fleet/claude"]\n'
+    )
+
+    code, payload = bell.run("send", "enki", "hi", "--wake")
+    assert (code, payload_message(payload)["state"], payload["warnings"]) == (0, "pending", [])
+    assert fake_tmux.argv("enki")[0] == "/usr/bin/env"
+
+    other_code, other_payload = bell.run("send", "other", "hi", "--wake")
+    assert (other_code, payload_message(other_payload)["state"]) == (0, "pending")
 
 
 def test_a_body_ending_in_a_semicolon_reaches_the_agent_whole(

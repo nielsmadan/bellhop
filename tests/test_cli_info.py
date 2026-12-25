@@ -88,6 +88,59 @@ def test_whoami_with_an_unlisted_session_id_is_exit_3(
     check_golden("whoami-caller-unknown", payload)
 
 
+def test_agents_waiting_counts_name_and_bound_session_without_holds_or_sent(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[agents.enki]\nharness = 'claude'\n[agents.nanna]\nharness = 'codex'\n")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    bell.run("bind", "enki")
+    state = bell.tmp / "state-home" / "bellhop"
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        insert_message(writer, make_message(1, target_kind="agent", target="enki", urgency="idle"))
+        insert_message(writer, make_message(2, target_kind="session", target=ALPHA, urgency="now"))
+        insert_message(writer, make_message(3, target_kind="agent", target="enki", urgency="hold"))
+        insert_message(writer, make_message(4, target_kind="session", target=ALPHA, urgency="hold"))
+        insert_message(
+            writer, make_message(5, target_kind="agent", target="enki", state="sent", sent_at=NOW)
+        )
+        insert_message(
+            writer, make_message(6, target_kind="session", target=ALPHA, state="sent", sent_at=NOW)
+        )
+
+    for flags in ([], ["--read-only"]):
+        code, payload = bell.run("agents", *flags)
+        assert code == 0
+        by_name = {row["agent"]: row["waiting"] for row in payload["agents"]}
+        assert by_name == {"enki": 2, "nanna": 0}
+
+    assert main(["agents"]) == 0
+    out = bell.capsys.readouterr().out.splitlines()
+    assert out == [
+        f"enki claude configured live {ALPHA} 2 waiting",
+        "nanna codex configured unbound -",
+    ]
+
+
+def test_read_only_agents_without_store_creates_no_store_and_reports_zero_waiting(
+    bell: Bell,
+) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text("[agents.nanna]\nharness = 'codex'\n")
+    store_file = bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite"
+    assert not store_file.exists()
+
+    code, payload = bell.run("agents", "--read-only")
+
+    assert code == 0
+    assert not store_file.exists()
+    assert payload["agents"] == [
+        {"agent": "nanna", "harness": "codex", "configured": True, "binding": None, "waiting": 0}
+    ]
+
+
 def test_agents_list_configured_and_bound_names(
     bell: Bell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -107,13 +160,15 @@ def test_agents_list_configured_and_bound_names(
             "harness": "claude",
             "configured": True,
             "binding": {"state": "live", "session_id": ALPHA, "cause": "bind", "detail": None},
+            "waiting": 0,
         },
-        {"agent": "nanna", "harness": "codex", "configured": True, "binding": None},
+        {"agent": "nanna", "harness": "codex", "configured": True, "binding": None, "waiting": 0},
         {
             "agent": "scribe",
             "harness": "claude",
             "configured": False,
             "binding": {"state": "live", "session_id": ALPHA, "cause": "bind", "detail": None},
+            "waiting": 0,
         },
     ]
     check_golden("agents", payload)
@@ -176,7 +231,7 @@ def test_read_only_listings_show_a_refresh_without_persisting_or_kicking(
                     2,
                 )
         elif command == "agents":
-            assert output == "enki claude bound only live resumed\n"
+            assert output == "enki claude bound only live resumed 2 waiting\n"
         else:
             assert output.splitlines()[1].split() == ["resumed", "claude", "idle", "resumed"]
         assert snapshot_files(state) == before

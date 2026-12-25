@@ -14,7 +14,14 @@ from bellhop.models import Binding, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
 from bellhop.runtime import runtime_dir
-from bellhop.store import FILE_NAME, ListingView, open_store, pending_count, read_listing
+from bellhop.store import (
+    FILE_NAME,
+    ListingView,
+    open_store,
+    pending_count,
+    read_listing,
+    waiting_count,
+)
 from bellhop.store import bindings as stored_bindings
 from bellhop.targets import Target, refresh_bindings, resolve
 from bellhop.trace import Emit, quiet
@@ -85,6 +92,14 @@ class Context:
         if self._listing is not None:
             return self._listing.pending.get((kind, target), 0)
         return pending_count(self.conn, kind, target)
+
+    def waiting_count(self, agent: str, session_id: str | None) -> int:
+        if self._listing is not None:
+            total = self._listing.waiting.get(("agent", agent), 0)
+            if session_id is not None:
+                total += self._listing.waiting.get(("session", session_id), 0)
+            return total
+        return waiting_count(self.conn, agent, session_id)
 
     def fresh_session(self, session_id: str, budget: float) -> Session | None:
         binary = find_binary(self.env, configured_path=lambda: self.config.hooklinesinker_path)

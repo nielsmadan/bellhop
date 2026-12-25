@@ -143,3 +143,56 @@ def test_an_agent_name_is_at_most_64_characters(length: int, valid: bool) -> Non
         with pytest.raises(BellhopError) as caught:
             parse_config(Path("/c/config.toml"), text, Path("/h"))
         assert caught.value.code == "invalid_config"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('"paused: the provider is out until 14:00"', "paused: the provider is out until 14:00"),
+        (None, None),
+    ],
+)
+def test_agent_unavailable_is_optional_single_line_text(
+    raw: str | None, expected: str | None
+) -> None:
+    line = f"unavailable = {raw}\n" if raw is not None else ""
+    parsed = parse_config(
+        Path("/c/config.toml"),
+        f'[agents.enki]\nharness = "claude"\n{line}',
+        Path("/h"),
+    )
+    assert parsed.agents["enki"].unavailable == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '""',
+        '"   "',
+        '"line one\\nline two"',
+        '"line one\\rline two"',
+        '"line one\\u2028line two"',
+        '"tab\\there"',
+        '"esc\\u001bhere"',
+        '"del\\u007fhere"',
+        "123",
+    ],
+)
+def test_agent_unavailable_refuses_empty_line_breaks_and_controls(raw: str) -> None:
+    with pytest.raises(BellhopError) as caught:
+        parse_config(
+            Path("/c/config.toml"),
+            f'[agents.enki]\nharness = "claude"\nunavailable = {raw}\n',
+            Path("/h"),
+        )
+    assert caught.value.code == "invalid_config"
+
+
+def test_agent_with_both_command_and_unavailable_parses_without_blocking_config() -> None:
+    parsed = parse_config(
+        Path("/c/config.toml"),
+        '[agents.enki]\nharness = "claude"\ncommand = ["/bin/echo"]\nunavailable = "paused"\n',
+        Path("/h"),
+    )
+    assert parsed.agents["enki"].command == ("/bin/echo",)
+    assert parsed.agents["enki"].unavailable == "paused"

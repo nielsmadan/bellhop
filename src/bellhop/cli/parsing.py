@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument("--cwd", metavar="PATH", help="match an exact working directory")
     sessions.add_argument("--no-probe", action="store_true", help="skip route checks in JSON")
     _command(commands, "whoami", "show the session this command runs in")
-    agents = _command(commands, "agents", "list configured and bound agents")
+    agents = _command(commands, "agents", "list configured and bound agents and waiting counts")
     for listing in (agents, sessions):
         listing.add_argument(
             READ_ONLY,

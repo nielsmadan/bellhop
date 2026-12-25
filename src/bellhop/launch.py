@@ -199,9 +199,15 @@ def working_dir(agent: AgentConfig, env: Mapping[str, str]) -> Path:
     return agent.cwd or Path(env.get("HOME", "/"))
 
 
+def no_command_reason(agent: AgentConfig | None) -> str:
+    if agent is not None and agent.unavailable is not None:
+        return agent.unavailable
+    return "it has no command to start it with"
+
+
 def cannot_launch(agent: AgentConfig | None, env: Mapping[str, str]) -> str | None:
     if agent is None or not agent.command:
-        return "it has no command to start it with"
+        return no_command_reason(agent)
     cwd = working_dir(agent, env)
     if not cwd.is_dir():
         return f"its cwd {cwd} is not a directory"

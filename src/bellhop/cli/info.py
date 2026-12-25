@@ -107,25 +107,32 @@ class AgentRow:
     harness: Harness | None
     configured: bool
     binding: Binding | None
+    waiting: int = 0
 
 
-def agent_row(name: str, config: Config, current: Mapping[str, Binding]) -> AgentRow:
+def agent_row(name: str, config: Config, current: Mapping[str, Binding], ctx: Context) -> AgentRow:
     configured = config.agents.get(name)
     binding = current.get(name)
     harness = configured.harness if configured else binding.harness if binding else None
-    return AgentRow(name, harness, configured is not None, binding)
+    waiting = ctx.waiting_count(name, binding.session_id if binding else None)
+    return AgentRow(name, harness, configured is not None, binding, waiting)
 
 
 def agent_rows(ctx: Context) -> list[AgentRow]:
     current = {binding.agent: binding for binding in ctx.bindings}
-    return [agent_row(name, ctx.config, current) for name in agent_names(ctx.config, ctx.bindings)]
+    return [
+        agent_row(name, ctx.config, current, ctx) for name in agent_names(ctx.config, ctx.bindings)
+    ]
 
 
 def agent_line(row: AgentRow) -> str:
     state = row.binding.state if row.binding else "unbound"
     session = row.binding.session_id if row.binding else None
     configured = "configured" if row.configured else "bound only"
-    return escape_controls(f"{row.name} {row.harness} {configured} {state} {session or '-'}")
+    waiting = f" {row.waiting} waiting" if row.waiting else ""
+    return escape_controls(
+        f"{row.name} {row.harness} {configured} {state} {session or '-'}{waiting}"
+    )
 
 
 def agents(args: argparse.Namespace, ctx: Context) -> int:
@@ -133,7 +140,9 @@ def agents(args: argparse.Namespace, ctx: Context) -> int:
     rows = agent_rows(ctx)
     if args.json:
         objects = [
-            agent_object(r.name, r.harness, configured=r.configured, binding=r.binding)
+            agent_object(
+                r.name, r.harness, configured=r.configured, binding=r.binding, waiting=r.waiting
+            )
             for r in rows
         ]
         print_json(ok_payload(ctx.warnings, {"agents": objects}))
@@ -228,7 +237,10 @@ def bind(args: argparse.Namespace, ctx: Context) -> int:
         )
     ctx.forget_bindings()
     ctx.kick()
-    row = agent_object(name, session.harness, configured=configured is not None, binding=binding)
+    waiting = ctx.waiting_count(name, binding.session_id)
+    row = agent_object(
+        name, session.harness, configured=configured is not None, binding=binding, waiting=waiting
+    )
     if args.json:
         print_json(ok_payload(ctx.warnings, {"agent": row}))
         return 0
