@@ -1,16 +1,20 @@
+import errno
 import json
 import os
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from bellhop.errors import BellhopError
 from bellhop.models import Binding
 from bellhop.routes import RouteSetup, route_finder, session_sockets
-from bellhop.routes.antigravity import AntigravityRoute
-from bellhop.routes.claude import ClaudeRoute
-from bellhop.routes.codex import CodexRoute
-from bellhop.routes.endpoint import EndpointRoute
+from bellhop.routes.antigravity import AntigravityRoute, Lookups
+from bellhop.routes.claude import ClaudeRoute, ClaudeSocketRoute
+from bellhop.routes.codex import CodexRoute, Probes
+from bellhop.routes.endpoint import EndpointRoute, Pongs
 from bellhop.routes.fake import FakeRoute
 from bellhop.transcripts import PlainTranscripts, ReaderSetup, reader_finder
 from conftest import make_session
@@ -125,3 +129,163 @@ def test_a_runtime_dir_that_cannot_be_used_has_no_session_servers() -> None:
         raise BellhopError("runtime directory /x is not a directory", code="runtime_dir_unsafe")
 
     assert session_sockets(refuse) == ()
+
+
+@pytest.mark.parametrize("harness", ["claude", "pi"])
+@pytest.mark.parametrize("err", [errno.EPERM, errno.EACCES])
+def test_endpoint_route_records_refusal_only_for_own_socket_eperm_or_eacces(
+    short_tmp: Path, monkeypatch: pytest.MonkeyPatch, harness: str, err: int
+) -> None:
+    refused: list[str] = []
+    route = EndpointRoute(
+        harness, f"{harness}-route", lambda: short_tmp, Pongs(on_refusal=refused.append)
+    )
+    session = make_session("s1", harness=harness, pid=42)
+    sock = short_tmp / f"{harness}-42.sock"
+    sock.touch()
+
+    def deny(self: Any, address: Any) -> None:
+        raise PermissionError(err, os.strerror(err))
+
+    monkeypatch.setattr("socket.socket.connect", deny)
+    monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: path == sock)
+
+    assert route.reachable(session) is False
+    assert len(refused) == 1
+    assert str(sock) in refused[0]
+
+    refused.clear()
+    assert route.push(session, "hi", interrupt=False).outcome == "busy"
+    assert len(refused) == 1
+
+
+@pytest.mark.parametrize(
+    ("err", "own"),
+    [(errno.ENOENT, False), (errno.ECONNREFUSED, True), (errno.EACCES, False)],
+)
+def test_endpoint_route_ignores_gone_refused_conn_and_foreign_sockets(
+    short_tmp: Path, monkeypatch: pytest.MonkeyPatch, err: int, own: bool
+) -> None:
+    refused: list[str] = []
+    route = EndpointRoute("pi", "pi-extension", lambda: short_tmp, Pongs(on_refusal=refused.append))
+    session = make_session("s1", harness="pi", pid=42)
+    sock = short_tmp / "pi-42.sock"
+    sock.touch()
+
+    def fail_connect(self: Any, address: Any) -> None:
+        raise OSError(err, os.strerror(err))
+
+    monkeypatch.setattr("socket.socket.connect", fail_connect)
+    monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: own)
+
+    assert route.reachable(session) is False
+    assert route.push(session, "hi", interrupt=False).outcome == "busy"
+    assert refused == []
+
+
+def test_claude_socket_route_records_refusal_on_connect_and_ignores_other_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude_dir = tmp_path / ".claude"
+    sessions = claude_dir / "sessions"
+    sessions.mkdir(parents=True)
+    claude_dir.chmod(0o700)
+    sessions.chmod(0o700)
+    (claude_dir / "settings.json").write_text(json.dumps({"crossSessionInbound": "accept"}))
+    sock = tmp_path / "42.sock"
+    sock.touch()
+    sid = "11111111-1111-1111-1111-111111111111"
+    (sessions / "42.json").write_text(
+        json.dumps({"pid": 42, "sessionId": sid, "messagingSocketPath": str(sock)})
+    )
+    monkeypatch.setattr("bellhop.routes.claude.owned_socket", lambda path: path.resolve())
+    monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: True)
+
+    refused: list[str] = []
+    route = ClaudeSocketRoute(lambda _: claude_dir, on_refusal=refused.append)
+    session = make_session(sid, harness="claude", pid=42)
+
+    def fail_with(err: int) -> None:
+        def fail_connect(self: Any, address: Any) -> None:
+            raise OSError(err, os.strerror(err))
+
+        monkeypatch.setattr("socket.socket.connect", fail_connect)
+
+    fail_with(errno.ECONNREFUSED)
+    assert route.push(session, "hi", interrupt=False).outcome == "busy"
+    assert refused == []
+
+    fail_with(errno.EPERM)
+    assert route.push(session, "hi", interrupt=False).outcome == "busy"
+    assert len(refused) == 1
+    assert "Operation not permitted" in refused[0]
+
+
+def test_codex_route_records_refusal_only_for_own_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock = tmp_path / "codex.sock"
+    sock.touch()
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr("bellhop.codex_rpc.owned_socket", lambda path: path.resolve())
+
+    def deny(self: Any, address: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("socket.socket.connect", deny)
+
+    refused: list[str] = []
+    own_box = [True]
+    monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: own_box[0])
+    route = CodexRoute(sock, Probes(on_refusal=refused.append))
+    session = make_session("t1", harness="codex", pid=42)
+    assert route.reachable(session) is False
+    assert len(refused) == 1
+
+    # Foreign-owned socket is not a drainer refusal.
+    refused.clear()
+    own_box[0] = False
+    route2 = CodexRoute(sock, Probes(on_refusal=refused.append))
+    assert route2.reachable(session) is False
+    assert refused == []
+
+
+def test_antigravity_route_records_refusal_on_loopback_or_daemon_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon = tmp_path / "daemon"
+    daemon.mkdir()
+    (daemon / "cli_9999.json").write_text(
+        json.dumps({"pid": 42, "httpPort": 9999, "csrfToken": "tok"})
+    )
+    session = make_session("ag1", harness="antigravity", pid=42)
+
+    refused: list[str] = []
+    route = AntigravityRoute(daemon, Lookups(on_refusal=refused.append))
+
+    def fail_connect(self: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("http.client.HTTPConnection.connect", fail_connect)
+    assert route.reachable(session) is False
+    assert len(refused) == 1
+
+    # Connection refused (dead server) is not a drainer refusal.
+    refused.clear()
+
+    def conn_refused(self: Any) -> None:
+        raise ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
+
+    monkeypatch.setattr("http.client.HTTPConnection.connect", conn_refused)
+    route2 = AntigravityRoute(daemon, Lookups(on_refusal=refused.append))
+    assert route2.reachable(session) is False
+    assert refused == []
+
+    # Permission denied listing daemon dir is also a refusal.
+    def deny_scandir(path: Any) -> Any:
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+
+    monkeypatch.setattr("os.scandir", deny_scandir)
+    route3 = AntigravityRoute(daemon, Lookups(on_refusal=refused.append))
+    assert route3.reachable(session) is False
+    assert len(refused) == 1

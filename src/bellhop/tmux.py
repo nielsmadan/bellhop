@@ -8,13 +8,20 @@ from pathlib import Path
 
 from bellhop.allowlist import LOCALE_PREFIX
 from bellhop.codes import LAUNCH_FAILED
-from bellhop.errors import BellhopError
+from bellhop.errors import BellhopError, is_refusal_errno
 
 TMUX_SECONDS = 5.0
 WIDTH, HEIGHT = 200, 50
 NAME_TRIES = 9
 SYSTEM_TMUX = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
 NO_SERVER = ("no server running", "(No such file or directory)")
+GONE_PANE = (
+    "can't find pane",
+    "can't find session",
+    "session not found",
+    "no current target",
+    *NO_SERVER,
+)
 CLIENT_ENV = frozenset(
     {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR", "TERM", "TMUX_TMPDIR"}
 )
@@ -22,6 +29,10 @@ LOCATION = "#{pane_id} #{socket_path}"
 
 
 class TmuxTimeout(BellhopError):
+    pass
+
+
+class TmuxRefused(BellhopError):
     pass
 
 
@@ -109,6 +120,8 @@ class Tmux:
                 f"tmux {args[0]} gave no answer within {TMUX_SECONDS:g}s", code=LAUNCH_FAILED
             ) from error
         except (OSError, ValueError, subprocess.SubprocessError) as error:
+            if is_refusal_errno(error):
+                raise TmuxRefused(f"tmux did not run: {error}", code=LAUNCH_FAILED) from error
             raise BellhopError(f"tmux did not run: {error}", code=LAUNCH_FAILED) from error
 
     def run(self, *args: str) -> str:
@@ -169,7 +182,12 @@ class Tmux:
 
     def capture(self, pane: str) -> str | None:
         done = self._run("capture-pane", "-p", "-J", "-t", pane)
-        return done.stdout if done.returncode == 0 else None
+        if done.returncode == 0:
+            return done.stdout
+        if any(sign in done.stderr for sign in GONE_PANE):
+            return None
+        message = done.stderr.strip() or f"exit {done.returncode}"
+        raise TmuxRefused(f"tmux capture-pane failed: {message}", code=LAUNCH_FAILED)
 
     def attach_hint(self, name: str) -> str:
         return shlex.join(["tmux", *self.server(), "attach", "-t", f"={name}"])

@@ -277,6 +277,9 @@ def _drainer_health(ctx: Context) -> list[Check]:
     status = read_status(ctx.env)
     running = status is not None and lock_owner(ctx.env) == status.pid
     if not running or status is None or not drainer_running(ctx.env):
+        if status is not None and status.refused is not None:
+            detail = f"drainer {status.pid} left because it was refused: {status.refused}"
+            return [Check("drainer", False, detail)]
         return []
     if status.hls_ok is False:
         detail = (

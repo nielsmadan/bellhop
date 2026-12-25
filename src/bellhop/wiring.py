@@ -14,8 +14,10 @@ from bellhop.routes import Route, RouteFinder, RouteSetup, endpoint_routes, rout
 from bellhop.routes.antigravity import APP_DIR as ANTIGRAVITY_APP_DIR
 from bellhop.routes.antigravity import BRAIN as ANTIGRAVITY_BRAIN
 from bellhop.routes.antigravity import DAEMON as ANTIGRAVITY_DAEMON
+from bellhop.routes.antigravity import Lookups
 from bellhop.routes.claude import CONFIG_DIR_ENV as CLAUDE_DIR_ENV
 from bellhop.routes.claude import DEFAULT_CONFIG_DIR as CLAUDE_DEFAULT_DIR
+from bellhop.routes.codex import Probes
 from bellhop.routes.endpoint import EndpointRoute, Pongs
 from bellhop.runtime import resolve_runtime_dir
 from bellhop.trace import Emit, quiet
@@ -243,10 +245,11 @@ def wire(
     emit: Emit = quiet,
     *,
     read_only: bool = False,
+    on_refusal: Callable[[str], None] | None = None,
 ) -> Wiring:
     runtime = cache(lambda: resolve_runtime_dir(env, config(), create=not read_only))
     fake = fake_routes(env)
-    pongs = Pongs()
+    pongs = Pongs(on_refusal=on_refusal)
     endpoints = endpoint_routes(runtime, pongs)
     routes = route_finder(
         RouteSetup(
@@ -254,6 +257,7 @@ def wire(
             fake_routes=Path(fake) if fake else None,
             pongs=pongs,
             endpoints=endpoints,
+            codex_probes=Probes(on_refusal=on_refusal),
             codex_home=lambda session, binding: codex_home(
                 homes_env(env, config, session, binding)
             ),
@@ -261,6 +265,8 @@ def wire(
                 homes_env(env, config, session, binding)
             ),
             antigravity_daemon_dir=lambda session: antigravity_daemon_dir(env, session),
+            antigravity_lookups=Lookups(on_refusal=on_refusal),
+            on_refusal=on_refusal,
         )
     )
     reported = endpoint_transcript(endpoints)

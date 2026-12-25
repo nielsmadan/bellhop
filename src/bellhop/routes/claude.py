@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Literal, Protocol
 
 from bellhop.codex_rpc import owned_socket, private_directory
-from bellhop.errors import BellhopError
+from bellhop.errors import BellhopError, is_own_socket_refusal, is_refusal_errno
 from bellhop.models import PushResult, Session
 from bellhop.routes.unix import remaining
+from bellhop.text import reason
 
 type Priority = Literal["later", "next"]
 
@@ -39,7 +40,13 @@ def frame(token: str | None, text: str, priority: Priority, message_id: str) -> 
 
 
 def send_frame(
-    path: Path, text: str, priority: Priority, seconds: float, *, token: str | None
+    path: Path,
+    text: str,
+    priority: Priority,
+    seconds: float,
+    *,
+    token: str | None,
+    on_refusal: Callable[[str], None] | None = None,
 ) -> str | None:
     payload = frame(token, text, priority, str(uuid.uuid4()))
     deadline = time.monotonic() + seconds
@@ -52,25 +59,35 @@ def send_frame(
             with contextlib.suppress(OSError):
                 peer.shutdown(socket.SHUT_WR)
     except OSError as error:
+        if on_refusal is not None and is_own_socket_refusal(path, error):
+            on_refusal(f"{SOCKET_ROUTE}: {path}: {reason(error)}")
         return f"claude's messaging socket: {error.strerror or error}"
     return None
 
 
-def read_object(path: Path) -> Mapping[str, object] | None:
+def read_object(
+    path: Path, *, on_refusal: Callable[[str], None] | None = None
+) -> Mapping[str, object] | None:
     try:
         value = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except OSError as error:
+        if on_refusal is not None and is_refusal_errno(error):
+            on_refusal(f"{SOCKET_ROUTE}: {path}: {reason(error)}")
+        return None
+    except ValueError:
         return None
     return value if isinstance(value, dict) else None
 
 
-def accepts_inbound(claude_dir: Path) -> bool:
-    settings = read_object(claude_dir / "settings.json")
+def accepts_inbound(claude_dir: Path, *, on_refusal: Callable[[str], None] | None = None) -> bool:
+    settings = read_object(claude_dir / "settings.json", on_refusal=on_refusal)
     return settings is not None and settings.get(INBOUND_SETTING) == INBOUND_ACCEPT
 
 
-def registered(claude_dir: Path, pid: int) -> Mapping[str, object] | None:
-    entry = read_object(claude_dir / "sessions" / f"{pid}.json")
+def registered(
+    claude_dir: Path, pid: int, *, on_refusal: Callable[[str], None] | None = None
+) -> Mapping[str, object] | None:
+    entry = read_object(claude_dir / "sessions" / f"{pid}.json", on_refusal=on_refusal)
     return entry if entry is not None and entry.get("pid") == pid else None
 
 
@@ -89,12 +106,14 @@ def peer_token(claude_dir: Path, pid: int) -> str | None:
     return token if isinstance(token, str) and token else None
 
 
-def shared(directory: Path) -> str | None:
+def shared(directory: Path, *, on_refusal: Callable[[str], None] | None = None) -> str | None:
     try:
         private_directory(directory)
     except FileNotFoundError:
         return None
     except OSError as error:
+        if on_refusal is not None and is_refusal_errno(error):
+            on_refusal(f"{SOCKET_ROUTE}: {directory}: {reason(error)}")
         return str(error.strerror or error)
     return None
 
@@ -116,17 +135,18 @@ class Peer:
 @dataclass(frozen=True)
 class ClaudeSocketRoute:
     claude_dir: Callable[[Session], Path | None]
+    on_refusal: Callable[[str], None] | None = field(default=None, compare=False)
     name: str = field(default=SOCKET_ROUTE, init=False)
     can_interrupt: bool = field(default=True, init=False)
     queues_until_idle: bool = field(default=True, init=False)
 
     def accepting(self, session: Session) -> bool:
         directory = self.claude_dir(session)
-        return directory is not None and accepts_inbound(directory)
+        return directory is not None and accepts_inbound(directory, on_refusal=self.on_refusal)
 
     def refusal(self, session: Session) -> str | None:
         directory = self.claude_dir(session)
-        if directory is None or accepts_inbound(directory):
+        if directory is None or accepts_inbound(directory, on_refusal=self.on_refusal):
             return None
         return f"{directory / 'settings.json'} does not accept peer messages"
 
@@ -135,13 +155,15 @@ class ClaudeSocketRoute:
         if directory is None or session.pid is None:
             return "no claude config directory or pid is known for this session"
         sessions = directory / "sessions"
-        unsafe = shared(directory) or shared(sessions)
+        unsafe = shared(directory, on_refusal=self.on_refusal) or shared(
+            sessions, on_refusal=self.on_refusal
+        )
         if unsafe is not None:
             return unsafe
         refusal = self.refusal(session)
         if refusal is not None:
             return refusal
-        entry = registered(directory, session.pid)
+        entry = registered(directory, session.pid, on_refusal=self.on_refusal)
         if entry is None:
             return f"claude lists no session for pid {session.pid} in {sessions}"
         return Registered(directory, session.pid, entry)
@@ -163,6 +185,8 @@ class ClaudeSocketRoute:
         except FileNotFoundError:
             return f"claude's messaging socket {path} is gone"
         except OSError as error:
+            if self.on_refusal is not None and is_own_socket_refusal(Path(path), error):
+                self.on_refusal(f"{SOCKET_ROUTE}: {path}: {reason(error)}")
             return f"claude's messaging socket cannot be used: {error.strerror or error}"
 
     def reachable(self, session: Session) -> bool:
@@ -186,7 +210,9 @@ class ClaudeSocketRoute:
             return PushResult("busy", found)
         token = peer_token(found.claude_dir, found.pid)
         priority: Priority = "next" if interrupt else "later"
-        failure = send_frame(found.socket, text, priority, WRITE_SECONDS, token=token)
+        failure = send_frame(
+            found.socket, text, priority, WRITE_SECONDS, token=token, on_refusal=self.on_refusal
+        )
         return PushResult("busy", failure) if failure else PushResult("accepted", priority)
 
 

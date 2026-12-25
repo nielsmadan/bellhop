@@ -16,7 +16,7 @@ OFF = "off"
 FILE_LIMIT = 4 << 20
 TEXT_LIMIT = 300
 READ_LIMIT = FILE_LIMIT * 2
-FAILURE_EVENTS = frozenset({"fail", "failed", "error"})
+FAILURE_EVENTS = frozenset({"fail", "failed", "error", "refused"})
 FAILED_PUSHES = frozenset({"rejected", "unknown", "raised"})
 
 

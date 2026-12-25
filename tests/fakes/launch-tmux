@@ -45,6 +45,7 @@ case "$command" in
         [ -e "$dir/sessions/$target" ] || exit 1
         printf '%s %s\n' "$(cat "$dir/sessions/$target")" "$dir/socket" ;;
     capture-pane)
-        [ -e "$dir/pane-gone" ] && exit 1
+        if [ -e "$dir/refused" ]; then echo "error connecting to $dir/socket (Operation not permitted)" >&2; exit 1; fi
+        if [ -e "$dir/pane-gone" ]; then echo "can't find pane: $target" >&2; exit 1; fi
         cat "$dir/pane.txt" 2>/dev/null ;;
 esac

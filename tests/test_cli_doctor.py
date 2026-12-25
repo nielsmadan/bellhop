@@ -615,3 +615,30 @@ def test_doctor_fails_only_for_an_antigravity_server_that_does_not_answer(
             ),
         ),
     )
+
+
+def test_doctor_reports_when_a_drainer_left_because_it_was_refused(
+    capsys: pytest.CaptureFixture[str], runtime: Path
+) -> None:
+    path = status_path(os.environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_status(
+        path,
+        DrainStatus(
+            4242,
+            "2026-11-14T09:00:00Z",
+            None,
+            refused="claude-socket: /tmp/42.sock: Operation not permitted",
+        ),
+    )
+
+    code = main(["doctor", "--json"])
+    found = checks(json.loads(capsys.readouterr().out))["drainer"]
+
+    assert (code, found) == (
+        1,
+        (
+            False,
+            "drainer 4242 left because it was refused: claude-socket: /tmp/42.sock: Operation not permitted",
+        ),
+    )

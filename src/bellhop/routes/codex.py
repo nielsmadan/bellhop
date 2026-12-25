@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bellhop.codex_rpc import Client, RpcError, Turn, Unwritten, connect
+from bellhop.errors import is_own_socket_refusal
 from bellhop.models import PushResult, Session
 from bellhop.text import reason
 
@@ -39,6 +40,7 @@ def read_turn(client: Client, thread: str) -> Turn | None:
 class Probes:
     clock: Callable[[], float] = time.monotonic
     sockets: dict[Path, Probe] = field(default_factory=dict)
+    on_refusal: Callable[[str], None] | None = field(default=None, compare=False)
 
     def fresh(self, socket: Path) -> Probe | None:
         now = self.clock()
@@ -52,7 +54,9 @@ class Probes:
             with connect(socket, PROBE_SECONDS) as client:
                 names = known.names if known is not None else frozenset(client.loaded())
                 turn = read_turn(client, thread) if names and thread in names else None
-        except FAILURES:
+        except FAILURES as error:
+            if self.on_refusal is not None and is_own_socket_refusal(socket, error):
+                self.on_refusal(f"{NAME}: {socket}: {reason(error)}")
             failed = Probe(self.clock(), None)
             self.sockets[socket] = failed
             return failed
@@ -136,6 +140,8 @@ class CodexRoute:
         try:
             client = connect(target, PUSH_SECONDS)
         except FAILURES as error:
+            if self.probes.on_refusal is not None and is_own_socket_refusal(target, error):
+                self.probes.on_refusal(f"{NAME}: {target}: {reason(error)}")
             return PushResult("busy", f"app server not reachable: {reason(error)}")
         with client:
             return start(client, session.session_id, text, interrupt=interrupt)

@@ -15,6 +15,7 @@ from bellhop.antigravity_rpc import (
     send,
     servers,
 )
+from bellhop.errors import is_refusal_errno
 from bellhop.models import PushOutcome, PushResult, Session
 from bellhop.text import reason
 
@@ -63,12 +64,25 @@ def push_failure(error: OSError | StatusError | ValueError) -> PushResult:
             return PushResult("unknown", f"the reply could not be read: {error}")
 
 
-def probe(daemon_dir: Path, pid: int, conversation: str) -> Lookup:
+def refusal_error(error: BaseException) -> bool:
+    cause = error.__cause__
+    return is_refusal_errno(error) or (cause is not None and is_refusal_errno(cause))
+
+
+def probe(
+    daemon_dir: Path,
+    pid: int,
+    conversation: str,
+    *,
+    on_refusal: Callable[[str], None] | None = None,
+) -> Lookup:
     try:
         listed = servers(daemon_dir)
     except FileNotFoundError:
         listed = []
     except OSError as error:
+        if on_refusal is not None and is_refusal_errno(error):
+            on_refusal(f"{NAME}: {daemon_dir}: {reason(error)}")
         return Lookup(
             "broken", f"cannot list {daemon_dir}: {reason(error)}; bellhop needs to read it"
         )
@@ -81,6 +95,8 @@ def probe(daemon_dir: Path, pid: int, conversation: str) -> Lookup:
     except StatusError as error:
         return Lookup("broken", f"{at} refused: {error}", server)
     except FAILURES as error:
+        if on_refusal is not None and refusal_error(error):
+            on_refusal(f"{NAME}: {server.address}: {reason(error)}")
         return Lookup("broken", f"{at} did not answer: {reason(error)}", server)
     return Lookup("answers", f"{at} answers for this session", server)
 
@@ -89,13 +105,14 @@ def probe(daemon_dir: Path, pid: int, conversation: str) -> Lookup:
 class Lookups:
     clock: Callable[[], float] = time.monotonic
     found: dict[tuple[Path, int, str], tuple[float, Lookup]] = field(default_factory=dict)
+    on_refusal: Callable[[str], None] | None = field(default=None, compare=False)
 
     def look(self, daemon_dir: Path, pid: int, conversation: str) -> Lookup:
         now = self.clock()
         self.found = {key: hit for key, hit in self.found.items() if now - hit[0] < MEMO_SECONDS}
         key = (daemon_dir, pid, conversation)
         if key not in self.found:
-            found = probe(daemon_dir, pid, conversation)
+            found = probe(daemon_dir, pid, conversation, on_refusal=self.on_refusal)
             self.found[key] = (self.clock(), found)
         return self.found[key][1]
 
@@ -135,5 +152,7 @@ class AntigravityRoute:
         try:
             send(found.server, session.session_id, text, strategy=strategy, timeout=PUSH_SECONDS)
         except FAILURES as error:
+            if self.lookups.on_refusal is not None and refusal_error(error):
+                self.lookups.on_refusal(f"{NAME}: {found.server.address}: {reason(error)}")
             return push_failure(error)
         return PushResult("accepted", f"SendUserCascadeMessage {strategy}")

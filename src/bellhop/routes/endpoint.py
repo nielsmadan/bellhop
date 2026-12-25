@@ -37,12 +37,13 @@ def replaced_by(pong: Pong | None, session: Session) -> bool:
 class Pongs:
     clock: Callable[[], float] = time.monotonic
     asked: dict[Path, tuple[float, Pong | None]] = field(default_factory=dict)
+    on_refusal: Callable[[str], None] | None = field(default=None, compare=False)
 
     def ask(self, path: Path) -> Pong | None:
         now = self.clock()
         fresh = {p: seen for p, seen in self.asked.items() if now - seen[0] < PONG_SECONDS}
         if path not in fresh:
-            fresh[path] = (now, ping(path, timeout=PING_SECONDS))
+            fresh[path] = (now, ping(path, timeout=PING_SECONDS, on_refusal=self.on_refusal))
         self.asked = fresh
         return fresh[path][1]
 
@@ -110,4 +111,4 @@ class EndpointRoute:
                 "busy", f"hooklinesinker reports no pid for this {self.harness} session"
             )
         header = deliver_header("interrupt" if interrupt else "boundary", session.session_id, text)
-        return exchange(path, header, text)
+        return exchange(path, header, text, on_refusal=self.pongs.on_refusal)

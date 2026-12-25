@@ -31,7 +31,15 @@ from bellhop.store import (
     launch_message,
     open_start,
 )
-from bellhop.tmux import Place, Tmux, TmuxTimeout, target_place, tmux_executable, tmux_target
+from bellhop.tmux import (
+    Place,
+    Tmux,
+    TmuxRefused,
+    TmuxTimeout,
+    target_place,
+    tmux_executable,
+    tmux_target,
+)
 
 STARTUP = timedelta(seconds=90)
 STALE_START = STARTUP + timedelta(seconds=30)
@@ -383,7 +391,10 @@ def reachable(routes: RouteFinder, session: Session, binding: Binding) -> bool:
 
 
 def start_checker(
-    conn: sqlite3.Connection, routes: RouteFinder, tmux: Callable[[str], Tmux | None]
+    conn: sqlite3.Connection,
+    routes: RouteFinder,
+    tmux: Callable[[str], Tmux | None],
+    on_refusal: Callable[[str], None] | None = None,
 ) -> StartCheck:
     def check(binding: Binding, sessions: Sequence[Session], now: datetime) -> Progress:
         place = target_place(binding.tmux_target)
@@ -399,6 +410,10 @@ def start_checker(
         hint = server.attach_hint(place.name)
         try:
             captured = server.capture(place.pane)
+        except TmuxRefused as error:
+            if on_refusal is not None:
+                on_refusal(f"tmux: {error}")
+            return Progress("waiting", f"tmux did not answer: {error}", binding)
         except BellhopError as error:
             return stalled(binding, f"tmux did not answer: {error}", hint, now)
         thread = None
