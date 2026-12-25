@@ -2396,6 +2396,7 @@ def test_a_drainer_that_cannot_run_hooklinesinker_leaves_after_consecutive_failu
 
     lock_file = tmp_path / "drain.lock"
     lock1 = DrainLock(lock_file)
+    probe = DrainLock(lock_file)
     try:
         assert lock1.try_acquire()
         deps1 = replace(
@@ -2404,8 +2405,10 @@ def test_a_drainer_that_cannot_run_hooklinesinker_leaves_after_consecutive_failu
             trace=record_trace,
         )
         assert run(deps1, lock1) == 0
-        assert lock1.try_acquire()
+        assert probe.try_acquire()
+        probe.release()
     finally:
+        probe.close()
         lock1.close()
 
     assert calls == 10

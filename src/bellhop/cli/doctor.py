@@ -290,7 +290,8 @@ def _drainer_health(ctx: Context, *, waiting: bool = False) -> list[Check]:
     if status.hls_ok is False:
         detail = (
             f"drainer {status.pid} cannot run hooklinesinker ({status.hooklinesinker or 'not found'}"
-            f"): {status.last_error}; stop it; the next bellhop command starts a fresh one"
+            f"): {status.last_error}; repair hooklinesinker; it leaves by itself after 10 "
+            "consecutive failures"
         )
         return [Check("drainer", False, detail)]
     build = drainer_build(status, build_of())
