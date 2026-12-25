@@ -99,7 +99,7 @@ bellhop inbox --peek   # shows them and leaves them
 
 A message is pushed at most once: bellhop never repeats a push whose outcome it does not know.
 
-An Antigravity confirmation is for one logical message, not each retry, the foreground conversation, an answer, or turn completion. If the reported process generation, transcript path, or captured prefix cannot be verified, the message stays `sent`. An unavailable checkpoint (including a partial last line or a transcript over 8 MiB), or a suffix larger than 8 MiB, cannot establish confirmation. Bellhop does not resubmit to obtain a receipt.
+An Antigravity confirmation is for one logical message, not each retry, the foreground conversation, an answer, or turn completion. If the reported process generation, transcript path, or captured prefix cannot be verified, the message stays `sent`. An unavailable checkpoint (including a partial last line or a transcript over 64 MiB), or a suffix larger than 64 MiB, cannot establish confirmation. Bellhop does not resubmit to obtain a receipt.
 
 When sharing a schema-3 store, older Bellhop writers can deliver but cannot establish a native
 Antigravity receipt. An older writer taking a retry clears any earlier evidence for that message.
