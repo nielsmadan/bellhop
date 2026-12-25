@@ -655,9 +655,20 @@ def record_outcome(
             )
             if _has_receipts(conn):
                 conn.execute(
+                    """DELETE FROM antigravity_receipts
+                    WHERE seq = (
+                        SELECT seq FROM messages
+                        WHERE id = ? AND state = 'pending' AND target_kind = 'agent'
+                    )""",
+                    (message_id,),
+                )
+                conn.execute(
                     """UPDATE antigravity_receipts SET root_path = NULL, root_offset = NULL,
                     transcript_prefix = NULL, envelope_waiting = NULL
-                    WHERE seq = (SELECT seq FROM messages WHERE id = ? AND state = 'pending')""",
+                    WHERE seq = (
+                        SELECT seq FROM messages
+                        WHERE id = ? AND state = 'pending' AND target_kind = 'session'
+                    )""",
                     (message_id,),
                 )
         else:
