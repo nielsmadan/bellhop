@@ -53,6 +53,8 @@ class Context:
     _table_read: bool = False
     _wiring: Wiring | None = None
     _kicked: bool = False
+    _refusal_sink: list[str] | None = None
+    _refusals: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -149,15 +151,34 @@ class Context:
             self._table_read = True
         return self._table
 
+    def _record_refusal(self, detail: str) -> None:
+        if self._refusal_sink is not None:
+            self._refusal_sink.append(detail)
+
     def reachable(self, route: Route, session: Session, *, strict: bool = False) -> bool:
+        refusals: list[str] = []
+        self._refusal_sink = refusals
         try:
-            return route.reachable(session)
+            found = route.reachable(session)
         except BellhopError as error:
             if strict:
                 raise
             warning = f"cannot reach {session.harness} sessions: {error}"
             self.warnings += [] if warning in self.warnings else [warning]
             return False
+        finally:
+            self._refusal_sink = None
+        if found:
+            self._refusals.pop(session.session_id, None)
+        elif refusals:
+            self._refusals[session.session_id] = refusals[0]
+        return found
+
+    def probe(
+        self, route: Route, session: Session, *, strict: bool = False
+    ) -> tuple[bool, str | None]:
+        found = self.reachable(route, session, strict=strict)
+        return found, (None if found else self._refusals.get(session.session_id))
 
     def obstacle(self, route: Route | None, session: Session) -> str:
         if route is None:
@@ -170,7 +191,13 @@ class Context:
     @property
     def wiring(self) -> Wiring:
         if self._wiring is None:
-            self._wiring = wire(self.env, lambda: self.config, self.trace, read_only=self.read_only)
+            self._wiring = wire(
+                self.env,
+                lambda: self.config,
+                self.trace,
+                read_only=self.read_only,
+                on_refusal=self._record_refusal,
+            )
         return self._wiring
 
     @property

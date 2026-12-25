@@ -102,11 +102,14 @@ Start the fleet's tmux server yourself, outside any sandbox
 loaded thread, whose tools then run with the app server's permissions, and answering its approval
 requests. bellhop never answers one; any other client can.
 
-**Without it:** a `send` from inside the sandbox cannot reach a Codex session and answers
-`no_route` (or stores a `hold` with `--or-hold`); a drainer running outside the sandbox still
-delivers waiting messages. A sandboxed `bellhop codex` cannot open its socket either: it says so
-and starts plain `codex`, which nothing can reach. `~/.codex/app-server-control` matters only for
-plain `codex` sessions on the shared daemon.
+**Without it:** a `send` from inside the sandbox whose probe is refused (`EPERM` or `EACCES`)
+stores the message `pending` with the requested urgency and no `degraded_from` (with or without
+`--or-hold`), exits 0 with a warning naming the refused socket, and waits until a `bellhop` command
+outside the sandbox runs. Because bellhop checks every Codex app-server socket, a refusal on
+another session's socket is ignored when the recipient answers, and leaves the message `pending`
+when no server answers for it. A sandboxed `bellhop codex` cannot open its socket either: it says
+so and starts plain `codex`, which nothing can reach. `~/.codex/app-server-control` matters only
+for plain `codex` sessions on the shared daemon.
 
 ## The Antigravity daemon directory: reaching agy sessions
 
@@ -118,8 +121,12 @@ plain `codex` sessions on the shared daemon.
 **What it allows:** ConnectRPC calls to every interactive agy session of yours: reading its
 conversation and adding messages to it, which agy then acts on with its own permissions.
 
-**Without it:** an Antigravity session is listed but unreachable, and `reason` names the directory
-bellhop could not list; a drainer running outside the sandbox still delivers waiting messages.
+**Without it:** `sessions` still lists the Antigravity session as unreachable with `reason` naming
+the directory or server bellhop could not reach; a `send` from inside the sandbox whose probe is
+refused (`EPERM` or `EACCES` on the daemon directory or loopback connection) stores the message
+`pending` with the requested urgency and no `degraded_from` (with or without `--or-hold`), exits 0
+with a warning naming the refused path or address, and waits until a `bellhop` command outside the
+sandbox runs.
 
 ## Transcripts: confirming delivery
 

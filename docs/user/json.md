@@ -23,7 +23,7 @@ given `--confirm`: this is routine for a wake, and the message is confirmed late
 `cannot launch '<agent>': <cause>; the message waits`. A `send` without `--wake` to a configured
 agent that is not running warns `'<agent>' is not running; the message waits (use --wake to start
 it)`. A `now` to a live session that is stored `pending` without a `degraded_from` warns `the now message waits:
-<why>` (the route's answer, or `behind an older now message to the same session`). A `--key` (of `send`, or of `launch` with its `--prompt`) that
+<why>` (the route's answer, or `behind an older now message to the same session`). A `send` (or `launch --prompt` to a live agent) whose route probe is refused by the caller's sandbox stores the message `pending` with its requested urgency (with or without `--or-hold`) and warns `sandbox refused the route (<detail>); the message waits for a drainer outside it`; the message waits until a `bellhop` command outside the sandbox runs. A `--key` (of `send`, or of `launch` with its `--prompt`) that
 is already stored for another target or text returns the stored message and warns `key '<key>' is
 already stored for <id> with another target or text`. `status` warns `cannot recheck transcripts:
 <reason>` when it cannot read the live sessions, and then reports the stored states.
@@ -75,7 +75,7 @@ States:
 
 | `state` | Meaning |
 |---|---|
-| `pending` | stored, not pushed yet: a `hold`, a message waiting for the session to be idle, an `idle` behind an older pending message to the same session or a `now` behind an older pending `now` (under either its session id or its agent name), one to an agent with no live session, one the route answered `busy`, or the first message of a start (route `launch`) until the agent is ready |
+| `pending` | stored, not pushed yet: a `hold`, a message waiting for the session to be idle, an `idle` behind an older pending message to the same session or a `now` behind an older pending `now` (under either its session id or its agent name), one to an agent with no live session, one the route answered `busy`, one whose route probe was refused by the caller's sandbox (waiting until a `bellhop` command outside the sandbox runs), or the first message of a start (route `launch`) until the agent is ready |
 | `sending` | claimed for a push that is in flight; it goes back to `pending` when the route answers `busy` |
 | `sent` | the route accepted it, or the outcome is unknown (`detail` says which); never pushed again |
 | `confirmed` | the envelope prefix `[bellhop <id> from` appeared in the receiver's transcript after the push. bellhop keeps looking for a `sent` message for 10 minutes after it was sent, longer while its session is working (until 10 minutes after the session was last seen working), and never past 24 hours; `bellhop status` also looks again each time it is asked |
@@ -116,7 +116,7 @@ Nothing is stored when one of these is returned (except `interrupted` and `inter
 | `target_not_found` | 3 | no agent or live session matches (`candidates` holds close names), or no live session has the exact id with `send --session-only` (`candidates` is empty) |
 | `target_ambiguous` | 3 | an id prefix or a title matches more than one live session; `candidates` lists them |
 | `caller_unknown` | 3 | `whoami`, `inbox` or `bind` cannot place the caller in exactly one live session |
-| `no_route` | 4 | the target is live but has no usable route (and no `--or-hold`); the message ends with the reason |
+| `no_route` | 4 | the target is live but has no usable route (and no `--or-hold`); the message ends with the reason (a route probe refused by the caller's sandbox is stored `pending` with a warning instead) |
 | `hls_unavailable` | 5 | hooklinesinker is missing, gave no answer within 5 s (a first attempt of up to 4 s and a retry in the rest), failed (the message quotes the first line of its output, at most 200 characters), or speaks another protocol |
 | `invalid_environment` | 1 | a relative `XDG_*` or `BELLHOP_RUNTIME_DIR` value |
 | `runtime_dir_unsafe` | 1 | the runtime directory is not a directory owned by the caller with mode 0700 (`send` to a Pi session or to a Claude session that is not reachable over `claude-socket`, and `doctor`; `sessions`, and `send --or-hold`, report it as a warning and carry on with `reachable: false` or a stored `hold`; a `hold` never checks it), or a socket path is too long; `launch` of a Codex agent when the runtime directory is unusable (nothing stored, nothing started) |

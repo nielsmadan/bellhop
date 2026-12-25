@@ -1,4 +1,6 @@
+import errno
 import fcntl
+import json
 import os
 import sqlite3
 import sys
@@ -973,3 +975,34 @@ def test_send_wake_restarts_an_antigravity_agent_after_its_process_ended(
     ki = next(row for row in listed["agents"] if row["agent"] == "ki")
     assert ki["binding"]["state"] == "starting"
     assert fake_tmux.commands().count("new-session") == 1
+
+
+def test_launch_prompt_to_live_antigravity_agent_keeps_pending_when_sandbox_refuses_route(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (agents.tmp / "config-home" / "bellhop" / "config.toml").write_text(
+        '[agents.ki]\nharness = "antigravity"\ncommand = ["/bin/agy"]\n'
+    )
+    ag_sid = "11111111-1111-1111-1111-111111111111"
+    agents.sessions(agents.record("antigravity", ag_sid, "ki", pid=8181))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", ag_sid)
+    assert agents.run("bind", "ki")[0] == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.delenv("BELLHOP_FAKE_ROUTES", raising=False)
+
+    def deny_scandir(path: object) -> object:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("os.scandir", deny_scandir)
+
+    code = main(["launch", "ki", "--prompt", "hello", "--json"])
+    payload = json.loads(agents.capsys.readouterr().out)
+    message = payload_message(payload)
+    assert (code, message["state"], message["urgency"], message["degraded_from"]) == (
+        0,
+        "pending",
+        "idle",
+        None,
+    )
+    assert len(payload["warnings"]) == 1
+    assert "sandbox refused the route" in payload["warnings"][0]

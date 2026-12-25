@@ -1,6 +1,8 @@
 import contextlib
+import errno
 import io
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -16,8 +18,15 @@ import pytest
 
 from bellhop.cli import main
 from bellhop.cli.context import Context
-from bellhop.errors import HlsUnavailable
+from bellhop.cli.messages import choose
+from bellhop.config import load_config
+from bellhop.drain import Deps, State, tick
+from bellhop.errors import BellhopError, HlsUnavailable
+from bellhop.hls import list_sessions
 from bellhop.models import Binding, PushResult, Session
+from bellhop.paths import state_dir
+from bellhop.routes.antigravity import APP_DIR as AGY_APP_DIR
+from bellhop.routes.antigravity import DAEMON as AGY_DAEMON
 from bellhop.routes.endpoint import PING_SECONDS
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
@@ -26,15 +35,18 @@ from bellhop.store import (
     begin_start,
     claim,
     connect,
+    get_message,
     insert_message,
     save_binding_unless,
 )
+from bellhop.wiring import wire
 from conftest import (
     ALPHA,
     ANTIGRAVITY_GENERATION,
     ANTIGRAVITY_SESSION,
     BELL_PIDS,
     BETA,
+    CLAUDE_SESSION,
     DUP1,
     NOW,
     Bell,
@@ -46,6 +58,8 @@ from conftest import (
     pong_line,
     pong_server,
 )
+from fake_antigravity_server import TOKEN as AGY_TOKEN
+from fake_antigravity_server import FakeAntigravity, antigravity_server, publish
 from fake_app_server import app_server
 
 SEND_BUDGET = 9.5
@@ -1110,3 +1124,354 @@ def test_antigravity_send_confirm_to_an_agent_confirms_and_includes_process_gene
         "pid": ANTIGRAVITY_GENERATION.pid,
         "started_at": ANTIGRAVITY_GENERATION.started_at,
     }
+
+
+def _agy_record(sid: str = ANTIGRAVITY_SESSION, pid: int = 4242) -> dict[str, object]:
+    return FakeHls.record(
+        "antigravity",
+        sid,
+        phase="idle",
+        process={"pid": pid, "startedAt": ANTIGRAVITY_GENERATION.started_at},
+    )
+
+
+@pytest.mark.parametrize("or_hold", [False, True], ids=["plain", "or-hold"])
+@pytest.mark.parametrize("refusal_kind", ["folder", "tcp"])
+def test_antigravity_sandbox_refusal_keeps_urgency_and_drainer_delivers_once(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    or_hold: bool,
+    refusal_kind: str,
+) -> None:
+    sid = ANTIGRAVITY_SESSION
+    pid = 4242
+    fake_hls.respond([_agy_record(sid, pid)])
+    daemon = Path(os.environ["HOME"]) / AGY_APP_DIR / AGY_DAEMON
+    fake_server = FakeAntigravity(conversations=frozenset({sid}))
+
+    with antigravity_server(fake_server):
+        publish(daemon, pid, fake_server.port, token=AGY_TOKEN)
+        flags = ["--or-hold"] if or_hold else []
+
+        with monkeypatch.context() as sandbox:
+            if refusal_kind == "folder":
+
+                def deny_scandir(path: Any) -> Any:
+                    raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+                sandbox.setattr("os.scandir", deny_scandir)
+            else:
+
+                def deny_connect(self: Any) -> None:
+                    raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+                sandbox.setattr("http.client.HTTPConnection.connect", deny_connect)
+
+            code = main(["send", sid, "hello from sandbox", *flags, "--from", "enki", "--json"])
+
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 0
+        message = payload_message(payload)
+        assert message["state"] == "pending"
+        assert message["urgency"] == "idle"
+        assert message["degraded_from"] is None
+        assert len(payload["warnings"]) == 1
+        warning = payload["warnings"][0]
+        assert "sandbox refused the route" in warning
+        assert "drainer outside" in warning
+        expected_place = (
+            str(daemon) if refusal_kind == "folder" else f"127.0.0.1:{fake_server.port}"
+        )
+        assert expected_place in warning
+        assert AGY_TOKEN not in warning
+        assert fake_server.sent() == []
+
+        env = dict(os.environ)
+        conn = connect(state_dir(env) / "bellhop.sqlite")
+        try:
+            wired = wire(env, lambda: load_config(env))
+            deps = Deps(
+                conn=conn,
+                sessions=lambda: list_sessions(env).sessions,
+                routes=wired.routes,
+                readers=wired.readers,
+                table=lambda: None,
+                now=lambda: datetime.now(UTC),
+                sleep=lambda _: None,
+            )
+            state = State()
+            tick(deps, state)
+            tick(deps, state)
+            delivered = get_message(conn, str(message["id"]))
+        finally:
+            conn.close()
+
+        assert delivered.state == "sent"
+        assert len(fake_server.sent()) == 1
+
+
+@pytest.mark.parametrize("or_hold", [False, True], ids=["plain", "or-hold"])
+@pytest.mark.parametrize("failure", ["unpublished", "broken"])
+def test_antigravity_unpublished_and_broken_still_fail_or_hold(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    or_hold: bool,
+    failure: str,
+) -> None:
+    sid = ANTIGRAVITY_SESSION
+    pid = 4242
+    fake_hls.respond([_agy_record(sid, pid)])
+    daemon = Path(os.environ["HOME"]) / AGY_APP_DIR / AGY_DAEMON
+    if failure == "broken":
+        publish(daemon, pid, 9999)
+
+        def conn_refused(self: Any) -> None:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, os.strerror(errno.ECONNREFUSED))
+
+        monkeypatch.setattr("http.client.HTTPConnection.connect", conn_refused)
+
+    flags = ["--or-hold"] if or_hold else []
+    code = main(["send", sid, "hello", *flags, "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    if or_hold:
+        assert code == 0
+        message = payload_message(payload)
+        assert (message["state"], message["urgency"], message["degraded_from"]) == (
+            "pending",
+            "hold",
+            "idle",
+        )
+        assert payload["warnings"] == []
+    else:
+        assert (code, payload["error"]["code"]) == (4, "no_route")
+
+
+def test_antigravity_gone_session_is_still_target_not_found(
+    fake_hls: FakeHls,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_hls.respond([])
+
+    code = main(["send", ANTIGRAVITY_SESSION, "hello", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+
+    assert (code, payload["error"]["code"]) == (3, "target_not_found")
+
+
+def test_another_sessions_refusal_does_not_count_and_cached_look_still_counts(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    sid_a = "11111111-1111-1111-1111-111111111111"
+    sid_b = "22222222-2222-2222-2222-222222222222"
+    dir_a = (
+        tmp_path
+        / "a"
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / sid_a
+        / ".system_generated"
+        / "logs"
+        / "t.jsonl"
+    )
+    dir_b = (
+        tmp_path
+        / "b"
+        / ".gemini"
+        / "antigravity-cli"
+        / "brain"
+        / sid_b
+        / ".system_generated"
+        / "logs"
+        / "t.jsonl"
+    )
+    daemon_a = tmp_path / "a" / ".gemini" / "antigravity-cli" / "daemon"
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                "antigravity",
+                sid_a,
+                phase="idle",
+                session={"id": sid_a, "transcriptPath": str(dir_a)},
+                process={"pid": 1001, "startedAt": ANTIGRAVITY_GENERATION.started_at},
+            ),
+            FakeHls.record(
+                "antigravity",
+                sid_b,
+                phase="idle",
+                session={"id": sid_b, "transcriptPath": str(dir_b)},
+                process={"pid": 1002, "startedAt": ANTIGRAVITY_GENERATION.started_at},
+            ),
+        ]
+    )
+    real_scandir = os.scandir
+
+    def deny_a(path: Any) -> Any:
+        if isinstance(path, (str, os.PathLike)) and Path(path) == daemon_a:
+            raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+        return real_scandir(path)
+
+    monkeypatch.setattr("os.scandir", deny_a)
+
+    ctx = Context(env=dict(os.environ))
+    try:
+        target_a = ctx.resolve_target(sid_a)
+        target_b = ctx.resolve_target(sid_b)
+
+        first_a = choose(target_a, "idle", ctx, or_hold=True)
+        second_a = choose(target_a, "idle", ctx, or_hold=True)
+        chosen_b_hold = choose(target_b, "idle", ctx, or_hold=True)
+        with pytest.raises(BellhopError) as exc_info:
+            choose(target_b, "idle", ctx, or_hold=False)
+    finally:
+        ctx.close()
+
+    assert (
+        first_a.urgency == "idle" and first_a.degraded_from is None and first_a.refused is not None
+    )
+    assert (
+        second_a.urgency == "idle"
+        and second_a.degraded_from is None
+        and second_a.refused is not None
+    )
+    assert (chosen_b_hold.urgency, chosen_b_hold.degraded_from, chosen_b_hold.refused) == (
+        "hold",
+        "idle",
+        None,
+    )
+    assert exc_info.value.code == "no_route"
+
+
+def test_refused_probe_with_now_hold_session_only_confirm_and_key_replay(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sid = ANTIGRAVITY_SESSION
+    fake_hls.respond([_agy_record(sid, 4242)])
+
+    def deny_scandir(path: Any) -> Any:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("os.scandir", deny_scandir)
+
+    code_now = main(["send", sid, "urgent", "--urgency", "now", "--json"])
+    payload_now = json.loads(capsys.readouterr().out)
+    msg_now = payload_message(payload_now)
+    assert (code_now, msg_now["state"], msg_now["urgency"], msg_now["degraded_from"]) == (
+        0,
+        "pending",
+        "now",
+        None,
+    )
+    assert len(payload_now["warnings"]) == 1
+    assert "sandbox refused the route" in payload_now["warnings"][0]
+
+    code_hold = main(["send", sid, "later", "--urgency", "hold", "--json"])
+    payload_hold = json.loads(capsys.readouterr().out)
+    msg_hold = payload_message(payload_hold)
+    assert (code_hold, msg_hold["state"], msg_hold["urgency"], payload_hold["warnings"]) == (
+        0,
+        "pending",
+        "hold",
+        [],
+    )
+
+    started = time.monotonic()
+    code_confirm = main(
+        ["send", "--session-only", sid, "fast", "--confirm", "5", "--key", "ref-k1", "--json"]
+    )
+    elapsed = time.monotonic() - started
+    payload_confirm = json.loads(capsys.readouterr().out)
+    msg_confirm = payload_message(payload_confirm)
+    assert elapsed < 1.0
+    assert (code_confirm, msg_confirm["state"], msg_confirm["urgency"]) == (0, "pending", "idle")
+    assert len(payload_confirm["warnings"]) == 1
+
+    code_replay = main(
+        ["send", "--session-only", sid, "fast", "--confirm", "5", "--key", "ref-k1", "--json"]
+    )
+    payload_replay = json.loads(capsys.readouterr().out)
+    assert (code_replay, payload_message(payload_replay)["id"], payload_replay["warnings"]) == (
+        0,
+        msg_confirm["id"],
+        [],
+    )
+
+
+@pytest.mark.parametrize("harness", ["codex", "pi", "claude"])
+@pytest.mark.parametrize("or_hold", [False, True], ids=["plain", "or-hold"])
+def test_codex_pi_and_claude_sandbox_refusals_keep_urgency(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    short_tmp: Path,
+    capsys: pytest.CaptureFixture[str],
+    harness: str,
+    or_hold: bool,
+) -> None:
+    sid = CLAUDE_SESSION if harness == "claude" else f"{harness}-1"
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                harness,
+                sid,
+                phase="idle",
+                process={"pid": 4242, "startedAt": "2026-11-13T09:00:00Z"},
+            )
+        ]
+    )
+    runtime = short_tmp / "rt"
+    runtime.mkdir(mode=0o700)
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
+
+    def deny_connect(self: Any, address: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    if harness == "codex":
+        control = short_tmp / "codex" / "app-server-control"
+        control.mkdir(parents=True)
+        sock = control / "app-server-control.sock"
+        sock.touch()
+        monkeypatch.setenv("CODEX_HOME", str(short_tmp / "codex"))
+        monkeypatch.setattr("bellhop.codex_rpc.owned_socket", lambda path: path.resolve())
+        monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: True)
+        monkeypatch.setattr("socket.socket.connect", deny_connect)
+    elif harness == "pi":
+        sock = runtime / "pi-4242.sock"
+        sock.touch()
+        monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: path == sock)
+        monkeypatch.setattr("socket.socket.connect", deny_connect)
+    else:
+        claude_dir = short_tmp / ".claude"
+        (claude_dir / "sessions").mkdir(parents=True)
+        claude_dir.chmod(0o700)
+        (claude_dir / "sessions").chmod(0o700)
+        settings = claude_dir / "settings.json"
+        settings.write_text("{}")
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_dir))
+        real_read_text = Path.read_text
+
+        def deny_read(self: Path, *args: Any, **kwargs: Any) -> str:
+            if self == settings:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES))
+            return real_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", deny_read)
+
+    flags = ["--or-hold"] if or_hold else []
+    code = main(["send", sid, "hi", *flags, "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    message = payload_message(payload)
+    assert (code, message["state"], message["urgency"], message["degraded_from"]) == (
+        0,
+        "pending",
+        "idle",
+        None,
+    )
+    assert len(payload["warnings"]) == 1
+    assert "sandbox refused the route" in payload["warnings"][0]

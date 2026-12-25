@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bellhop.codex_rpc import Client, RpcError, Turn, Unwritten, connect
-from bellhop.errors import is_own_socket_refusal
+from bellhop.errors import is_own_socket_refusal, is_refusal_errno
 from bellhop.models import PushResult, Session
 from bellhop.text import reason
 
@@ -20,6 +20,16 @@ START_WITH_BELLHOP = "start the session with `bellhop codex`"
 
 def daemon_socket(codex_home: Path | None) -> Path | None:
     return codex_home / CONTROL_SOCKET if codex_home is not None else None
+
+
+def socket_present(path: Path) -> bool:
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        return is_refusal_errno(error)
+    return True
 
 
 @dataclass
@@ -91,7 +101,7 @@ class CodexRoute:
         own = tuple(self.sessions())
         given = [self.socket] if self.socket is not None else []
         first = [path for path in given if path in own]
-        return [path for path in dict.fromkeys((*first, *own, *given)) if path.exists()]
+        return [path for path in dict.fromkeys((*first, *own, *given)) if socket_present(path)]
 
     def home(self, session: Session) -> Path | None:
         thread = session.session_id

@@ -136,7 +136,9 @@ is fine. An unknown id gets a warning, as with `status`. There are two exception
   even if its title or name matches. Check `target.kind` and `target.session_id` in the receipt
   before counting a replay as a message to the requested session.
 - `--or-hold` stores a `hold` when the receiver is live but has no usable route, instead of
-  failing with `no_route` (exit 4).
+  failing with `no_route` (exit 4). When the caller's own sandbox refuses the route probe (`EPERM`
+  or `EACCES`), `send` keeps the requested urgency as `pending` with a warning whether or not
+  `--or-hold` is passed, and the message waits until a `bellhop` command outside the sandbox runs.
 - `--from NAME` sets the sender; by default it is the caller's bound agent name, else its session
   title or id, else `unknown`. Sender names are self-asserted. A `--from` with a control character
   other than tab and newline is `usage`; a default sender has its control characters replaced.
