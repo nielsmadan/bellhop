@@ -4,17 +4,30 @@ import tempfile
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+import bellhop.launch as launch_mod
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.info import probed_rows
 from bellhop.errors import BellhopError
-from bellhop.models import Binding, Session
+from bellhop.models import Binding, Harness, Session
 from bellhop.routes import Route
-from bellhop.store import ListingView, connect, get_binding, insert_message, save_binding_unless
+from bellhop.store import (
+    LAUNCH_ROUTE,
+    ListingView,
+    begin_start,
+    connect,
+    fail_start,
+    finish_start,
+    get_binding,
+    insert_message,
+    open_start,
+    save_binding_unless,
+)
 from bellhop.tmux import Place, target_place, tmux_target
 from conftest import (
     ALPHA,
@@ -731,3 +744,251 @@ def test_bind_and_whoami_work_for_an_antigravity_agent(
     assert bind_payload["agent"]["binding"]["session_id"] == ag_sid
     assert who_payload["session"]["agent"] == "ki"
     assert who_payload["session"]["harness"] == "antigravity"
+
+
+@pytest.mark.parametrize(
+    ("harness", "env_var"),
+    [("claude", "CLAUDE_CODE_SESSION_ID"), ("pi", "PI_SESSION_ID")],
+)
+def test_whoami_names_a_starting_claude_or_pi_agent_without_writing_the_binding(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, harness: Harness, env_var: str
+) -> None:
+    sid = "11111111-1111-1111-1111-111111111111"
+    other = "22222222-2222-2222-2222-222222222222"
+    bell.sessions(bell.record(harness, sid, "alpha"), bell.record(harness, other, "other"))
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    starting = Binding(
+        "enki", harness, "starting", sid, None, None, None, None, None, "launch", None, now
+    )
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target="enki", route=LAUNCH_ROUTE),
+            now,
+        )
+
+    monkeypatch.setenv(env_var, sid)
+    code, payload = bell.run("whoami")
+
+    assert (code, payload["session"]["agent"]) == (0, "enki")
+    with closing(connect(state / "bellhop.sqlite")) as reader:
+        stored = get_binding(reader, "enki")
+    assert stored is not None and stored.state == "starting"
+
+    monkeypatch.setenv(env_var, other)
+    other_code, other_payload = bell.run("whoami")
+    assert (other_code, other_payload["session"]["agent"]) == (0, None)
+
+
+def test_whoami_names_a_starting_codex_agent_via_its_app_server(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, short_tmp: Path
+) -> None:
+    socket = short_tmp / "codex-nanna.sock"
+    bell.sessions(
+        bell.record("codex", "t-ours", "nanna", pid=6161),
+        bell.record("codex", "t-other", "other", pid=6262),
+    )
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    starting = Binding(
+        "nanna",
+        "codex",
+        "starting",
+        None,
+        None,
+        None,
+        str(socket),
+        None,
+        None,
+        "launch",
+        None,
+        now,
+    )
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target="nanna", route=LAUNCH_ROUTE),
+            now,
+        )
+
+    with app_server(
+        socket, loaded=["t-ours"], previews={"t-ours": "[bellhop bh_000000000001 from x] hi"}
+    ):
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")
+        code, payload = bell.run("whoami")
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-other")
+        other_code, other_payload = bell.run("whoami")
+
+    assert (code, payload["session"]["agent"]) == (0, "nanna")
+    assert (other_code, other_payload["session"]["agent"]) == (0, None)
+
+
+def test_whoami_names_a_starting_antigravity_agent_from_its_pane(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ag_sid = "11111111-1111-1111-1111-111111111111"
+    other_pane = "22222222-2222-2222-2222-222222222222"
+    other_server = "33333333-3333-3333-3333-333333333333"
+    sock = str(bell.tmp / "tmux-501" / "default")
+    other_sock = str(bell.tmp / "tmux-501" / "other")
+    now = datetime.now(UTC)
+    started = now.isoformat().replace("+00:00", "Z")
+    bell.sessions(
+        bell.record(
+            "antigravity",
+            ag_sid,
+            "ki",
+            process={"pid": 8181, "startedAt": started},
+            tmux={"pane": "%1", "sessionName": "ki", "socket": sock},
+        ),
+        bell.record(
+            "antigravity",
+            other_pane,
+            "p2",
+            process={"pid": 8282, "startedAt": started},
+            tmux={"pane": "%2", "sessionName": "ki", "socket": sock},
+        ),
+        bell.record(
+            "antigravity",
+            other_server,
+            "s2",
+            process={"pid": 8383, "startedAt": started},
+            tmux={"pane": "%1", "sessionName": "ki", "socket": other_sock},
+        ),
+    )
+    state = bell.tmp / "state-home" / "bellhop"
+    starting = Binding(
+        "ki",
+        "antigravity",
+        "starting",
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "launch",
+        None,
+        now,
+    )
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        _, stored = begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target="ki", route=LAUNCH_ROUTE),
+            now,
+        )
+        assert stored is not None
+        open_start(
+            writer, stored, replace(stored, tmux_target=tmux_target(Place(sock, "ki", "%1")))
+        )
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", ag_sid)
+    code, payload = bell.run("whoami")
+    assert (code, payload["session"]["agent"]) == (0, "ki")
+
+    for sid in (other_pane, other_server):
+        monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", sid)
+        other_code, other_payload = bell.run("whoami")
+        assert (other_code, other_payload["session"]["agent"]) == (0, None)
+
+
+def test_whoami_returns_null_for_expired_or_failed_start(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "11111111-1111-1111-1111-111111111111"
+    bell.sessions(bell.record("claude", sid, "alpha"))
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    expired_start = Binding(
+        "enki",
+        "claude",
+        "starting",
+        sid,
+        None,
+        None,
+        None,
+        None,
+        None,
+        "launch",
+        None,
+        now - timedelta(seconds=91),
+    )
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            expired_start,
+            make_message(1, target_kind="agent", target="enki", route=LAUNCH_ROUTE),
+            now - timedelta(seconds=91),
+        )
+
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", sid)
+    exp_code, exp_payload = bell.run("whoami")
+    assert (exp_code, exp_payload["session"]["agent"]) == (0, None)
+
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        stored = get_binding(writer, "enki")
+        assert stored is not None
+        fail_start(
+            writer,
+            stored,
+            replace(stored, state="failed", detail="start failed: stopped", updated_at=now),
+            now,
+            prompted=True,
+        )
+
+    fail_code, fail_payload = bell.run("whoami")
+    assert (fail_code, fail_payload["session"]["agent"]) == (0, None)
+
+
+def test_whoami_still_names_agent_if_drainer_finishes_start_mid_check(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, short_tmp: Path
+) -> None:
+    socket = short_tmp / "codex-nanna.sock"
+    bell.sessions(bell.record("codex", "t-ours", "nanna", pid=6161))
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    starting = Binding(
+        "nanna",
+        "codex",
+        "starting",
+        None,
+        None,
+        None,
+        str(socket),
+        None,
+        None,
+        "launch",
+        None,
+        now,
+    )
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target="nanna", route=LAUNCH_ROUTE),
+            now,
+        )
+
+    real_find_thread = launch_mod.find_thread
+
+    def finish_during_probe(sock: Path, message_id: str) -> str | None:
+        with closing(connect(state / "bellhop.sqlite")) as writer:
+            current = get_binding(writer, "nanna")
+            if current is not None and current.state == "starting":
+                finish_start(
+                    writer,
+                    current,
+                    replace(current, state="live", session_id="t-ours", app_server_pid=6161),
+                    now,
+                )
+        return real_find_thread(sock, message_id)
+
+    monkeypatch.setattr(launch_mod, "find_thread", finish_during_probe)
+    monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")
+    code, payload = bell.run("whoami")
+
+    assert (code, payload["session"]["agent"]) == (0, "nanna")

@@ -50,7 +50,6 @@ from bellhop.store import (
 from bellhop.targets import (
     PREFIX_MINIMUM,
     Target,
-    agent_of,
     binding_for,
     live_session,
     session_addresses,
@@ -79,7 +78,7 @@ def default_sender(ctx: Context) -> str:
     session = caller(ctx)
     if session is None:
         return "unknown"
-    return agent_of(session, ctx.bindings) or session.title or session.session_id
+    return ctx.caller_agent(session) or session.title or session.session_id
 
 
 def target_label(target: Target) -> str:

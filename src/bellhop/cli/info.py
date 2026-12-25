@@ -92,7 +92,7 @@ def sessions(args: argparse.Namespace, ctx: Context) -> int:
 
 def whoami(args: argparse.Namespace, ctx: Context) -> int:
     session = identify_caller(ctx.env, ctx.sessions.sessions, ctx.table)
-    agent = agent_of(session, ctx.bindings)
+    agent = ctx.caller_agent(session)
     if args.json:
         print_json(ok_payload(ctx.warnings, {"session": whoami_object(session, agent)}))
         return 0

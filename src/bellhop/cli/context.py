@@ -10,6 +10,7 @@ from bellhop.drain import drain_work, follow_bindings, start_drainer
 from bellhop.errors import BellhopError
 from bellhop.hls import SessionList, find_binary, list_sessions
 from bellhop.identity import ProcessTable, process_table
+from bellhop.launch import starting_agent
 from bellhop.models import Binding, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
@@ -23,7 +24,7 @@ from bellhop.store import (
     waiting_count,
 )
 from bellhop.store import bindings as stored_bindings
-from bellhop.targets import Target, refresh_bindings, resolve
+from bellhop.targets import Target, agent_of, refresh_bindings, resolve
 from bellhop.trace import Emit, quiet
 from bellhop.transcripts import ReaderFinder
 from bellhop.wiring import Wiring, why_not, wire
@@ -129,6 +130,17 @@ class Context:
         return resolve(
             name, self.sessions.sessions, self.config, current, session_only=session_only
         )
+
+    def caller_agent(self, session: Session) -> str | None:
+        if (live := agent_of(session, self.bindings)) is not None:
+            return live
+        if (
+            starting := starting_agent(
+                session, self.bindings, self.sessions.sessions, self.conn, self.now()
+            )
+        ) is not None:
+            return starting
+        return agent_of(session, stored_bindings(self.conn))
 
     @property
     def table(self) -> ProcessTable | None:

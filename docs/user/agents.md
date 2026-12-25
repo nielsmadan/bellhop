@@ -160,7 +160,10 @@ config as it is now, so restart a running agent after changing its `env` homes.
 to 95 s for the drainer to finish the start. The drainer checks each `starting` binding every
 second; it is ready when hooklinesinker lists its session (Claude and Pi: the pre-assigned session
 id; Codex: the thread on its own app server whose first message is the prompt) and its route
-answers (the relay, the extension or the app server). The binding then goes `live` with the
+answers (the relay, the extension or the app server). While the binding is still `starting` (and
+neither expired nor failed), `bellhop whoami` and `bellhop send`'s default sender already name the
+agent once that start evidence identifies the calling session, without changing the binding or
+routing. The binding then goes `live` with the
 session's process, the first message becomes `sent` (detail `started with this prompt`), and the
 queue drains. The drainer then confirms the first message like any other, from the new
 session's transcript, so it reaches `confirmed`.
