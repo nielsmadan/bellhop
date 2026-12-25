@@ -73,7 +73,16 @@ from bellhop.store import (
 from bellhop.tmux import Tmux
 from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
-from conftest import FAKE_HLS, NOW, STARTED, FakeHls, FakeTmux, make_message, make_session
+from conftest import (
+    FAKE_HLS,
+    NOW,
+    STARTED,
+    FakeHls,
+    FakeTmux,
+    make_message,
+    make_session,
+    require_detached_signal,
+)
 
 ENKI = Binding("enki", "claude", "live", "s1", 4242, STARTED, None, None, None, "bind", None, NOW)
 
@@ -564,6 +573,7 @@ def test_two_drainers_started_together_leave_one_running(process_env: dict[str, 
 def test_a_detached_drainer_is_started_and_restarted_after_a_kill(
     process_env: dict[str, str],
 ) -> None:
+    require_detached_signal()
     spawned: list[int | None] = []
     started = time.monotonic()
     spawned.append(start_drainer(process_env))
@@ -585,6 +595,8 @@ def test_a_detached_drainer_is_started_and_restarted_after_a_kill(
 def test_a_python_without_spawn_sessions_still_detaches_the_drainer(
     process_env: dict[str, str],
 ) -> None:
+    require_detached_signal()
+
     def spawn(path: str, argv: list[str], env: dict[str, str], **options: Any) -> int:
         if "setsid" in options:
             raise NotImplementedError("posix_spawn: setsid unavailable on this platform")
@@ -602,6 +614,7 @@ def test_a_python_without_spawn_sessions_still_detaches_the_drainer(
 def test_the_drainer_keeps_none_of_the_callers_inherited_descriptors(
     process_env: dict[str, str],
 ) -> None:
+    require_detached_signal()
     read_end, write_end = os.pipe()
     os.set_inheritable(write_end, True)
     pid = start_drainer(process_env)
@@ -619,6 +632,7 @@ def test_the_drainer_keeps_none_of_the_callers_inherited_descriptors(
 def test_the_drainer_never_imports_from_the_callers_directory(
     process_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    require_detached_signal()
     planted = tmp_path / "planted"
     planted.mkdir()
     marker = tmp_path / "imported"
@@ -1148,6 +1162,7 @@ def test_a_status_file_that_cannot_be_written_does_not_stop_the_drainer(
 def test_the_drainer_logs_to_a_fresh_file_in_place_of_a_planted_link(
     process_env: dict[str, str], tmp_path: Path
 ) -> None:
+    require_detached_signal()
     target = tmp_path / "zshrc"
     target.write_text("mine\n")
     log = tmp_path / "state" / "bellhop" / "drain.log"

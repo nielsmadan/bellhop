@@ -31,6 +31,7 @@ from bellhop.testing.run import (
     stop_drainer,
 )
 from bellhop.testing.tmux import SmokeTmux
+from conftest import require_detached_signal
 
 FAKES = Path(__file__).resolve().parent / "fakes"
 CLAUDE_READY = "❯ \n  ⏸ manual mode on · ? for shortcuts\n"
@@ -53,6 +54,7 @@ def reap() -> Iterator[None]:
 
 
 def spawn(*argv: str) -> subprocess.Popen[bytes]:
+    require_detached_signal()
     proc = subprocess.Popen([*argv], stdin=subprocess.DEVNULL, start_new_session=True)
     SPAWNED.append(proc)
     return proc

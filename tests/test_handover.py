@@ -18,7 +18,7 @@ from builds import (
     make_machine,
     point,
 )
-from conftest import make_message
+from conftest import make_message, require_detached_signal
 
 MESSAGES = 3
 TURNS = 6
@@ -50,6 +50,7 @@ def end_drainer(machine: Machine) -> None:
 
 @pytest.fixture
 def machine(tmp_path: Path) -> Iterator[Machine]:
+    require_detached_signal()
     made = waiting(make_machine(tmp_path / "m"))
     yield made
     end_drainer(made)
@@ -57,6 +58,7 @@ def machine(tmp_path: Path) -> Iterator[Machine]:
 
 @pytest.fixture
 def real_store(tmp_path: Path) -> Iterator[Machine]:
+    require_detached_signal()
     made = waiting(make_machine(tmp_path / "m", ".local/state"))
     yield made
     end_drainer(made)
