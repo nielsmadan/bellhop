@@ -100,7 +100,10 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   When it starts, it also checks that it can connect to a unix socket in the runtime directory, and
   leaves after one pass if that is refused; this holds even where only unix sockets are denied and
   Antigravity (reached over TCP) could still be delivered to, leaving waiting messages `pending`
-  until a `bellhop` command outside such a sandbox starts another drainer. Similarly, when the
+  until a `bellhop` command outside such a sandbox starts another drainer. Conversely, a sandbox
+  that allows unix sockets but refuses Antigravity's `daemon` directory lets a drainer become
+  `ready`, although it is refused at its first push to Antigravity; that message waits for the
+  next `bellhop` command outside the sandbox. Similarly, when the
   caller's sandbox refuses the route probe during `send` (or `launch --prompt` to a live agent),
   the message is stored `pending` with its requested urgency and a warning, and waits until a
   `bellhop` command outside the sandbox runs.
