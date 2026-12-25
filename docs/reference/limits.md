@@ -85,8 +85,14 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux` or `/usr/bin/tmux`; it never runs a program named
   by the store or by a file in the state or runtime directory, and it finishes a start only on
   the tmux server `config.toml` names. A drainer that cannot run
-  hooklinesinker shows as a failed `drainer` check in `bellhop doctor`, with its pid: stop it, and
-  the next ordinary bellhop command starts a fresh one in that command's environment. A drainer
+  hooklinesinker shows as a failed `drainer` check in `bellhop doctor`, with its pid, while it
+  retries; after 10 consecutive failures (about 74 s of backoff, up to about two minutes when
+  hooklinesinker hangs) it records why in the trace and `bellhop doctor` (failing only while
+  messages wait), releases its lock, and exits so the next ordinary bellhop command starts a fresh
+  one in that command's environment. After such a gap, a message sent more than ten minutes earlier
+  to a session still working can stay `sent`, and one that waited for a session which ended during
+  the gap fails as `expired` after 24 hours instead of `session gone` at once. The same holds
+  after a drainer was refused or killed. A drainer
   whose sandbox refuses a route or `tmux` finishes its current pass (delivering through any
   allowed routes, keeping refused messages `pending` and refused starts `starting`), records the
   refusal in the trace and `bellhop doctor`, releases its lock, and exits instead of handing over,

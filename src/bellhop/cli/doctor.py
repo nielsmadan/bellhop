@@ -280,6 +280,12 @@ def _drainer_health(ctx: Context, *, waiting: bool = False) -> list[Check]:
         if status is not None and status.refused is not None:
             detail = f"drainer {status.pid} left because it was refused: {status.refused}"
             return [Check("drainer", not waiting, detail)]
+        if status is not None and status.hls_ok is False:
+            detail = (
+                f"drainer {status.pid} left because it could not run hooklinesinker "
+                f"({status.hooklinesinker or 'not found'}): {status.last_error}"
+            )
+            return [Check("drainer", not waiting, detail)]
         return []
     if status.hls_ok is False:
         detail = (

@@ -400,6 +400,35 @@ def test_doctor_fails_a_drainer_that_cannot_run_hooklinesinker(bell: Bell, runti
     )
 
 
+def test_doctor_reports_a_drainer_that_left_because_of_hooklinesinker(
+    bell: Bell, runtime: Path
+) -> None:
+    env = {"HOME": str(bell.tmp), "XDG_STATE_HOME": str(bell.tmp / "state-home")}
+    path = status_path(env)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_status(
+        path,
+        DrainStatus(4242, "2026-11-14T09:00:00+00:00", "/hls", False, "exited 3"),
+    )
+
+    code_idle, payload_idle = bell.run("doctor")
+    assert (code_idle, checks(payload_idle)["drainer"]) == (
+        0,
+        (True, "drainer 4242 left because it could not run hooklinesinker (/hls): exited 3"),
+    )
+
+    conn = connect(path.parent / "bellhop.sqlite")
+    try:
+        insert_message(conn, make_message(1))
+    finally:
+        conn.close()
+    code_waiting, payload_waiting = bell.run("doctor")
+    assert (code_waiting, checks(payload_waiting)["drainer"]) == (
+        1,
+        (False, "drainer 4242 left because it could not run hooklinesinker (/hls): exited 3"),
+    )
+
+
 THIS_BUILD = build_of()
 OTHER_BUILD = "/main-1/bellhop aaa"
 

@@ -1,10 +1,13 @@
 import contextlib
+import functools
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -518,3 +521,26 @@ def accepting_claude(
     (home / "settings.json").write_text(json.dumps({"crossSessionInbound": inbound}))
     entry = {"pid": pid, "sessionId": session, "messagingSocketPath": str(sock)}
     (sessions / f"{CLAUDE_PID}.json").write_text(json.dumps(entry))
+
+
+@functools.cache
+def _detached_signal_allowed() -> bool:
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(0.5)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        os.kill(proc.pid, signal.SIGKILL)
+    except PermissionError:
+        return False
+    finally:
+        proc.wait(timeout=5)
+    return True
+
+
+def require_detached_signal() -> None:
+    if not _detached_signal_allowed():
+        pytest.skip("sandbox refuses signals to detached processes")

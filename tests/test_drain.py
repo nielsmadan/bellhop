@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from bellhop.build import Successor
+from bellhop.build import LOOK_EVERY, Followed, Look, Successor
 from bellhop.config import Config, config_path, watched_config
 from bellhop.drain import (
     PACE,
@@ -43,6 +43,7 @@ from bellhop.drain import (
     work_left,
     write_status,
 )
+from bellhop.drain import main as drain_main
 from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
 from bellhop.launch import Progress, StartCheck, expired, failure, start_checker
@@ -72,7 +73,16 @@ from bellhop.store import (
 from bellhop.tmux import Tmux
 from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
-from conftest import FAKE_HLS, NOW, STARTED, FakeHls, FakeTmux, make_message, make_session
+from conftest import (
+    FAKE_HLS,
+    NOW,
+    STARTED,
+    FakeHls,
+    FakeTmux,
+    make_message,
+    make_session,
+    require_detached_signal,
+)
 
 ENKI = Binding("enki", "claude", "live", "s1", 4242, STARTED, None, None, None, "bind", None, NOW)
 
@@ -563,6 +573,7 @@ def test_two_drainers_started_together_leave_one_running(process_env: dict[str, 
 def test_a_detached_drainer_is_started_and_restarted_after_a_kill(
     process_env: dict[str, str],
 ) -> None:
+    require_detached_signal()
     spawned: list[int | None] = []
     started = time.monotonic()
     spawned.append(start_drainer(process_env))
@@ -584,6 +595,8 @@ def test_a_detached_drainer_is_started_and_restarted_after_a_kill(
 def test_a_python_without_spawn_sessions_still_detaches_the_drainer(
     process_env: dict[str, str],
 ) -> None:
+    require_detached_signal()
+
     def spawn(path: str, argv: list[str], env: dict[str, str], **options: Any) -> int:
         if "setsid" in options:
             raise NotImplementedError("posix_spawn: setsid unavailable on this platform")
@@ -601,6 +614,7 @@ def test_a_python_without_spawn_sessions_still_detaches_the_drainer(
 def test_the_drainer_keeps_none_of_the_callers_inherited_descriptors(
     process_env: dict[str, str],
 ) -> None:
+    require_detached_signal()
     read_end, write_end = os.pipe()
     os.set_inheritable(write_end, True)
     pid = start_drainer(process_env)
@@ -618,6 +632,7 @@ def test_the_drainer_keeps_none_of_the_callers_inherited_descriptors(
 def test_the_drainer_never_imports_from_the_callers_directory(
     process_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    require_detached_signal()
     planted = tmp_path / "planted"
     planted.mkdir()
     marker = tmp_path / "imported"
@@ -1147,6 +1162,7 @@ def test_a_status_file_that_cannot_be_written_does_not_stop_the_drainer(
 def test_the_drainer_logs_to_a_fresh_file_in_place_of_a_planted_link(
     process_env: dict[str, str], tmp_path: Path
 ) -> None:
+    require_detached_signal()
     target = tmp_path / "zshrc"
     target.write_text("mine\n")
     log = tmp_path / "state" / "bellhop" / "drain.log"
@@ -2338,3 +2354,217 @@ def test_claude_socket_refused_with_held_idle_message_leaves(
     finally:
         conn.close()
         srv.close()
+
+
+def test_a_drainer_that_cannot_run_hooklinesinker_leaves_after_consecutive_failures(
+    world: World, tmp_path: Path
+) -> None:
+    insert_message(world.conn, make_message(1, created_at=NOW))
+    starting = Binding(
+        "enki",
+        "claude",
+        "starting",
+        "s-start",
+        None,
+        None,
+        None,
+        None,
+        "-L bellhop-test enki:%0",
+        "launch",
+        None,
+        NOW,
+    )
+    begin_start(world.conn, starting, make_message(2, target_kind="agent", target="enki"), NOW)
+    calls = 0
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def failing_sessions() -> Sequence[Session]:
+        nonlocal calls
+        calls += 1
+        if calls > 15:
+            raise AssertionError("drainer kept retrying past consecutive failure limit")
+        raise HlsUnavailable("hooklinesinker not found")
+
+    def record_trace(event: str, /, **fields: object) -> None:
+        events.append((event, fields))
+
+    lock_file = tmp_path / "drain.lock"
+    lock1 = DrainLock(lock_file)
+    try:
+        assert lock1.try_acquire()
+        deps1 = replace(
+            world.deps,
+            sessions=failing_sessions,
+            trace=record_trace,
+        )
+        assert run(deps1, lock1) == 0
+        assert lock1.try_acquire()
+    finally:
+        lock1.close()
+
+    assert calls == 10
+    assert world.sleeps == [2.0, 4.0, 8.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    assert get_message(world.conn, "bh_000000000001").state == "pending"
+    still_starting = get_binding(world.conn, "enki")
+    assert still_starting is not None and still_starting.state == "starting"
+    assert [name for name, _ in events] == ["hls", "hls_leave"]
+    assert events[1][1] == {"error": "hooklinesinker not found", "failures": 10}
+
+    lock2 = DrainLock(lock_file)
+    try:
+        assert lock2.try_acquire()
+        deps2 = replace(
+            world.deps,
+            starts=lambda b, s, n: Progress(
+                "ready", "ok", replace(b, state="live", session_id="s1")
+            ),
+        )
+        assert run(deps2, lock2) == 0
+    finally:
+        lock2.close()
+    assert get_message(world.conn, "bh_000000000001").state == "sent"
+    assert get_message(world.conn, "bh_000000000002").state == "sent"
+    assert len(world.route.pushes) == 2
+
+
+def test_non_consecutive_hooklinesinker_failures_do_not_end_the_drainer(
+    world: World, tmp_path: Path
+) -> None:
+    insert_message(world.conn, make_message(1, created_at=NOW))
+    world.route = FakeRoute(outcomes=["busy", "accepted"])
+    calls = 0
+
+    def flaky_sessions() -> Sequence[Session]:
+        nonlocal calls
+        calls += 1
+        if calls in {6, 13}:
+            return world.sessions
+        raise HlsUnavailable("hooklinesinker busy")
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    try:
+        assert lock.try_acquire()
+        deps = replace(world.deps, sessions=flaky_sessions)
+        assert run(deps, lock) == 0
+    finally:
+        lock.close()
+
+    assert calls == 13
+    assert get_message(world.conn, "bh_000000000001").state == "sent"
+
+
+def test_main_wires_on_refusal_into_drainer_starts(
+    process_env: dict[str, str], fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_tmux.refuse_connection()
+    env = {
+        **process_env,
+        "PATH": f"{fake_tmux.directory / 'bin'}{os.pathsep}{process_env['PATH']}",
+    }
+    config_file = config_path(env)
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text('tmux_socket = "bellhop-test"\n')
+    binding = Binding(
+        "enki",
+        "claude",
+        "starting",
+        "s1",
+        None,
+        None,
+        None,
+        None,
+        "-L bellhop-test enki:%0",
+        "launch",
+        None,
+        NOW,
+    )
+    recorded: list[str] = []
+
+    def fake_run(deps: Deps, lock: DrainLock, state: State | None = None) -> int:
+        deps.starts(binding, [], deps.now())
+        recorded.extend(deps.refused)
+        return 0
+
+    monkeypatch.setattr("bellhop.drain.probe_runtime_socket", lambda given_env, cfg: None)
+    monkeypatch.setattr("bellhop.drain.run", fake_run)
+
+    cwd = os.getcwd()
+    try:
+        assert drain_main(env) == 0
+    finally:
+        os.chdir(cwd)
+
+    assert len(recorded) == 1
+    assert "Operation not permitted" in recorded[0]
+
+
+def test_a_refused_drainer_with_unheld_busy_message_still_probes_route(
+    world: World, tmp_path: Path
+) -> None:
+    world.sessions = [make_session("s1", harness="codex", pid=4242, phase="working")]
+    insert_message(world.conn, make_message(1, target="s1", urgency="idle", body="wait"))
+    refusals: list[str] = []
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("codex: Operation not permitted")
+            return False
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    try:
+        assert lock.try_acquire()
+        deps = replace(
+            world.deps,
+            routes=lambda s, b: RefusingRoute(queues_until_idle=False),
+            refused=refusals,
+        )
+        code = run(deps, lock)
+    finally:
+        lock.close()
+
+    assert code == 0
+    assert world.sleeps == []
+    assert refusals == ["codex: Operation not permitted"]
+    assert get_message(world.conn, "bh_000000000001").state == "pending"
+
+
+def test_main_takes_the_initial_look_before_reading_the_build(
+    process_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher_path = tmp_path / "bin" / "bellhop"
+    current_look: list[Look] = [((str(launcher_path), (1, 1, 1, 1)),)]
+    upgraded_look: Look = ((str(launcher_path), (2, 2, 2, 2)),)
+
+    def fake_build_of() -> str:
+        current_look[0] = upgraded_look
+        return "build-1"
+
+    asked: list[bool] = []
+
+    def fake_successor_of(target: Followed, given_env: dict[str, str]) -> Successor:
+        asked.append(True)
+        return Successor("build-2", ("/py",))
+
+    seen: list[Successor | None] = []
+
+    def fake_run(deps: Deps, lock: DrainLock, state: State | None = None) -> int:
+        first_at = deps.now() + LOOK_EVERY + timedelta(seconds=1)
+        seen.append(deps.successor(first_at))
+        seen.append(deps.successor(first_at + LOOK_EVERY + timedelta(seconds=1)))
+        return 0
+
+    monkeypatch.setattr("bellhop.drain.follows", lambda given_env, came: Followed(launcher_path))
+    monkeypatch.setattr("bellhop.drain.leads_here", lambda target, executable: True)
+    monkeypatch.setattr("bellhop.drain.look", lambda targets: current_look[0])
+    monkeypatch.setattr("bellhop.drain.build_of", fake_build_of)
+    monkeypatch.setattr("bellhop.drain.successor_of", fake_successor_of)
+    monkeypatch.setattr("bellhop.drain.run", fake_run)
+
+    cwd = os.getcwd()
+    try:
+        assert drain_main(process_env, ["--from", str(launcher_path)]) == 0
+    finally:
+        os.chdir(cwd)
+
+    assert asked == [True]
+    assert seen == [None, Successor("build-2", ("/py",))]
