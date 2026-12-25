@@ -201,6 +201,7 @@ def open_store(state_dir: Path) -> sqlite3.Connection:
 class ListingView:
     bindings: Sequence[Binding] = ()
     pending: Mapping[tuple[TargetKind, str], int] = field(default_factory=dict)
+    waiting: Mapping[tuple[TargetKind, str], int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -288,8 +289,16 @@ def _query_snapshot(
                 return ListingView()
             raise OSError("missing or invalid store schema version")
         current = bindings(conn)
+        waiting: dict[tuple[TargetKind, str], int] = {
+            (row["target_kind"], row["target"]): int(row["n"])
+            for row in conn.execute(
+                """SELECT target_kind, target, count(*) AS n FROM messages
+                WHERE state = 'pending' AND urgency != 'hold'
+                GROUP BY target_kind, target"""
+            ).fetchall()
+        }
         if not session_ids:
-            return ListingView(current)
+            return ListingView(current, waiting=waiting)
         pending: dict[tuple[TargetKind, str], int] = {
             ("session", name): count
             for name in session_ids
@@ -302,7 +311,7 @@ def _query_snapshot(
                 if (count := pending_count(conn, "agent", binding.agent))
             }
         )
-        return ListingView(current, pending)
+        return ListingView(current, pending, waiting)
 
 
 def _read_snapshot(copy: Path, source: Path, *, session_ids: Sequence[str]) -> ListingView:
@@ -798,6 +807,25 @@ def pending_count(conn: sqlite3.Connection, kind: TargetKind, target: str) -> in
         AND state = 'pending'""",
         (kind, target),
     ).fetchone()
+    return int(row["n"])
+
+
+def waiting_count(conn: sqlite3.Connection, agent: str, session_id: str | None) -> int:
+    if session_id is None:
+        row = conn.execute(
+            """SELECT count(*) AS n FROM messages
+            WHERE state = 'pending' AND urgency != 'hold'
+            AND target_kind = 'agent' AND target = ?""",
+            (agent,),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            """SELECT count(*) AS n FROM messages
+            WHERE state = 'pending' AND urgency != 'hold'
+            AND ((target_kind = 'agent' AND target = ?)
+            OR (target_kind = 'session' AND target = ?))""",
+            (agent, session_id),
+        ).fetchone()
     return int(row["n"])
 
 

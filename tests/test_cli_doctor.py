@@ -97,6 +97,22 @@ def test_an_unsafe_runtime_directory_fails_and_names_the_path(bell: Bell, runtim
     check_golden("doctor-failed", payload, {str(runtime): "<runtime>", str(bell.tmp): "<tmp>"})
 
 
+def test_doctor_flags_agent_with_both_command_and_unavailable(bell: Bell) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '[agents.enki]\nharness = "claude"\ncommand = ["/bin/echo"]\nunavailable = "paused"\n'
+    )
+
+    code, payload = bell.run("doctor")
+
+    assert code == 1
+    assert checks(payload)["agent config"] == (
+        False,
+        "enki: set both command and unavailable; unavailable is ignored while command is set",
+    )
+
+
 def test_a_state_directory_others_can_read_fails(bell: Bell, runtime: Path) -> None:
     bell.run("doctor")
     state = bell.tmp / "state-home" / "bellhop"

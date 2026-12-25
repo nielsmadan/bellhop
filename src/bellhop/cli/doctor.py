@@ -315,12 +315,29 @@ def _fake_routes(ctx: Context) -> list[Check]:
     return [Check("fake routes", False, detail)]
 
 
+def _agent_configs(ctx: Context) -> list[Check]:
+    try:
+        agents = ctx.config.agents
+    except BellhopError:
+        return []
+    both = sorted(
+        name for name, agent in agents.items() if agent.command and agent.unavailable is not None
+    )
+    if not both:
+        return []
+    detail = (
+        f"{', '.join(both)}: set both command and unavailable; "
+        "unavailable is ignored while command is set"
+    )
+    return [Check("agent config", False, detail)]
+
+
 def run_checks(ctx: Context) -> tuple[list[Check], Path | None]:
     hls = _hls(ctx)
     store = _store(ctx)
     state = _dir_check("state directory", state_dir(ctx.env))
     runtime, runtime_path = _runtime(ctx)
-    checks = [hls, state, runtime, store, *_fake_routes(ctx)]
+    checks = [hls, state, runtime, store, *_fake_routes(ctx), *_agent_configs(ctx)]
     waiting = False
     if store.ok:
         waiting = orphaned(ctx.conn) > 0

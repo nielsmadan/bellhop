@@ -44,6 +44,7 @@ reports the failure.
 | `harness` | `claude`, `codex` or `pi`; required |
 | `cwd` | the directory the agent starts in; `~` is expanded; default `$HOME` |
 | `command` | the argv that starts the agent, never a shell string; usually a wrapper script. Its first element is a program, not `NAME=value`. An agent without `command` can be bound but not started |
+| `unavailable` | optional single-line text shown when `command` is absent and a sender tries to wake or launch the agent (bellhop 0.6.0 or newer; older versions refuse the unknown key). Must be non-empty and free of line breaks and control characters. Ignored when `command` is set (`bellhop doctor` reports the contradiction) |
 | `env` | variables added to the agent's environment; `~` is expanded. The agent's homes (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`) belong here: bellhop finds the agent's sockets, rollouts and session files from them, whatever the sender's own environment says |
 | `server_command` | Codex only: the argv that starts its app server; default `codex app-server`. Like `command`, a wrapper here should `exec` the server; bellhop runs it in a process group of its own and stops that whole group when the TUI exits, so a wrapper that does not `exec` is stopped with its server |
 
@@ -121,7 +122,8 @@ and `bellhop send <agent> TEXT --wake`, under one lock per agent:
 - A failed start: `send --wake` answers `launch_failed` at once with the failure's detail and
   stores its message `failed`; `launch` clears it and starts again.
 - A `--wake` that cannot start the agent stores the message `pending` with a warning naming the
-  cause, and leaves the binding alone, so a later wake tries again: no `command`, a `cwd` that is
+  cause, and leaves the binding alone, so a later wake tries again: no `command` (showing the
+  entry's `unavailable` text when set, else `it has no command to start it with`), a `cwd` that is
   not a directory, no tmux (on `PATH`, else at `/opt/homebrew/bin/tmux`, `/usr/local/bin/tmux` or
   `/usr/bin/tmux`), an unusable runtime dir (Codex), an environment variable
   name the child cannot be given, or tmux failing before it opened a session (no answer, no free

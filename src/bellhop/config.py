@@ -1,5 +1,6 @@
 import re
 import tomllib
+import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +15,7 @@ NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 NAME_LIMIT = 64
 VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TOP_KEYS = frozenset({"runtime_dir", "tmux_socket", "hooklinesinker_path", "agents"})
-AGENT_KEYS = frozenset({"harness", "cwd", "command", "env", "server_command"})
+AGENT_KEYS = frozenset({"harness", "cwd", "command", "env", "server_command", "unavailable"})
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class AgentConfig:
     command: tuple[str, ...] = ()
     env: Mapping[str, str] = field(default_factory=dict)
     server_command: tuple[str, ...] = ()
+    unavailable: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,20 @@ def _text(path: Path, key: str, value: object) -> str:
     return value
 
 
+def _unavailable(path: Path, key: str, value: object) -> str | None:
+    if value is None:
+        return None
+    text = _text(path, key, value)
+    if not text.strip():
+        raise _fail(path, key, "must not be empty")
+    if any(c in "\n\r\u2028\u2029" for c in text):
+        raise _fail(path, key, "must be a single line")
+    control = next((c for c in text if unicodedata.category(c) == "Cc"), None)
+    if control is not None:
+        raise _fail(path, key, f"contains control character U+{ord(control):04X}")
+    return text
+
+
 def _absolute_path(path: Path, key: str, value: object) -> Path | None:
     if value is None:
         return None
@@ -115,6 +131,7 @@ def _agent(path: Path, name: str, raw: object, home: Path) -> AgentConfig:
         command=_command(path, f"{key}.command", raw.get("command", [])),
         env={k: str(_expand(v, home)) if v.startswith("~") else v for k, v in env.items()},
         server_command=_strings(path, f"{key}.server_command", raw.get("server_command", [])),
+        unavailable=_unavailable(path, f"{key}.unavailable", raw.get("unavailable")),
     )
 
 
