@@ -66,6 +66,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "models",
             "paths",
             "routes",
+            "runtime",
             "store",
             "targets",
             "text",

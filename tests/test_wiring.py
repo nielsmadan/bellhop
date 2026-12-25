@@ -1,10 +1,13 @@
 import contextlib
+import errno
+import json
 import os
 import pwd
 import socket
 import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -453,3 +456,88 @@ def test_a_configured_agents_claude_directory_comes_from_its_config_not_the_call
         found = (own.reachable(session), callers.reachable(session))
 
     assert found == (True, False)
+
+
+def test_wire_forwards_on_refusal_for_endpoint_claude_codex_and_antigravity(
+    tmp_path: Path, short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = short_tmp / "rt"
+    runtime.mkdir(mode=0o700)
+    claude_home = tmp_path / "claude"
+    (claude_home / "sessions").mkdir(parents=True)
+    claude_home.chmod(0o700)
+    (claude_home / "sessions").chmod(0o700)
+    (claude_home / "settings.json").write_text(json.dumps({"crossSessionInbound": "accept"}))
+    claude_sock = tmp_path / "4242.sock"
+    claude_sock.touch()
+    (claude_home / "sessions" / "4242.json").write_text(
+        json.dumps(
+            {"pid": 4242, "sessionId": CLAUDE_SESSION, "messagingSocketPath": str(claude_sock)}
+        )
+    )
+    codex_sock = tmp_path / "codex.sock"
+    codex_sock.touch()
+    agy_daemon = tmp_path / "agy-daemon"
+    agy_daemon.mkdir()
+    (agy_daemon / "cli_9999.json").write_text(
+        json.dumps({"pid": 4242, "httpPort": 9999, "csrfToken": "tok"})
+    )
+
+    monkeypatch.setattr("bellhop.routes.claude.owned_socket", lambda path: path.resolve())
+    monkeypatch.setattr("bellhop.codex_rpc.owned_socket", lambda path: path.resolve())
+    monkeypatch.setattr("bellhop.errors.own_unix_socket", lambda path: True)
+
+    def deny_unix(self: Any, address: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    def deny_http(self: Any) -> None:
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("socket.socket.connect", deny_unix)
+    monkeypatch.setattr("http.client.HTTPConnection.connect", deny_http)
+
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "BELLHOP_RUNTIME_DIR": str(runtime),
+        "CLAUDE_CONFIG_DIR": str(claude_home),
+    }
+    refused: list[str] = []
+    wired = wire(env, lambda: Config(Path("/c")), on_refusal=refused.append)
+
+    # 1. Endpoint (Pi / Claude relay)
+    pi_session = make_session("p1", harness="pi", pid=4242)
+    pi_route = wired.routes(pi_session, None)
+    assert pi_route is not None
+    assert pi_route.reachable(pi_session) is False
+    assert len(refused) == 1
+
+    # 2. Claude socket
+    refused.clear()
+    claude_session = make_session(CLAUDE_SESSION, harness="claude", pid=4242)
+    claude_route = wired.routes(claude_session, None)
+    assert claude_route is not None
+    assert claude_route.push(claude_session, "hi", interrupt=False).outcome == "busy"
+    assert any("claude-socket:" in entry for entry in refused)
+
+    # 3. Codex
+    refused.clear()
+    codex_session = make_session("t1", harness="codex", pid=4242)
+    codex_binding = Binding(
+        "nanna", "codex", "live", "t1", None, None, str(codex_sock), 4242, None, "bind", None, NOW
+    )
+    codex_route = wired.routes(codex_session, codex_binding)
+    assert codex_route is not None
+    assert codex_route.reachable(codex_session) is False
+    assert len(refused) == 1
+
+    # 4. Antigravity
+    refused.clear()
+    agy_home = tmp_path / ".gemini" / "antigravity-cli"
+    agy_home.mkdir(parents=True)
+    (agy_home / "daemon").symlink_to(agy_daemon)
+    agy_session = make_session("ag1", harness="antigravity", pid=4242, transcript_path=None)
+    agy_route = wired.routes(agy_session, None)
+    assert agy_route is not None
+    assert agy_route.reachable(agy_session) is False
+    assert len(refused) == 1
