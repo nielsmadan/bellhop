@@ -2178,7 +2178,12 @@ def test_drainer_starts_wires_on_refusal_from_tmux(
 
 
 def _claude_socket_setup(
-    process_env: dict[str, str], short_tmp: Path, tmp_path: Path, sid: str
+    process_env: dict[str, str],
+    short_tmp: Path,
+    tmp_path: Path,
+    sid: str,
+    *,
+    phase: Phase = "idle",
 ) -> tuple[dict[str, str], list[bytes], pysock.socket]:
     home = short_tmp / "h"
     sessions_dir = home / ".claude" / "sessions"
@@ -2213,11 +2218,16 @@ def _claude_socket_setup(
     runtime.mkdir(mode=0o700)
     out = tmp_path / "hls.json"
     rec = FakeHls.record(
-        "claude", sid, phase="idle", process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"}
+        "claude", sid, phase=phase, process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"}
     )
     out.write_text(json.dumps({"protocol": 1, "sessions": [rec], "problems": []}))
+    inherited = {
+        name: value
+        for name, value in process_env.items()
+        if not name.startswith("CLAUDE") and name != "BELLHOP_FAKE_ROUTES"
+    }
     env = {
-        **process_env,
+        **inherited,
         "HOME": str(home),
         "BELLHOP_RUNTIME_DIR": str(runtime),
         "BELLHOP_HOOKLINESINKER": str(FAKE_HLS),
@@ -2267,6 +2277,7 @@ def test_claude_socket_refused_then_delivered_once_in_order(
             check=False,
         )
         assert refused.returncode == 0
+        assert "claude-socket" in refused.stderr
         assert got == []
         assert is_free(Path(env["XDG_STATE_HOME"]) / "bellhop" / "drain.lock")
         assert [get_message(conn, f"bh_{n:012x}").state for n in (2, 3, 4)] == ["pending"] * 3
@@ -2285,6 +2296,45 @@ def test_claude_socket_refused_then_delivered_once_in_order(
             "body 3",
             "body 4",
         ]
+    finally:
+        conn.close()
+        srv.close()
+
+
+def test_claude_socket_refused_with_held_idle_message_leaves(
+    process_env: dict[str, str], short_tmp: Path, tmp_path: Path
+) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("sandbox-exec is macOS-only")
+    profile = tmp_path / "deny-remote-unix.sb"
+    profile.write_text("(version 1)\n(allow default)\n(deny network-outbound (remote unix))\n")
+    probe = subprocess.run(
+        ["sandbox-exec", "-f", str(profile), "/usr/bin/true"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if probe.returncode != 0 and "sandbox_apply: Operation not permitted" in probe.stderr:
+        pytest.skip("cannot nest sandbox-exec inside this sandbox")
+
+    sid = "11111111-1111-1111-1111-111111111111"
+    env, got, srv = _claude_socket_setup(process_env, short_tmp, tmp_path, sid, phase="working")
+    conn = connect(Path(env["XDG_STATE_HOME"]) / "bellhop" / "bellhop.sqlite")
+    insert_message(conn, make_message(2, target=sid, urgency="idle", created_at=datetime.now(UTC)))
+    drain_cmd = [sys.executable, "-I", "-m", "bellhop", "_drain"]
+    try:
+        refused = subprocess.run(
+            ["sandbox-exec", "-f", str(profile), *drain_cmd],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert refused.returncode == 0
+        assert got == []
+        assert is_free(Path(env["XDG_STATE_HOME"]) / "bellhop" / "drain.lock")
+        assert get_message(conn, "bh_000000000002").state == "pending"
     finally:
         conn.close()
         srv.close()
