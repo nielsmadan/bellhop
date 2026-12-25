@@ -2577,3 +2577,132 @@ def test_main_takes_the_initial_look_before_reading_the_build(
 
     assert asked == [True]
     assert seen == [None, Successor("build-2", ("/py",))]
+
+
+def test_antigravity_start_prompt_confirms_with_receipt_and_stays_sent_without_it(
+    tmp_path: Path, world: World
+) -> None:
+    from bellhop.transcripts.antigravity import root_path  # noqa: PLC0415
+
+    sid_ok = "11111111-1111-1111-1111-111111111111"
+    transcript = (
+        tmp_path / "brain" / sid_ok / ".system_generated" / "logs" / "transcript_full.jsonl"
+    )
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("")
+    resolved = transcript.resolve()
+    gen = ProcessGeneration(8181, "2026-11-13T09:00:00Z")
+    session = replace(
+        world.sessions[0],
+        session_id=sid_ok,
+        harness="antigravity",
+        pid=8181,
+        generation=gen,
+        transcript_path=resolved,
+    )
+    assert root_path(session) == resolved
+    starting = Binding(
+        "ki", "antigravity", "starting", None, None, None, None, None, None, "launch", None, NOW
+    )
+    begin_start(
+        world.conn,
+        starting,
+        make_message(1, target_kind="agent", target="ki", harness="antigravity", route="launch"),
+        NOW,
+    )
+    live = replace(starting, state="live", session_id=sid_ok, pid=8181)
+    world.sessions = [session]
+    deps = replace(world.deps, starts=lambda b, s, now: Progress("ready", "", live))
+
+    tick(deps, State())
+    sent = get_message(world.conn, FIRST)
+    assert (sent.state, sent.generation, sent.transcript) == ("sent", gen, resolved)
+
+    record = {
+        "type": "USER_INPUT",
+        "source": "USER_EXPLICIT",
+        "status": "DONE",
+        "content": f"<USER_REQUEST>\n[bellhop {FIRST} from sender] body 1\n</USER_REQUEST>",
+    }
+    transcript.write_text(json.dumps(record) + "\n")
+    tick(deps, State())
+    assert get_message(world.conn, FIRST).state == "confirmed"
+
+    sid_no_root = "22222222-2222-2222-2222-222222222222"
+    starting_two = replace(starting, agent="ki2")
+    begin_start(
+        world.conn,
+        starting_two,
+        make_message(2, target_kind="agent", target="ki2", harness="antigravity", route="launch"),
+        NOW,
+    )
+    live_two = replace(starting_two, state="live", session_id=sid_no_root, pid=8282)
+    world.sessions = [replace(session, session_id=sid_no_root, transcript_path=None)]
+    deps_two = replace(world.deps, starts=lambda b, s, now: Progress("ready", "", live_two))
+    tick(deps_two, State())
+    assert get_message(world.conn, make_message(2).id).state == "sent"
+
+
+def test_drainer_delivers_pending_antigravity_agent_message_after_process_replacement(
+    tmp_path: Path, world: World
+) -> None:
+    sid_one = "11111111-1111-1111-1111-111111111111"
+    sid_two = "22222222-2222-2222-2222-222222222222"
+    t1 = tmp_path / "brain" / sid_one / ".system_generated" / "logs" / "transcript_full.jsonl"
+    t2 = tmp_path / "brain" / sid_two / ".system_generated" / "logs" / "transcript_full.jsonl"
+    for p in (t1, t2):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("")
+    g1 = ProcessGeneration(8181, "2026-11-13T09:00:00Z")
+    g2 = ProcessGeneration(8282, "2026-11-13T09:05:00Z")
+    s1 = replace(
+        world.sessions[0],
+        session_id=sid_one,
+        harness="antigravity",
+        pid=8181,
+        generation=g1,
+        transcript_path=t1.resolve(),
+    )
+    s2 = replace(
+        world.sessions[0],
+        session_id=sid_two,
+        harness="antigravity",
+        pid=8282,
+        generation=g2,
+        transcript_path=t2.resolve(),
+    )
+    b1 = Binding(
+        "ki", "antigravity", "live", sid_one, 8181, NOW, None, None, None, "bind", None, NOW
+    )
+    save_binding_unless(world.conn, b1, lambda _: False)
+    insert_message(
+        world.conn, make_message(1, target_kind="agent", target="ki", harness="antigravity")
+    )
+    world.sessions = [s1]
+    world.table = {8181: Proc(8181, 1, NOW)}
+    world.route = FakeRoute(outcomes=["busy", "accepted"])
+    state = State()
+    tick(world.deps, state)
+    assert get_message(world.conn, FIRST).state == "pending"
+
+    b2 = replace(b1, session_id=sid_two, pid=8282)
+    save_binding_unless(world.conn, b2, lambda _: False)
+    world.sessions = [s2]
+    world.table = {8282: Proc(8282, 1, NOW)}
+    deps = replace(world.deps, now=lambda: NOW + timedelta(seconds=5))
+    tick(deps, state)
+    sent = get_message(world.conn, FIRST)
+    assert (sent.state, sent.session_id, sent.generation) == ("sent", sid_two, g2)
+    t2.write_text(
+        json.dumps(
+            {
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "status": "DONE",
+                "content": f"<USER_REQUEST>\n{world.route.pushes[-1][1]}\n</USER_REQUEST>",
+            }
+        )
+        + "\n"
+    )
+    tick(deps, state)
+    assert get_message(world.conn, FIRST).state == "confirmed"

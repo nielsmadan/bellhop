@@ -68,7 +68,7 @@ Returned by `send` (`message`), and in lists by `status`, `settle` and `inbox` (
 | `target.agent` | the agent name for an agent target, else null |
 | `target.session_id` | the session id: the target itself for a session target; for an agent target, the session it was live in when stored, then the session it was pushed to (null while the agent has no live session) |
 | `target.harness` | `claude`, `codex`, `pi` or `antigravity`, or null when unknown |
-| `target.process_generation` | Antigravity session targets only: `null` until Bellhop captures the process on a push attempt, otherwise `{ "pid": <positive integer>, "started_at": <UTC RFC 3339 string> }`. Compare both fields with the process independently observed at launch. Enqueue time is not the pin. A deferred attempt retains its pin for a receipt-aware retry; a different observed generation fails that message. A pre-receipt writer claiming the retry clears the pin even if it delivers. Unpinned attempts are not backfilled. |
+| `target.process_generation` | Antigravity targets only: `null` until Bellhop captures the process on a push attempt (or when a start finishes), otherwise `{ "pid": <positive integer>, "started_at": <UTC RFC 3339 string> }`. For a session target, compare both fields with the process independently observed at launch; a different observed generation fails a retry. For an agent target, a retry on a replacement process pins the new generation and checkpoint. Enqueue time is not the pin. A pre-receipt writer claiming the retry clears the pin even if it delivers. Unpinned session attempts are not backfilled. |
 | `target.title` | the session's title when it was stored, or null |
 
 States:

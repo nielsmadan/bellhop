@@ -15,6 +15,7 @@ from bellhop.errors import BellhopError
 from bellhop.files import drop_planted, open_private
 from bellhop.models import (
     Binding,
+    Harness,
     Message,
     MessageState,
     ProcessGeneration,
@@ -580,6 +581,7 @@ class Push:
     generation: ProcessGeneration | None = None
     transcript_prefix: str | None = None
     envelope_waiting: int | None = None
+    harness: Harness | None = None
 
 
 def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) -> bool:
@@ -592,13 +594,19 @@ def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) 
         if row is None:
             return False
         prior = _message(row)
-        if prior.generation is not None and prior.generation != push.generation:
+        if (
+            prior.target_kind == "session"
+            and prior.generation is not None
+            and prior.generation != push.generation
+        ):
             return False
-        native = prior.harness == "antigravity"
+        actual_harness = push.harness or prior.harness
+        native = actual_harness == "antigravity"
         conn.execute(
-            """UPDATE messages SET state = 'sending', session_id = ?, route = ?,
+            """UPDATE messages SET state = 'sending', harness = ?, session_id = ?, route = ?,
             transcript_offset = ?, transcript = ?, sent_at = ? WHERE seq = ?""",
             (
+                actual_harness,
                 push.session_id,
                 push.route,
                 None if native else push.offset,
@@ -610,7 +618,9 @@ def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) 
         if (
             native
             and push.generation is not None
-            and (prior.route is None or prior.generation is not None)
+            and (
+                prior.route is None or prior.generation is not None or prior.target_kind == "agent"
+            )
         ):
             if not _has_receipts(conn):
                 conn.execute(RECEIPTS)
@@ -698,7 +708,7 @@ def pending_idle(
 
 
 def fail_replaced_retry(conn: sqlite3.Connection, message: Message, now: datetime) -> None:
-    if message.generation is None:
+    if message.target_kind != "session" or message.generation is None:
         return
     with write(conn):
         conn.execute(
@@ -982,15 +992,40 @@ def finish_start(
     after: Binding,
     now: datetime,
     transcript: Path | None = None,
+    generation: ProcessGeneration | None = None,
 ) -> bool:
-    return _update_start(
-        conn,
-        before,
-        after,
-        """state = 'sent', session_id = ?, sent_at = ?, detail = ?, transcript_offset = 0,
-        transcript = ?""",
-        [after.session_id, iso(now), STARTED_DETAIL, str(transcript) if transcript else None],
-    )
+    if after.harness != "antigravity":
+        return _update_start(
+            conn,
+            before,
+            after,
+            """state = 'sent', session_id = ?, sent_at = ?, detail = ?, transcript_offset = 0,
+            transcript = ?""",
+            [after.session_id, iso(now), STARTED_DETAIL, str(transcript) if transcript else None],
+        )
+    with write(conn):
+        if get_binding(conn, before.agent) != before:
+            return False
+        put_binding(conn, after)
+        row = conn.execute(
+            f"SELECT seq FROM messages WHERE {LAUNCHED_WHERE}", (before.agent, LAUNCH_ROUTE)
+        ).fetchone()
+        conn.execute(
+            f"""UPDATE messages SET state = 'sent', session_id = ?, sent_at = ?, detail = ?,
+            transcript_offset = NULL, transcript = NULL WHERE {LAUNCHED_WHERE}""",
+            (after.session_id, iso(now), STARTED_DETAIL, before.agent, LAUNCH_ROUTE),
+        )
+        if row is not None and generation is not None and transcript is not None:
+            if not _has_receipts(conn):
+                conn.execute(RECEIPTS)
+                conn.execute(CLAIM_FENCE)
+            conn.execute(
+                """INSERT OR REPLACE INTO antigravity_receipts
+                (seq, target_pid, target_started_at, root_path, root_offset,
+                 transcript_prefix, envelope_waiting) VALUES (?, ?, ?, ?, 0, NULL, NULL)""",
+                (row["seq"], generation.pid, generation.started_at, str(transcript)),
+            )
+    return True
 
 
 def fail_start(

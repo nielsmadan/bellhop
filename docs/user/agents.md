@@ -163,8 +163,7 @@ id; Codex: the thread on its own app server whose first message is the prompt) a
 answers (the relay, the extension or the app server). The binding then goes `live` with the
 session's process, the first message becomes `sent` (detail `started with this prompt`), and the
 queue drains. The drainer then confirms the first message like any other, from the new
-session's transcript, so it reaches `confirmed`. Messages to an Antigravity agent (including its
-first message) stay `sent`, while messages to an Antigravity session can reach `confirmed`.
+session's transcript, so it reaches `confirmed`.
 
 ## Failures
 
