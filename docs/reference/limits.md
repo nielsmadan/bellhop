@@ -86,7 +86,11 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   by the store or by a file in the state or runtime directory, and it finishes a start only on
   the tmux server `config.toml` names. A drainer that cannot run
   hooklinesinker shows as a failed `drainer` check in `bellhop doctor`, with its pid: stop it, and
-  the next ordinary bellhop command starts a fresh one in that command's environment.
+  the next ordinary bellhop command starts a fresh one in that command's environment. A drainer
+  whose sandbox refuses a route or `tmux` finishes its current pass (delivering through any
+  allowed routes, keeping refused messages `pending` and refused starts `starting`), records the
+  refusal in the trace and `bellhop doctor`, releases its lock, and exits instead of handing over,
+  so the next ordinary bellhop command from an allowed session starts a drainer that can deliver.
   [Running bellhop inside a sandbox](../user/sandboxing.md) covers what that means for grants.
 
 - **A hard link planted beside the store in the moment before SQLite opens it is not caught.**

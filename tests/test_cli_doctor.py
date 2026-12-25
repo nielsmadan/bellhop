@@ -615,3 +615,31 @@ def test_doctor_fails_only_for_an_antigravity_server_that_does_not_answer(
             ),
         ),
     )
+
+
+def test_doctor_reports_when_a_drainer_left_because_it_was_refused(
+    fake_hls: FakeHls, capsys: pytest.CaptureFixture[str], runtime: Path
+) -> None:
+    fake_hls.respond([])
+    path = status_path(os.environ)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    detail = "claude-socket: /tmp/42.sock: Operation not permitted"
+    write_status(path, DrainStatus(4242, "2026-11-14T09:00:00Z", None, refused=detail))
+
+    code_idle = main(["doctor", "--json"])
+    idle_check = checks(json.loads(capsys.readouterr().out))["drainer"]
+    assert (code_idle, idle_check) == (
+        0,
+        (True, f"drainer 4242 left because it was refused: {detail}"),
+    )
+
+    conn = connect(path.parent / "bellhop.sqlite")
+    insert_message(conn, make_message(1, target="s1"))
+    conn.close()
+
+    code_waiting = main(["doctor", "--json"])
+    waiting_check = checks(json.loads(capsys.readouterr().out))["drainer"]
+    assert (code_waiting, waiting_check) == (
+        1,
+        (False, f"drainer 4242 left because it was refused: {detail}"),
+    )

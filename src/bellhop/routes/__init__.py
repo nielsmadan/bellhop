@@ -50,6 +50,7 @@ class RouteSetup:
     claude_dir: Callable[[Session, Binding | None], Path | None] = lambda session, binding: None
     antigravity_daemon_dir: Callable[[Session], Path | None] = lambda session: None
     antigravity_lookups: Lookups = field(default_factory=Lookups)
+    on_refusal: Callable[[str], None] | None = None
 
 
 ENDPOINTS: Mapping[Harness, EndpointKind] = {
@@ -100,7 +101,9 @@ def route_finder(setup: RouteSetup) -> RouteFinder:
 
     def find(session: Session, binding: Binding | None) -> Route | None:
         if session.harness == "claude" and "claude" in endpoints:
-            direct = ClaudeSocketRoute(lambda target: setup.claude_dir(target, binding))
+            direct = ClaudeSocketRoute(
+                lambda target: setup.claude_dir(target, binding), on_refusal=setup.on_refusal
+            )
             return ClaudeRoute(endpoints["claude"], direct, session)
         if session.harness in endpoints:
             return endpoints[session.harness]

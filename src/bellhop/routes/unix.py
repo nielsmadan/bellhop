@@ -2,14 +2,15 @@ import contextlib
 import json
 import socket
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from bellhop.codes import RUNTIME_DIR_UNSAFE
-from bellhop.errors import BellhopError
+from bellhop.errors import BellhopError, is_own_socket_refusal
 from bellhop.models import PushOutcome, PushResult
+from bellhop.text import reason
 
 type When = Literal["boundary", "interrupt"]
 
@@ -92,11 +93,20 @@ def read_reply(conn: socket.socket, deadline: float, limit: int = REPLY_LIMIT) -
     return data.split(b"\n", 1)[0].decode("utf-8", errors="replace")
 
 
-def write(conn: socket.socket, path: Path, payload: bytes, deadline: float) -> PushResult | None:
+def write(
+    conn: socket.socket,
+    path: Path,
+    payload: bytes,
+    deadline: float,
+    *,
+    on_refusal: Callable[[str], None] | None = None,
+) -> PushResult | None:
     try:
         conn.settimeout(remaining(deadline))
         conn.connect(str(path))
     except OSError as error:
+        if on_refusal is not None and is_own_socket_refusal(path, error):
+            on_refusal(f"{path}: {reason(error)}")
         return PushResult("busy", f"endpoint not listening: {error.strerror or error}")
     try:
         conn.settimeout(remaining(deadline))
@@ -108,10 +118,17 @@ def write(conn: socket.socket, path: Path, payload: bytes, deadline: float) -> P
     return None
 
 
-def exchange(path: Path, header: str, text: str, *, timeout: float = REPLY_SECONDS) -> PushResult:
+def exchange(
+    path: Path,
+    header: str,
+    text: str,
+    *,
+    timeout: float = REPLY_SECONDS,
+    on_refusal: Callable[[str], None] | None = None,
+) -> PushResult:
     deadline = time.monotonic() + timeout
     with socket.socket(socket.AF_UNIX) as conn:
-        unwritten = write(conn, path, f"{header}\n{text}".encode(), deadline)
+        unwritten = write(conn, path, f"{header}\n{text}".encode(), deadline, on_refusal=on_refusal)
         if unwritten is not None:
             return unwritten
         try:
@@ -125,6 +142,11 @@ def exchange(path: Path, header: str, text: str, *, timeout: float = REPLY_SECON
     return parse_reply(reply)
 
 
-def ping(path: Path, *, timeout: float = REPLY_SECONDS) -> Pong | None:
-    result = exchange(path, "ping", "", timeout=timeout)
+def ping(
+    path: Path,
+    *,
+    timeout: float = REPLY_SECONDS,
+    on_refusal: Callable[[str], None] | None = None,
+) -> Pong | None:
+    result = exchange(path, "ping", "", timeout=timeout, on_refusal=on_refusal)
     return parse_pong(result.detail) if result.outcome == "accepted" else None

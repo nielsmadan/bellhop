@@ -21,6 +21,13 @@ or `bellhop launch`, outside the sandbox: `bellhop doctor` in a plain terminal s
 when messages wait and none runs. Any bellhop command that finds work can start one, so with
 sandboxed senders active this is not always under your control.
 
+If a drainer started from a sandbox is refused by that sandbox (`EPERM` or `EACCES` connecting to
+your own socket or Antigravity's server, or `tmux` refused during a start check), it delivers
+what it can in that one pass, leaves refused messages `pending` and refused starts `starting`,
+records the refusal in `trace.jsonl` and `bellhop doctor`, releases its lock, and exits without
+handing over. The next ordinary bellhop command from an allowed session then starts a drainer
+that delivers them.
+
 The store and the state and runtime directories may be writable by a sandboxed agent while an
 unsandboxed drainer reads them. Nothing written there makes the drainer do more than deliver its
 text under the sender name the row carries:

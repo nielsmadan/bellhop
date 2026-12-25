@@ -3,9 +3,11 @@ import json
 import os
 import select
 import signal
+import socket as pysock
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -42,7 +44,7 @@ from bellhop.drain import (
 )
 from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
-from bellhop.launch import Progress, StartCheck, expired, failure
+from bellhop.launch import Progress, StartCheck, expired, failure, start_checker
 from bellhop.models import (
     Binding,
     Harness,
@@ -66,6 +68,7 @@ from bellhop.store import (
     save_binding_unless,
     settle_pending,
 )
+from bellhop.tmux import Tmux
 from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
 from conftest import FAKE_HLS, NOW, STARTED, FakeHls, FakeTmux, make_message, make_session
@@ -1827,3 +1830,271 @@ def test_a_status_from_a_newer_build_is_read_without_the_fields_it_added(tmp_pat
     path.write_text(json.dumps(status))
 
     assert read_status(env) == DrainStatus(7, "t", None)
+
+
+def test_a_refused_drainer_leaves_after_one_pass_and_next_delivers_in_order(
+    world: World, tmp_path: Path
+) -> None:
+    world.sessions = [make_session("s1", harness="claude", pid=4242)]
+    insert_message(world.conn, make_message(1, target="s1", body="first"))
+    insert_message(world.conn, make_message(2, target="s1", body="second"))
+
+    refusals: list[str] = []
+    traced: list[tuple[str, dict[str, object]]] = []
+    recorded_status: list[Sequence[str]] = []
+
+    def emit(event: str, /, **fields: object) -> None:
+        traced.append((event, fields))
+
+    class RefusingRoute(FakeRoute):
+        def push(self, session: Session, text: str, *, interrupt: bool) -> PushResult:
+            refusals.append("claude-socket: /tmp/4242.sock: Operation not permitted")
+            return PushResult("busy", "claude's messaging socket: Operation not permitted")
+
+    lock_file = tmp_path / "drain.lock"
+    lock1 = DrainLock(lock_file)
+    assert lock1.try_acquire()
+    deps1 = replace(
+        world.deps,
+        routes=lambda s, b: RefusingRoute(),
+        trace=emit,
+        refused=refusals,
+        on_refused=lambda reasons: recorded_status.append(list(reasons)),
+    )
+    code1 = run(deps1, lock1)
+
+    assert code1 == 0
+    assert world.sleeps == []
+    assert recorded_status == [["claude-socket: /tmp/4242.sock: Operation not permitted"]]
+    assert any(event == "refused" for event, _ in traced)
+    assert [get_message(world.conn, f"bh_{n:012x}").state for n in (1, 2)] == [
+        "pending",
+        "pending",
+    ]
+    lock1.close()
+
+    # Second drainer acquires the freed lock and delivers each message once, in order.
+    lock2 = DrainLock(lock_file)
+    assert lock2.try_acquire()
+    code2 = run(world.deps, lock2)
+    lock2.close()
+
+    assert code2 == 0
+    assert [get_message(world.conn, f"bh_{n:012x}").state for n in (1, 2)] == ["sent", "sent"]
+    assert [body for _, body, _ in world.route.pushes] == [
+        "[bellhop bh_000000000001 from enki] first",
+        "[bellhop bh_000000000002 from enki] second",
+    ]
+
+
+def test_a_drainer_refused_by_one_route_delivers_through_another_before_leaving(
+    world: World, tmp_path: Path
+) -> None:
+    world.sessions = [
+        make_session("s1", harness="claude", pid=4242),
+        make_session("s2", harness="pi", pid=4343),
+    ]
+    insert_message(world.conn, make_message(1, target="s1", body="blocked"))
+    insert_message(world.conn, make_message(2, target="s2", body="allowed"))
+
+    refusals: list[str] = []
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("claude-relay: Operation not permitted")
+            return False
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    assert lock.try_acquire()
+    deps = replace(
+        world.deps,
+        routes=lambda s, b: RefusingRoute() if s.session_id == "s1" else world.route,
+        refused=refusals,
+    )
+    code = run(deps, lock)
+    lock.close()
+
+    assert code == 0
+    assert world.sleeps == []
+    assert get_message(world.conn, "bh_000000000001").state == "pending"
+    assert get_message(world.conn, "bh_000000000002").state == "sent"
+
+
+def test_a_refused_drainer_leaves_instead_of_handing_over(world: World, tmp_path: Path) -> None:
+    world.sessions = [make_session("s1", harness="claude", pid=4242)]
+    insert_message(world.conn, make_message(1, target="s1", body="hi"))
+
+    refusals: list[str] = []
+    handed_over: list[Successor] = []
+    calls = [0]
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("codex-app-server: Operation not permitted")
+            return False
+
+    def next_successor(now: datetime) -> Successor | None:
+        calls[0] += 1
+        return Successor("b2", ("/bin/true",)) if calls[0] > 1 else None
+
+    lock = DrainLock(tmp_path / "drain.lock")
+    assert lock.try_acquire()
+    deps = replace(
+        world.deps,
+        routes=lambda s, b: RefusingRoute(),
+        successor=next_successor,
+        hand_over=handed_over.append,
+        refused=refusals,
+    )
+    code = run(deps, lock)
+    lock.close()
+
+    assert code == 0
+    assert handed_over == []
+    assert world.sleeps == []
+
+
+def test_a_refused_drainer_started_again_makes_no_loop(world: World, tmp_path: Path) -> None:
+    world.sessions = [make_session("s1", harness="claude", pid=4242)]
+    insert_message(world.conn, make_message(1, target="s1", body="hi"))
+
+    refusals: list[str] = []
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("claude-relay: Operation not permitted")
+            return False
+
+    lock_file = tmp_path / "drain.lock"
+    for _ in range(3):
+        refusals.clear()
+        lock = DrainLock(lock_file)
+        assert lock.try_acquire()
+        deps = replace(world.deps, routes=lambda s, b: RefusingRoute(), refused=refusals)
+        assert run(deps, lock) == 0
+        lock.close()
+    assert world.sleeps == []
+
+
+def test_a_start_refused_tmux_stays_starting_and_next_drainer_completes_it(
+    world: World, tmp_path: Path, fake_tmux: FakeTmux
+) -> None:
+    binding = Binding(
+        "enki",
+        "claude",
+        "starting",
+        "s1",
+        None,
+        None,
+        None,
+        None,
+        "-L bellhop-test enki:%0",
+        "launch",
+        None,
+        NOW - timedelta(seconds=120),
+    )
+    begin_start(world.conn, binding, make_message(1, target_kind="agent", target="enki"), NOW)
+    world.sessions = [make_session("s1", harness="claude", pid=4242)]
+    fake_tmux.show("Claude Code\n")
+    fake_tmux.refuse_connection()
+
+    refusals: list[str] = []
+    checker1 = start_checker(
+        world.conn,
+        lambda s, b: world.route,
+        lambda socket: Tmux(socket, fake_tmux.executable),
+        on_refusal=refusals.append,
+    )
+    lock_file = tmp_path / "drain.lock"
+    lock1 = DrainLock(lock_file)
+    assert lock1.try_acquire()
+    deps1 = replace(world.deps, starts=checker1, refused=refusals)
+    assert run(deps1, lock1) == 0
+    lock1.close()
+
+    still_starting = get_binding(world.conn, "enki")
+    assert still_starting is not None
+    assert still_starting.state == "starting"
+    assert len(refusals) == 1
+
+    # Remove tmux refusal: next drainer completes the start.
+    (fake_tmux.directory / "refused").unlink()
+    checker2 = start_checker(
+        world.conn,
+        lambda s, b: world.route,
+        lambda socket: Tmux(socket, fake_tmux.executable),
+    )
+    lock2 = DrainLock(lock_file)
+    assert lock2.try_acquire()
+    deps2 = replace(world.deps, starts=checker2)
+    assert run(deps2, lock2) == 0
+    lock2.close()
+
+    live = get_binding(world.conn, "enki")
+    assert live is not None
+    assert live.state == "live"
+
+
+def test_sandbox_exec_refused_drainer_leaves_and_next_delivers(
+    process_env: dict[str, str], short_tmp: Path, tmp_path: Path
+) -> None:
+    if sys.platform != "darwin":
+        pytest.skip("sandbox-exec is macOS-only")
+    profile = tmp_path / "deny-unix.sb"
+    profile.write_text("(version 1)\n(allow default)\n(deny network-outbound (remote unix))\n")
+    sandboxed = ["sandbox-exec", "-f", str(profile)]
+    probe = subprocess.run([*sandboxed, "/usr/bin/true"], capture_output=True, check=False)
+    if probe.returncode != 0:
+        pytest.skip("cannot nest sandbox-exec inside this sandbox")
+
+    record = FakeHls.record(
+        "pi", "s1", process={"pid": os.getpid(), "startedAt": "2026-11-13T09:00:00Z"}
+    )
+    Path(process_env["FAKE_HLS_OUTPUT"]).write_text(
+        json.dumps({"protocol": 1, "sessions": [record], "problems": []})
+    )
+    env = {name: value for name, value in process_env.items() if name != "BELLHOP_FAKE_ROUTES"}
+    env["BELLHOP_RUNTIME_DIR"] = str(short_tmp)
+    store = Path(env["XDG_STATE_HOME"]) / "bellhop" / "bellhop.sqlite"
+    delivered: list[bytes] = []
+
+    def serve(server: pysock.socket) -> None:
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            with conn:
+                data = conn.recv(4096)
+                if data.startswith(b"ping"):
+                    conn.sendall(b'ok pong {"wire":2,"session":"s1"}\n')
+                else:
+                    delivered.append(data)
+                    conn.sendall(b"ok delivered\n")
+
+    drain = [sys.executable, "-I", "-m", "bellhop", "_drain"]
+    with pysock.socket(pysock.AF_UNIX) as server:
+        server.bind(str(short_tmp / f"pi-{os.getpid()}.sock"))
+        server.listen(8)
+        threading.Thread(target=serve, args=(server,), daemon=True).start()
+
+        refused = subprocess.run(
+            [*sandboxed, *drain], env=env, capture_output=True, text=True, timeout=20, check=False
+        )
+        status = read_status(env)
+        assert (refused.returncode, delivered) == (0, [])
+        assert status is not None
+        assert "Operation not permitted" in (status.refused or "")
+        assert is_free(store.parent / "drain.lock")
+
+        second = subprocess.Popen(drain, env=env, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 15
+            while not delivered and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(2)
+        finally:
+            second.terminate()
+            second.wait(5)
+    assert len(delivered) == 1
+    assert b"body 1" in delivered[0]

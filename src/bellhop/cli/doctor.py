@@ -273,10 +273,13 @@ def drainer_build(status: DrainStatus, asking: str | None) -> str:
     return f"another build, {status.build}; this one is {asking}"
 
 
-def _drainer_health(ctx: Context) -> list[Check]:
+def _drainer_health(ctx: Context, *, waiting: bool = False) -> list[Check]:
     status = read_status(ctx.env)
     running = status is not None and lock_owner(ctx.env) == status.pid
     if not running or status is None or not drainer_running(ctx.env):
+        if status is not None and status.refused is not None:
+            detail = f"drainer {status.pid} left because it was refused: {status.refused}"
+            return [Check("drainer", not waiting, detail)]
         return []
     if status.hls_ok is False:
         detail = (
@@ -318,10 +321,12 @@ def run_checks(ctx: Context) -> tuple[list[Check], Path | None]:
     state = _dir_check("state directory", state_dir(ctx.env))
     runtime, runtime_path = _runtime(ctx)
     checks = [hls, state, runtime, store, *_fake_routes(ctx)]
+    waiting = False
     if store.ok:
+        waiting = orphaned(ctx.conn) > 0
         checks.append(_work(ctx))
     try:
-        checks += _drainer_health(ctx)
+        checks += _drainer_health(ctx, waiting=waiting)
     except OSError as error:
         checks.append(Check("drainer", False, f"cannot check the drainer: {error}"))
     if runtime_path is not None and runtime.ok:

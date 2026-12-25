@@ -161,6 +161,10 @@ def stay(successor: Successor) -> None:
     return None
 
 
+def no_refused(reasons: Sequence[str]) -> None:
+    return None
+
+
 @dataclass(frozen=True)
 class Deps:
     conn: sqlite3.Connection
@@ -174,6 +178,8 @@ class Deps:
     trace: Emit = quiet
     successor: Callable[[datetime], Successor | None] = no_successor
     hand_over: Callable[[Successor], None] = stay
+    refused: Sequence[str] = ()
+    on_refused: Callable[[Sequence[str]], None] = no_refused
 
 
 class Pushed(NamedTuple):
@@ -500,6 +506,13 @@ def run(deps: Deps, lock: Lock, state: State | None = None) -> int:
             print(f"bellhop: drainer: {error}; retrying in {delay:g}s", file=sys.stderr, flush=True)
             if state.failures == 1:
                 deps.trace("hls", error=str(error))
+        if deps.refused:
+            summary = "; ".join(deps.refused)
+            deps.on_refused(deps.refused)
+            deps.trace("refused", reasons=list(deps.refused), detail=summary)
+            print(f"bellhop: drainer: refused ({summary}); leaving", file=sys.stderr, flush=True)
+            lock.release()
+            return 0
         deps.sleep(delay)
 
 
@@ -508,12 +521,14 @@ def drainer_starts(
     routes: RouteFinder,
     env: Mapping[str, str],
     config: Callable[[], Config],
+    *,
+    on_refusal: Callable[[str], None] | None = None,
 ) -> StartCheck:
     def server(socket: str) -> Tmux | None:
         allowed = configured_server(env, config().tmux_socket, socket)
         return tmux_for(env, socket) if allowed else None
 
-    return start_checker(conn, routes, server)
+    return start_checker(conn, routes, server, on_refusal=on_refusal)
 
 
 def keeping_config(error: Exception) -> None:
@@ -534,6 +549,7 @@ class DrainStatus:
     build: str | None = None
     follows: str | None = None
     handover_error: str | None = None
+    refused: str | None = None
 
 
 def status_path(env: Mapping[str, str]) -> Path:
@@ -801,7 +817,13 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
     watching = watch(env, came, status, started, trace)
     conn = open_store(state_dir(env))
     config = watched_config(env, on_error=keeping_config)
-    wiring = wire(env, config, trace)
+    refusals: list[str] = []
+
+    def record_refusal(detail: str) -> None:
+        if detail not in refusals:
+            refusals.append(detail)
+
+    wiring = wire(env, config, trace, on_refusal=record_refusal)
     deps = Deps(
         conn=conn,
         sessions=reporting_sessions(env, config, status),
@@ -810,15 +832,17 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
         table=process_table,
         now=lambda: datetime.now(UTC),
         sleep=time.sleep,
-        starts=drainer_starts(conn, wiring.routes, env, config),
+        starts=drainer_starts(conn, wiring.routes, env, config, on_refusal=record_refusal),
         trace=trace,
         successor=watching.successor,
         hand_over=replacing(lock, env, status, trace),
+        refused=refusals,
+        on_refused=lambda reasons: status.update(refused="; ".join(reasons)),
     )
     trace("start", build=status.current.build, handover=came.lock is not None or None)
     try:
         code = run(deps, lock, taking_over(started) if came.lock is not None else None)
-        trace("exit", exit=code)
+        trace("exit", exit=code, refused="; ".join(refusals) if refusals else None)
         return code
     except Exception as error:  # noqa: BLE001
         traceback.print_exc()
