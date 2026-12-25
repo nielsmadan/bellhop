@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from bellhop.build import Successor
+from bellhop.build import LOOK_EVERY, Followed, Look, Successor
 from bellhop.config import Config, config_path, watched_config
 from bellhop.drain import (
     PACE,
@@ -43,6 +43,7 @@ from bellhop.drain import (
     work_left,
     write_status,
 )
+from bellhop.drain import main as drain_main
 from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
 from bellhop.launch import Progress, StartCheck, expired, failure, start_checker
@@ -2338,3 +2339,45 @@ def test_claude_socket_refused_with_held_idle_message_leaves(
     finally:
         conn.close()
         srv.close()
+
+
+def test_main_takes_the_initial_look_before_reading_the_build(
+    process_env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher_path = tmp_path / "bin" / "bellhop"
+    current_look: list[Look] = [((str(launcher_path), (1, 1, 1, 1)),)]
+    upgraded_look: Look = ((str(launcher_path), (2, 2, 2, 2)),)
+
+    def fake_build_of() -> str:
+        current_look[0] = upgraded_look
+        return "build-1"
+
+    asked: list[bool] = []
+
+    def fake_successor_of(target: Followed, given_env: dict[str, str]) -> Successor:
+        asked.append(True)
+        return Successor("build-2", ("/py",))
+
+    seen: list[Successor | None] = []
+
+    def fake_run(deps: Deps, lock: DrainLock, state: State | None = None) -> int:
+        first_at = deps.now() + LOOK_EVERY + timedelta(seconds=1)
+        seen.append(deps.successor(first_at))
+        seen.append(deps.successor(first_at + LOOK_EVERY + timedelta(seconds=1)))
+        return 0
+
+    monkeypatch.setattr("bellhop.drain.follows", lambda given_env, came: Followed(launcher_path))
+    monkeypatch.setattr("bellhop.drain.leads_here", lambda target, executable: True)
+    monkeypatch.setattr("bellhop.drain.look", lambda targets: current_look[0])
+    monkeypatch.setattr("bellhop.drain.build_of", fake_build_of)
+    monkeypatch.setattr("bellhop.drain.successor_of", fake_successor_of)
+    monkeypatch.setattr("bellhop.drain.run", fake_run)
+
+    cwd = os.getcwd()
+    try:
+        assert drain_main(process_env, ["--from", str(launcher_path)]) == 0
+    finally:
+        os.chdir(cwd)
+
+    assert asked == [True]
+    assert seen == [None, Successor("build-2", ("/py",))]

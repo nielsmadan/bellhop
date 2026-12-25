@@ -783,7 +783,13 @@ def first_status(env: Mapping[str, str], came: Origin, started: datetime) -> Dra
 
 
 def watch(
-    env: Mapping[str, str], came: Origin, status: StatusFile, now: datetime, trace: Emit
+    env: Mapping[str, str],
+    came: Origin,
+    status: StatusFile,
+    now: datetime,
+    trace: Emit,
+    *,
+    first: Look | None = None,
 ) -> Watch:
     def looking() -> Look:
         return look((follows(env, came).name, came.started_through))
@@ -795,8 +801,8 @@ def watch(
 
     build = status.current.build
     misled = came.expected is not None and came.expected != build
-    first = looking()
-    known = first if misled or leads_here(follows(env, came).name, sys.executable) else None
+    initial = looking() if first is None else first
+    known = initial if misled or leads_here(follows(env, came).name, sys.executable) else None
     return Watch(
         build, looking, lambda: successor_of(follows(env, came), env), report, known=known, now=now
     )
@@ -848,8 +854,9 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
     lock.record_owner()
     started = datetime.now(UTC)
     trace = tracer(env, "drain")
+    first = look((follows(env, came).name, came.started_through))
     status = StatusFile(status_path(env), first_status(env, came, started))
-    watching = watch(env, came, status, started, trace)
+    watching = watch(env, came, status, started, trace, first=first)
     conn = open_store(state_dir(env))
     config = watched_config(env, on_error=keeping_config)
     refusals: list[str] = []
