@@ -25,8 +25,12 @@ If a drainer started from a sandbox is refused by that sandbox (`EPERM` or `EACC
 your own socket or Antigravity's server, or `tmux` refused during a start check), it delivers
 what it can in that one pass, leaves refused messages `pending` and refused starts `starting`,
 records the refusal in `trace.jsonl` and `bellhop doctor`, releases its lock, and exits without
-handing over. The next ordinary bellhop command from an allowed session then starts a drainer
-that delivers them.
+handing over. When it starts, the drainer also checks that it can connect to a unix socket in the
+runtime directory, and leaves after one pass if that is refused; this holds even where only unix
+sockets are denied and Antigravity (which is reached over TCP) could still be delivered to, so a
+refused message stays `pending` until a `bellhop` command outside such a sandbox starts another
+drainer. The next ordinary bellhop command from an allowed session then starts a drainer that
+delivers them.
 
 The store and the state and runtime directories may be writable by a sandboxed agent while an
 unsandboxed drainer reads them. Nothing written there makes the drainer do more than deliver its

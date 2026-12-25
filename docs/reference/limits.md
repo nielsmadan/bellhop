@@ -91,6 +91,10 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   allowed routes, keeping refused messages `pending` and refused starts `starting`), records the
   refusal in the trace and `bellhop doctor`, releases its lock, and exits instead of handing over,
   so the next ordinary bellhop command from an allowed session starts a drainer that can deliver.
+  When it starts, it also checks that it can connect to a unix socket in the runtime directory, and
+  leaves after one pass if that is refused; this holds even where only unix sockets are denied and
+  Antigravity (reached over TCP) could still be delivered to, leaving waiting messages `pending`
+  until a `bellhop` command outside such a sandbox starts another drainer.
   [Running bellhop inside a sandbox](../user/sandboxing.md) covers what that means for grants.
 
 - **A hard link planted beside the store in the moment before SQLite opens it is not caught.**
