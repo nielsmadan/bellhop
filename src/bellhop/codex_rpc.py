@@ -149,6 +149,28 @@ def thread_status(read: Mapping[str, object]) -> Turn | None:
     return Turn("waiting") if names & WAITING_FLAGS else None
 
 
+@dataclass(frozen=True)
+class ThreadInfo:
+    id: str
+    preview: str | None
+    ephemeral: bool | None
+    has_parent: bool
+
+
+def thread_info(thread_id: str, read: Mapping[str, object]) -> ThreadInfo:
+    thread = read.get("thread")
+    if not isinstance(thread, dict):
+        return ThreadInfo(thread_id, preview=None, ephemeral=None, has_parent=False)
+    preview = thread.get("preview")
+    ephemeral = thread.get("ephemeral")
+    return ThreadInfo(
+        thread_id,
+        preview=preview if isinstance(preview, str) else None,
+        ephemeral=ephemeral if isinstance(ephemeral, bool) else None,
+        has_parent=thread.get("parentThreadId") is not None,
+    )
+
+
 @dataclass
 class Client:
     path: Path
@@ -244,11 +266,9 @@ class Client:
         data = self.call("thread/loaded/list", {}).get("data")
         return [str(item) for item in data] if isinstance(data, list) else []
 
-    def preview(self, thread_id: str) -> str:
+    def thread_info(self, thread_id: str) -> ThreadInfo:
         read = self.call("thread/read", {"threadId": thread_id, "includeTurns": False})
-        thread = read.get("thread")
-        preview = thread.get("preview") if isinstance(thread, dict) else None
-        return preview if isinstance(preview, str) else ""
+        return thread_info(thread_id, read)
 
     def turn(self, thread_id: str) -> Turn:
         try:

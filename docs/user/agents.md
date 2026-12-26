@@ -163,7 +163,10 @@ id; Codex: the thread on its own app server whose first message is the prompt) a
 answers (the relay, the extension or the app server). While the binding is still `starting` (and
 neither expired nor failed), `bellhop whoami` and `bellhop send`'s default sender already name the
 agent once that start evidence identifies the calling session, without changing the binding or
-routing. The binding then goes `live` with the
+routing. For Codex, before the launch prompt appears in the thread preview (such as during a
+`SessionStart` hook), naming also matches the calling session when the agent's own app server has
+no preview match and exactly one loaded non-ephemeral thread, with no parent and an empty preview;
+the start check itself still waits for the launch prompt before marking the binding `live`. The binding then goes `live` with the
 session's process, the first message becomes `sent` (detail `started with this prompt`), and the
 queue drains. The drainer then confirms the first message like any other, from the new
 session's transcript, so it reaches `confirmed`.

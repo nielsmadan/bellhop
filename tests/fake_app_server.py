@@ -42,6 +42,9 @@ class FakeAppServer:
     raw_initialize: bytes | None = None
     delay: float = 0.0
     previews: dict[str, str] = field(default_factory=dict)
+    ephemeral: dict[str, bool] = field(default_factory=dict)
+    parents: dict[str, str | None] = field(default_factory=dict)
+    raw_threads: dict[str, dict[str, object]] = field(default_factory=dict)
     calls: list[tuple[str, dict[str, object]]] = field(default_factory=list)
     answered: list[dict[str, object]] = field(default_factory=list)
     pongs: list[bytes] = field(default_factory=list)
@@ -60,14 +63,7 @@ class FakeAppServer:
         answers: dict[str, dict[str, object]] = {
             "initialize": {"result": {"userAgent": "fake"}},
             "thread/loaded/list": {"result": {"data": list(self.loaded)}},
-            "thread/read": {
-                "result": {
-                    "thread": {
-                        "status": self.thread_status(),
-                        "preview": self.previews.get(str(params.get("threadId")), ""),
-                    }
-                }
-            },
+            "thread/read": {"result": {"thread": self.thread_payload(str(params.get("threadId")))}},
             "thread/turns/list": {"result": {"data": self.turns()}},
             "turn/steer": {"result": {"turnId": params.get("expectedTurnId")}},
         }
@@ -75,6 +71,19 @@ class FakeAppServer:
             "error": {"code": -32601, "message": f"unsupported: {method}"}
         }
         return answers.get(method, unsupported)
+
+    def thread_payload(self, thread_id: str) -> dict[str, object]:
+        if thread_id in self.raw_threads:
+            return dict(self.raw_threads[thread_id])
+        thread: dict[str, object] = {
+            "status": self.thread_status(),
+            "preview": self.previews.get(thread_id, ""),
+        }
+        if thread_id in self.ephemeral:
+            thread["ephemeral"] = self.ephemeral[thread_id]
+        if thread_id in self.parents:
+            thread["parentThreadId"] = self.parents[thread_id]
+        return thread
 
     def thread_status(self) -> object:
         if self.raw_status is not None:
