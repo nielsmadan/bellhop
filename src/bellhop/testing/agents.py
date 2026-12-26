@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -110,17 +111,91 @@ def resolve_binary(agent: Agent, env: Mapping[str, str]) -> Binary:
     return Binary(agent, path, _version([str(path), "--version"], env))
 
 
-def pi_entry(shim: Path, search_path: str) -> PiEntry:
-    found = re.search(r"target=(\S+)", shim.read_text(encoding="utf-8", errors="replace"))
-    node = shutil.which("node", path=search_path)
-    if found is None or node is None:
-        raise AgentSetupError(f"cannot find the node script behind {shim}")
+def _is_executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _resolve_node(token: str, search_path: str) -> Path | None:
+    if Path(token).name != "node":
+        return None
+    if Path(token).is_absolute():
+        candidate = Path(token)
+        return candidate.resolve() if _is_executable(candidate) else None
+    found = shutil.which(token, path=search_path)
+    return Path(found).resolve() if found is not None else None
+
+
+def _pi_from_shim(shim: Path, text: str, search_path: str) -> PiEntry | None:
+    found = re.search(r"target=(\S+)", text)
+    if found is None:
+        return None
+    node = _resolve_node("node", search_path)
+    if node is None:
+        return None
     modules = shim.parent.parent
     return PiEntry(
-        Path(node).resolve(),
+        node,
         (shim.parent / found.group(1)).resolve(),
         f"{modules}:{modules / '.mise' / 'node_modules'}",
     )
+
+
+def _pi_from_shebang(shim: Path, text: str, search_path: str) -> PiEntry | None:
+    lines = text.splitlines()
+    if not lines or not lines[0].startswith("#!"):
+        return None
+    try:
+        tokens = shlex.split(lines[0][2:])
+    except ValueError:
+        return None
+    if not tokens:
+        return None
+    if Path(tokens[0]).name == "env":
+        args = [token for token in tokens[1:] if not token.startswith("-")]
+        runtime = _resolve_node(args[0], search_path) if args else None
+    else:
+        runtime = _resolve_node(tokens[0], search_path)
+    if runtime is None:
+        return None
+    return PiEntry(runtime, shim.resolve(), "")
+
+
+def _pi_from_exec(shim: Path, text: str, search_path: str) -> PiEntry | None:
+    base = shim.resolve().parent
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or not line.startswith("exec "):
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            return None
+        match tokens:
+            case ["exec", runtime_token, script_token, *_]:
+                pass
+            case _:
+                return None
+        if any(char in token for token in (runtime_token, script_token) for char in ("$", "`")):
+            return None
+        if script_token.startswith("-"):
+            return None
+        runtime = _resolve_node(runtime_token, search_path)
+        if runtime is None:
+            return None
+        return PiEntry(runtime, (base / script_token).resolve(), "")
+    return None
+
+
+def pi_entry(shim: Path, search_path: str) -> PiEntry:
+    try:
+        text = shim.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        raise AgentSetupError(f"cannot read {shim}: {error.strerror or error}") from error
+    for parser in (_pi_from_shebang, _pi_from_shim, _pi_from_exec):
+        entry = parser(shim, text, search_path)
+        if entry is not None:
+            return entry
+    raise AgentSetupError(f"cannot find the node script behind {shim}")
 
 
 def pi_launcher(layout: Layout, entry: PiEntry) -> Path:
@@ -303,7 +378,7 @@ def codex_argv(
 
 def launch_argv(
     binary: Binary,
-    sops_exec: Path,
+    sops_exec: Path | None,
     *,
     session_id: str | None = None,
     extra: Sequence[str] = (),
@@ -313,6 +388,8 @@ def launch_argv(
     tail = [prompt] if prompt is not None else []
     match binary.agent:
         case "claude":
+            if sops_exec is None:
+                raise AgentSetupError("sops-exec is required to launch claude")
             sid = ["--session-id", session_id] if session_id else []
             return [
                 str(sops_exec),
@@ -328,6 +405,8 @@ def launch_argv(
         case "codex":
             return codex_argv([str(binary.path)], CODEX_POLICY, [*extra, *tail])
         case "pi":
+            if sops_exec is None:
+                raise AgentSetupError("sops-exec is required to launch pi")
             sid = ["--session-id", session_id] if session_id else []
             return [
                 str(sops_exec),

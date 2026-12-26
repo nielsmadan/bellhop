@@ -160,6 +160,17 @@ def test_launch_argv_never_bypasses_permissions(tmp_path: Path) -> None:
     assert pi[:3] == [str(sops), "/run/bin/pi", "/cli.js"]
 
 
+def test_launch_argv_allows_codex_without_sops_exec_and_refuses_claude_and_pi(
+    tmp_path: Path,
+) -> None:
+    codex = launch_argv(Binary("codex", tmp_path / "codex", "1"), None, prompt="hi")
+    assert codex[0] == str(tmp_path / "codex")
+    with pytest.raises(AgentSetupError, match="sops-exec is required"):
+        launch_argv(Binary("claude", tmp_path / "claude", "2"), None)
+    with pytest.raises(AgentSetupError, match="sops-exec is required"):
+        launch_argv(Binary("pi", tmp_path / "pi", "1"), None, pi_prefix=["/run/bin/pi", "/cli.js"])
+
+
 def test_pi_entry_reads_the_shim_target_and_links_a_pi_named_runtime(tmp_path: Path) -> None:
     bin_dir = tmp_path / "node_modules" / ".bin"
     bin_dir.mkdir(parents=True)
@@ -178,11 +189,91 @@ def test_pi_entry_reads_the_shim_target_and_links_a_pi_named_runtime(tmp_path: P
     assert launcher.readlink() == node.resolve()
 
 
-def test_pi_entry_without_a_shim_target_is_an_error(tmp_path: Path) -> None:
+def test_pi_entry_parses_an_exec_shell_wrapper(tmp_path: Path) -> None:
+    node = tmp_path / "runtime" / "node"
+    node.parent.mkdir(parents=True)
+    node.write_text("")
+    node.chmod(0o755)
+    script = tmp_path / "pkg" / "dist" / "cli.js"
+    script.parent.mkdir(parents=True)
+    script.write_text("// cli\n")
+    wrapper = tmp_path / "opt" / "bin" / "pi"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text(f"#!/bin/sh\nexec '{node}' '{script}' \"$@\"\n")
+    link = tmp_path / "bin" / "pi"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(wrapper)
+
+    entry = pi_entry(link, "")
+
+    assert entry.runtime == node.resolve()
+    assert entry.script == script.resolve()
+    assert entry.node_path == ""
+
+
+def test_pi_entry_parses_exec_with_path_node_and_relative_script(tmp_path: Path) -> None:
+    node_dir = tmp_path / "nodebin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.write_text("")
+    node.chmod(0o755)
+    wrapper = tmp_path / "tools" / "bin" / "pi"
+    wrapper.parent.mkdir(parents=True)
+    wrapper.write_text('#!/bin/sh\nexec node ../dist/cli.js "$@"\n')
+
+    entry = pi_entry(wrapper, str(node_dir))
+
+    assert entry.runtime == node.resolve()
+    assert entry.script == (tmp_path / "tools" / "dist" / "cli.js").resolve()
+    assert entry.node_path == ""
+
+
+def test_pi_entry_parses_direct_node_shebang_scripts(tmp_path: Path) -> None:
+    node_dir = tmp_path / "nodebin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.write_text("")
+    node.chmod(0o755)
+
+    env_script = tmp_path / "pkg" / "cli.js"
+    env_script.parent.mkdir(parents=True)
+    env_script.write_text("#!/usr/bin/env node\nconst target=other;\nconsole.log('hi')\n")
+    link = tmp_path / "bin" / "pi"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(env_script)
+
+    entry = pi_entry(link, str(node_dir))
+    assert entry.runtime == node.resolve()
+    assert entry.script == env_script.resolve()
+    assert entry.node_path == ""
+
+    direct = tmp_path / "direct.js"
+    direct.write_text(f"#!{node}\nconsole.log('hi')\n")
+    direct_entry = pi_entry(direct, "")
+    assert direct_entry.runtime == node.resolve()
+    assert direct_entry.script == direct.resolve()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "#!/bin/sh\n",
+        '#!/bin/sh\nexec "$NODE" /cli.js "$@"\n',
+        '#!/bin/sh\nexec python3 /cli.js "$@"\n',
+        '#!/bin/sh\nexec node --version "$@"\n',
+    ],
+)
+def test_pi_entry_without_a_supported_launcher_is_an_error(tmp_path: Path, content: str) -> None:
+    node_dir = tmp_path / "nodebin"
+    node_dir.mkdir()
+    node = node_dir / "node"
+    node.write_text("")
+    node.chmod(0o755)
     shim = tmp_path / "pi"
-    shim.write_text("#!/bin/sh\n")
+    shim.write_text(content)
+
     with pytest.raises(AgentSetupError, match="cannot find the node script"):
-        pi_entry(shim, str(tmp_path))
+        pi_entry(shim, str(node_dir))
 
 
 def test_resolve_binary_reads_the_version_and_keeps_the_path_on_path(tmp_path: Path) -> None:

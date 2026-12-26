@@ -27,7 +27,10 @@ just test
 test machine-enforces the module dependency contract: layer order, per-module import allowances,
 absolute internal imports, and a stdlib-only runtime. `just coverage` is the 80% branch-coverage
 gate. `just check-static` is the lint, cycle and type pass without the suite. `just smoke` runs the
-live tests (`-m smoke`), which are deselected everywhere else. `just setup` installs project
+live tests (`-m smoke`), which are deselected everywhere else; it resolves `hooklinesinker` from
+`BELLHOP_HOOKLINESINKER`, `$XDG_DATA_HOME/hooklinesinker/bin/hooklinesinker`, or `PATH`, and
+`sops-exec` from `BELLHOP_SOPS_EXEC` or `PATH` (required for Claude and Pi in isolated homes; Codex
+runs without it). `just setup` installs project
 dependencies and repository hooks; it does not install `bellhop` globally. The pre-push hook runs
 `just check-static` and `just coverage` through `curtains run`, so pushing needs `curtains` on
 `PATH` and lets `just release` skip checks the push already passed. `just typescript`
