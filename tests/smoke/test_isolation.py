@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
-from smoke_helpers import REAL_ENV, REAL_HLS, smoke_run
+from smoke_helpers import REAL_ENV, real_hls, smoke_run
 
 from bellhop.testing.run import SMOKE_SOCKET
 
@@ -18,7 +18,7 @@ pytestmark = pytest.mark.smoke
 
 def _real_hls(*args: str) -> dict[str, object]:
     result = subprocess.run(
-        [str(REAL_HLS), *args, "--json"],
+        [str(real_hls()), *args, "--json"],
         capture_output=True,
         text=True,
         timeout=30,

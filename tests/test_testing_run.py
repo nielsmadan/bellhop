@@ -18,12 +18,16 @@ from bellhop.testing import drainer_running as probe_drainer
 from bellhop.testing.run import (
     DRAIN_COMMAND,
     DRAIN_LOCK,
+    HLS_ENV,
     SMOKE_SOCKET,
+    SOPS_EXEC_ENV,
     Proc,
     SmokeError,
     SmokeRun,
     codex_socket_targets,
     descendants,
+    find_hls_source,
+    find_sops_exec,
     parse_ps,
     protected,
     ps,
@@ -94,6 +98,9 @@ def fake_run(tmp_path: Path, **changes: object) -> SmokeRun:
         claude = bin_dir / "claude"
         claude.write_text("#!/bin/sh\necho '2.1.325 (Claude Code)'\n")
         claude.chmod(0o755)
+        sops = bin_dir / "sops-exec"
+        sops.write_text('#!/bin/sh\nexec "$@"\n')
+        sops.chmod(0o755)
         fake_hls = tmp_path / "hooklinesinker"
         fake_hls.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {tmp_path / 'hls.log'}\n")
         fake_hls.chmod(0o755)
@@ -148,16 +155,149 @@ def test_a_run_id_must_look_like_one(tmp_path: Path, run_id: str) -> None:
         SmokeRun(tmp_path, {"PATH": os.defpath}, run_id=run_id)
 
 
+def _make_executable(path: Path, body: str = "#!/bin/sh\n") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body)
+    path.chmod(0o755)
+    return path
+
+
 def test_paths_come_from_the_given_environment_and_base(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    sops = _make_executable(bin_dir / "sops-exec")
+    hls = _make_executable(bin_dir / "hooklinesinker")
     run = SmokeRun(
-        tmp_path, {"HOME": "/home/me"}, run_id="20261113-000000-abcd", base=tmp_path / "base"
+        tmp_path,
+        {"HOME": "/home/me", "PATH": str(bin_dir)},
+        run_id="20261113-000000-abcd",
+        base=tmp_path / "base",
     )
 
     assert run.socket == SMOKE_SOCKET == "bellhop-smoke"
     assert run.layout.runtime_dir == tmp_path / "base" / "bellhop-smoke-20261113-000000-abcd"
-    assert run.paths.sops_exec == Path("/home/me/ac/bin/sops-exec")
+    assert run.paths.sops_exec == sops
+    assert run.paths.hls_source == hls
     assert run.paths.codex_auth == Path("/home/me/.codex/auth.json")
-    assert SmokeRun(tmp_path, {}, sops_exec=Path()).paths.sops_exec == Path()
+    assert SmokeRun(tmp_path, {"PATH": ""}, sops_exec=Path()).paths.sops_exec == Path()
+
+
+def test_sops_exec_resolves_from_env_path_or_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_bin = _make_executable(tmp_path / "custom" / "sops-exec")
+    path_dir = tmp_path / "bin"
+    path_bin = _make_executable(path_dir / "sops-exec")
+    monkeypatch.chdir(tmp_path)
+
+    assert find_sops_exec({SOPS_EXEC_ENV: str(env_bin), "PATH": str(path_dir)}) == env_bin
+    assert find_sops_exec({SOPS_EXEC_ENV: "./custom/sops-exec"}) == env_bin
+    assert find_sops_exec({"PATH": str(path_dir)}) == path_bin
+    assert find_sops_exec({"PATH": ""}) is None
+
+
+@pytest.mark.parametrize("bad_value", ["", "/nonexistent/sops-exec"])
+def test_bad_sops_exec_env_fails_without_falling_back_to_path(
+    tmp_path: Path, bad_value: str
+) -> None:
+    path_dir = tmp_path / "bin"
+    _make_executable(path_dir / "sops-exec")
+
+    with pytest.raises(SmokeError, match=SOPS_EXEC_ENV):
+        find_sops_exec({SOPS_EXEC_ENV: bad_value, "PATH": str(path_dir)})
+
+
+def test_non_executable_sops_exec_env_fails_without_falling_back_to_path(tmp_path: Path) -> None:
+    non_exec = tmp_path / "sops-exec"
+    non_exec.write_text("#!/bin/sh\n")
+    path_dir = tmp_path / "bin"
+    _make_executable(path_dir / "sops-exec")
+
+    with pytest.raises(SmokeError, match=SOPS_EXEC_ENV):
+        find_sops_exec({SOPS_EXEC_ENV: str(non_exec), "PATH": str(path_dir)})
+
+
+def test_hls_source_resolves_from_env_xdg_path_or_missing(tmp_path: Path) -> None:
+    env_bin = _make_executable(tmp_path / "custom" / "hooklinesinker")
+    xdg_data = tmp_path / "xdg-data"
+    xdg_bin = _make_executable(xdg_data / "hooklinesinker" / "bin" / "hooklinesinker")
+    home = tmp_path / "home"
+    home_bin = _make_executable(
+        home / ".local" / "share" / "hooklinesinker" / "bin" / "hooklinesinker"
+    )
+    path_dir = tmp_path / "bin"
+    target = _make_executable(tmp_path / "opt" / "hooklinesinker")
+    path_dir.mkdir(parents=True)
+    path_link = path_dir / "hooklinesinker"
+    path_link.symlink_to(target)
+
+    assert (
+        find_hls_source(
+            {HLS_ENV: str(env_bin), "XDG_DATA_HOME": str(xdg_data), "PATH": str(path_dir)}
+        )
+        == env_bin
+    )
+    assert find_hls_source({"XDG_DATA_HOME": str(xdg_data), "PATH": str(path_dir)}) == xdg_bin
+    assert find_hls_source({"HOME": str(home), "PATH": str(path_dir)}) == home_bin
+    assert find_hls_source({"HOME": str(tmp_path / "empty"), "PATH": str(path_dir)}) == path_link
+    assert find_hls_source({"HOME": str(tmp_path / "empty"), "PATH": ""}) is None
+
+
+@pytest.mark.parametrize("bad_value", ["", "/nonexistent/hooklinesinker"])
+def test_bad_hls_env_fails_without_falling_back_to_path(tmp_path: Path, bad_value: str) -> None:
+    path_dir = tmp_path / "bin"
+    _make_executable(path_dir / "hooklinesinker")
+
+    with pytest.raises(SmokeError, match=HLS_ENV):
+        find_hls_source({HLS_ENV: bad_value, "PATH": str(path_dir)})
+
+
+def test_start_reports_missing_hooklinesinker_clearly(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "tmux").symlink_to(FAKES / "tmux")
+    run = SmokeRun(
+        tmp_path / "cache",
+        {"HOME": str(tmp_path / "empty"), "PATH": str(bin_dir)},
+        base=tmp_path / "base",
+    )
+    RUNS.append(run)
+
+    with pytest.raises(SmokeError, match=f"hooklinesinker not found; install it or set {HLS_ENV}"):
+        run.start()
+    assert run._socket_lock is None
+    assert not run.layout.runtime_dir.exists()
+
+
+def test_missing_sops_exec_blocks_claude_and_pi_but_allows_codex(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "tmux").symlink_to(FAKES / "tmux")
+    _make_executable(bin_dir / "codex", "#!/bin/sh\necho 'codex-cli 0.167.1'\n")
+    hls = _make_executable(tmp_path / "hooklinesinker")
+    auth = tmp_path / "auth.json"
+    auth.write_text("{}")
+    run = SmokeRun(
+        tmp_path / "cache",
+        {"HOME": str(tmp_path / "empty"), "PATH": f"{bin_dir}{os.pathsep}{os.defpath}"},
+        hls_source=hls,
+        codex_auth=auth,
+        base=tmp_path / "base",
+    )
+    RUNS.append(run)
+    run.layout.root.mkdir(parents=True, exist_ok=True)
+    run.layout.hls.parent.mkdir(parents=True, exist_ok=True)
+    run.layout.hls.symlink_to(hls)
+    write(run, "fake-pane-pid.txt", f"{os.getpid()}\n")
+
+    with pytest.raises(SmokeError, match=SOPS_EXEC_ENV):
+        run.launch("claude", "c1")
+    with pytest.raises(SmokeError, match=SOPS_EXEC_ENV):
+        run.agent_block("pi", "p1")
+
+    block = run.agent_block("codex", "x1")
+    assert "[agents.x1]" in block
+    launched = run.launch("codex", "x2")
+    assert launched.agent == "codex"
 
 
 def test_a_live_pane_the_run_created_is_torn_down_with_its_children(tmp_path: Path) -> None:

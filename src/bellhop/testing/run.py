@@ -54,6 +54,8 @@ DRAIN_LOCK = Path("bellhop") / "drain.lock"
 DRAIN_COMMAND = "bellhop _drain"
 DRAIN_STOP_SECONDS = 10.0
 DRAIN_POLL_SECONDS = 0.2
+SOPS_EXEC_ENV = "BELLHOP_SOPS_EXEC"
+HLS_ENV = "BELLHOP_HOOKLINESINKER"
 
 
 class SmokeError(RuntimeError):
@@ -84,14 +86,53 @@ class Launched:
 
 @dataclass(frozen=True)
 class HostPaths:
-    sops_exec: Path
-    hls_source: Path
+    sops_exec: Path | None
+    hls_source: Path | None
     codex_auth: Path
     user_home: Path
 
 
 def new_run_id() -> str:
     return datetime.now(UTC).strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]
+
+
+def _executable(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _env_executable(environ: Mapping[str, str], variable: str) -> Path | None:
+    if variable not in environ:
+        return None
+    raw = environ[variable]
+    candidate = Path(raw) if raw else None
+    if candidate is None or not _executable(candidate):
+        raise SmokeError(f"{variable}={raw!r} is not an executable file")
+    return candidate.absolute()
+
+
+def find_sops_exec(environ: Mapping[str, str]) -> Path | None:
+    override = _env_executable(environ, SOPS_EXEC_ENV)
+    if override is not None:
+        return override
+    found = shutil.which("sops-exec", path=environ.get("PATH", os.defpath))
+    return Path(found) if found is not None else None
+
+
+def find_hls_source(environ: Mapping[str, str]) -> Path | None:
+    override = _env_executable(environ, HLS_ENV)
+    if override is not None:
+        return override
+    xdg_data = environ.get("XDG_DATA_HOME")
+    data_root = (
+        Path(xdg_data)
+        if xdg_data
+        else Path(environ.get("HOME") or Path.home()) / ".local" / "share"
+    )
+    active = data_root / "hooklinesinker" / "bin" / "hooklinesinker"
+    if _executable(active):
+        return active
+    found = shutil.which("hooklinesinker", path=environ.get("PATH", os.defpath))
+    return Path(found) if found is not None else None
 
 
 def host_paths(
@@ -103,9 +144,8 @@ def host_paths(
 ) -> HostPaths:
     home = Path(environ.get("HOME") or Path.home())
     return HostPaths(
-        sops_exec=sops_exec or home / "ac" / "bin" / "sops-exec",
-        hls_source=hls_source
-        or home / ".local" / "share" / "hooklinesinker" / "bin" / "hooklinesinker",
+        sops_exec=sops_exec if sops_exec is not None else find_sops_exec(environ),
+        hls_source=hls_source if hls_source is not None else find_hls_source(environ),
         codex_auth=codex_auth or home / ".codex" / "auth.json",
         user_home=user_home or home,
     )
@@ -186,6 +226,8 @@ class SmokeRun:
             self._handlers.clear()
 
     def start(self) -> None:
+        if self.paths.hls_source is None:
+            raise SmokeError(f"hooklinesinker not found; install it or set {HLS_ENV}")
         self._acquire()
         layout = self.layout
         for directory in (layout.home, layout.tmp, layout.work, layout.logs, layout.xdg):
@@ -257,6 +299,16 @@ class SmokeRun:
             case "pi":
                 write_pi_home(self.layout, self.binary("pi").version)
 
+    def _sops_exec(self, agent: Agent) -> Path | None:
+        if agent == "codex":
+            return None
+        if self.paths.sops_exec is None:
+            raise SmokeError(
+                f"sops-exec not found; install it on PATH or set {SOPS_EXEC_ENV} "
+                f"to launch {agent} in an isolated smoke home"
+            )
+        return self.paths.sops_exec
+
     def launch(
         self,
         agent: Agent,
@@ -270,13 +322,14 @@ class SmokeRun:
         with self.lock:
             if name in self.launched:
                 raise SmokeError(f"session name '{name}' already used in this run")
+            sops_exec = self._sops_exec(agent)
             work_dir = make_work(self.layout, name)
             self._prepare(agent, work_dir)
             session_id = str(uuid.uuid4()) if agent in ("claude", "pi") else None
             pi_env, pi_prefix = self._pi_prefix() if agent == "pi" else ({}, [])
             command = launch_argv(
                 self.binary(agent),
-                self.paths.sops_exec,
+                sops_exec,
                 session_id=session_id,
                 extra=extra,
                 prompt=prompt,
@@ -303,13 +356,14 @@ class SmokeRun:
         extra: Sequence[str] = (),
         server_command: Sequence[str] = (),
     ) -> str:
+        sops_exec = self._sops_exec(agent)
         with self.lock:
             work = make_work(self.layout, name)
             self._prepare(agent, work)
             self.agents[name] = (agent, work)
         pi_env, pi_prefix = self._pi_prefix() if agent == "pi" else ({}, [])
         binary = self.binary(agent)
-        command = launch_argv(binary, self.paths.sops_exec, extra=extra, pi_prefix=pi_prefix)
+        command = launch_argv(binary, sops_exec, extra=extra, pi_prefix=pi_prefix)
         homes = {
             "claude": {"CLAUDE_CONFIG_DIR": str(self.layout.claude_dir)},
             "codex": {"CODEX_HOME": str(self.layout.codex_dir)},
@@ -353,7 +407,8 @@ class SmokeRun:
 
     def _pi_prefix(self) -> tuple[dict[str, str], list[str]]:
         entry = pi_entry(self.binary("pi").path, self.env["PATH"])
-        return {"NODE_PATH": entry.node_path}, [
+        pi_env = {"NODE_PATH": entry.node_path} if entry.node_path else {}
+        return pi_env, [
             str(pi_launcher(self.layout, entry)),
             str(entry.script),
         ]

@@ -7,12 +7,20 @@ import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from bellhop.testing.run import SmokeRun
+from bellhop.testing.run import HLS_ENV, SmokeError, SmokeRun, find_hls_source
 from bellhop.transcripts.common import content_text
 
 REAL_ENV = dict(os.environ)
 REAL_HOME = Path(REAL_ENV.get("HOME", str(Path.home())))
-REAL_HLS = REAL_HOME / ".local/share/hooklinesinker/bin/hooklinesinker"
+
+
+def real_hls() -> Path:
+    found = find_hls_source(REAL_ENV)
+    if found is None:
+        raise SmokeError(f"hooklinesinker not found; install it or set {HLS_ENV}")
+    return found
+
+
 CACHE = Path(__file__).resolve().parents[2] / ".cache" / "smoke"
 CONFIRM = "120"
 BUSY_TRIES = 3
@@ -168,8 +176,6 @@ def smoke_run(
     return SmokeRun(
         CACHE,
         REAL_ENV,
-        sops_exec=REAL_HOME / "ac" / "bin" / "sops-exec",
-        hls_source=REAL_HLS,
         codex_auth=REAL_HOME / ".codex" / "auth.json",
         user_home=REAL_HOME,
         codex_features=codex_features,
