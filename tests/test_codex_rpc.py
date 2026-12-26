@@ -8,10 +8,12 @@ import pytest
 from bellhop import codex_rpc
 from bellhop.codex_rpc import (
     STARTING,
+    ThreadInfo,
     Turn,
     active_turn,
     connect,
     frame,
+    thread_info,
     thread_status,
     unframe,
 )
@@ -75,6 +77,22 @@ def test_turn_state_helpers_read_the_server_shapes() -> None:
     ) == Turn("waiting")
     assert active_turn({"data": [{"id": "t9", "status": "inProgress"}]}) == Turn("running", "t9")
     assert active_turn({"data": [{"id": "t8", "status": "completed"}]}) == STARTING
+
+
+def test_thread_info_reads_preview_ephemeral_and_parent_without_guessing() -> None:
+    assert thread_info(
+        "t1", {"thread": {"preview": "", "ephemeral": False, "parentThreadId": None}}
+    ) == ThreadInfo("t1", preview="", ephemeral=False, has_parent=False)
+    assert thread_info(
+        "t2", {"thread": {"preview": "hi", "ephemeral": True, "parentThreadId": "t1"}}
+    ) == ThreadInfo("t2", preview="hi", ephemeral=True, has_parent=True)
+    assert thread_info("t3", {"thread": {"preview": ""}}) == ThreadInfo(
+        "t3", preview="", ephemeral=None, has_parent=False
+    )
+    assert thread_info("t4", {"thread": {"preview": 42, "ephemeral": "false"}}) == ThreadInfo(
+        "t4", preview=None, ephemeral=None, has_parent=False
+    )
+    assert thread_info("t5", {}) == ThreadInfo("t5", preview=None, ephemeral=None, has_parent=False)
 
 
 def test_a_socket_link_with_a_long_path_is_followed_to_its_target(

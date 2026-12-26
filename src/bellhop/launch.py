@@ -13,7 +13,7 @@ from typing import Literal
 
 from bellhop.allowlist import passed
 from bellhop.codes import INVALID_CONFIG, LAUNCH_FAILED, USAGE
-from bellhop.codex_rpc import RpcError, connect
+from bellhop.codex_rpc import RpcError, ThreadInfo, connect
 from bellhop.codex_session import session_argv
 from bellhop.config import VARIABLE, AgentConfig
 from bellhop.envelope import prefix, render
@@ -391,14 +391,28 @@ def check_start(binding: Binding, look: Look, now: datetime) -> Progress:
     return stalled(known, waiting_reason(harness, session_id, listed, screen), look.hint, now)
 
 
-def find_thread(socket: Path, message_id: str) -> str | None:
+def sole_empty_thread(threads: Sequence[ThreadInfo]) -> str | None:
+    non_ephemeral = [thread for thread in threads if thread.ephemeral is not True]
+    if len(non_ephemeral) != 1:
+        return None
+    only = non_ephemeral[0]
+    if only.ephemeral is False and not only.has_parent and only.preview == "":
+        return only.id
+    return None
+
+
+def find_thread(socket: Path, message_id: str, *, allow_empty_preview: bool = False) -> str | None:
     wanted = prefix(message_id)
     try:
         with connect(socket, THREAD_PROBE_SECONDS) as client:
-            return next(
-                (thread for thread in client.loaded() if client.preview(thread).startswith(wanted)),
-                None,
-            )
+            observed: list[ThreadInfo] = []
+            for thread in client.loaded():
+                info = client.thread_info(thread)
+                if info.preview is not None and info.preview.startswith(wanted):
+                    return info.id
+                if allow_empty_preview:
+                    observed.append(info)
+            return sole_empty_thread(observed) if allow_empty_preview else None
     except (OSError, RpcError, ValueError):
         return None
 
@@ -442,6 +456,8 @@ def starting_session_id(
     sessions: Sequence[Session],
     conn: sqlite3.Connection,
     place: Place | None = None,
+    *,
+    allow_empty_preview: bool = False,
 ) -> str | None:
     if binding.state != "starting":
         return None
@@ -450,7 +466,11 @@ def starting_session_id(
     if binding.app_server_socket:
         message = launch_message(conn, binding.agent)
         return (
-            find_thread(Path(binding.app_server_socket), message.id)
+            find_thread(
+                Path(binding.app_server_socket),
+                message.id,
+                allow_empty_preview=allow_empty_preview,
+            )
             if message is not None
             else None
         )
@@ -482,7 +502,7 @@ def starting_agent(
         if b.state == "starting"
         and not expired(b, now)
         and b.harness == session.harness
-        and starting_session_id(b, sessions, conn) == session.session_id
+        and starting_session_id(b, sessions, conn, allow_empty_preview=True) == session.session_id
     ]
     return matches[0] if len(matches) == 1 else None
 

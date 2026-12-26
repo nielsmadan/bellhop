@@ -826,6 +826,156 @@ def test_whoami_names_a_starting_codex_agent_via_its_app_server(
     assert (other_code, other_payload["session"]["agent"]) == (0, None)
 
 
+def _begin_codex_start(
+    bell: Bell,
+    socket: Path,
+    *,
+    agent: str = "coder",
+    updated_at: datetime | None = None,
+) -> None:
+    state = bell.tmp / "state-home" / "bellhop"
+    when = updated_at or datetime.now(UTC)
+    starting = Binding(
+        agent,
+        "codex",
+        "starting",
+        None,
+        None,
+        None,
+        str(socket),
+        None,
+        None,
+        "launch",
+        None,
+        when,
+    )
+    with closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target=agent, route=LAUNCH_ROUTE),
+            when,
+        )
+
+
+@pytest.mark.parametrize(
+    ("loaded", "ephemeral", "parents"),
+    [
+        (["t-ours"], {"t-ours": False}, {}),
+        (["t-ours"], {"t-ours": False}, {"t-ours": None}),
+        (["t-ours", "t-ephem"], {"t-ours": False, "t-ephem": True}, {}),
+    ],
+    ids=["sole-empty", "explicit-null-parent", "with-ephemeral-sibling"],
+)
+def test_whoami_names_a_starting_codex_agent_before_the_prompt_arrives(
+    bell: Bell,
+    monkeypatch: pytest.MonkeyPatch,
+    short_tmp: Path,
+    loaded: list[str],
+    ephemeral: dict[str, bool],
+    parents: dict[str, str | None],
+) -> None:
+    socket = short_tmp / "codex-coder.sock"
+    bell.sessions(
+        bell.record("codex", "t-ours", "coder", pid=6161),
+        bell.record("codex", "t-ephem", "ephem", pid=6161),
+        bell.record("codex", "t-other", "other", pid=6262),
+    )
+    _begin_codex_start(bell, socket)
+
+    with app_server(socket, loaded=loaded, ephemeral=ephemeral, parents=parents):
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")
+        code, payload = bell.run("whoami")
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-other")
+        other_code, other_payload = bell.run("whoami")
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-ephem")
+        ephem_code, ephem_payload = bell.run("whoami")
+
+    assert (code, payload["session"]["agent"]) == (0, "coder")
+    assert (other_code, other_payload["session"]["agent"]) == (0, None)
+    assert (ephem_code, ephem_payload["session"]["agent"]) == (0, None)
+
+    state = bell.tmp / "state-home" / "bellhop"
+    with closing(connect(state / "bellhop.sqlite")) as reader:
+        stored = get_binding(reader, "coder")
+    assert stored is not None
+    assert (stored.state, stored.session_id) == ("starting", None)
+    assert [(m["state"], m["confirmed_at"]) for m in bell.stored()] == [("pending", None)]
+
+
+@pytest.mark.parametrize(
+    "server_settings",
+    [
+        {"loaded": ["t-ours", "t-second"], "ephemeral": {"t-ours": False, "t-second": False}},
+        {
+            "loaded": ["t-ours"],
+            "previews": {"t-ours": "someone else's prompt"},
+            "ephemeral": {"t-ours": False},
+        },
+        {
+            "loaded": ["t-ours", "t-foreign"],
+            "previews": {"t-ours": "", "t-foreign": "someone else's prompt"},
+            "ephemeral": {"t-ours": False, "t-foreign": False},
+        },
+        {
+            "loaded": ["t-ours"],
+            "ephemeral": {"t-ours": False},
+            "parents": {"t-ours": "t-parent"},
+        },
+        {
+            "loaded": ["t-ours", "t-child"],
+            "ephemeral": {"t-ours": False, "t-child": False},
+            "parents": {"t-child": "t-ours"},
+        },
+        {"loaded": ["t-ours"]},
+        {"loaded": ["t-ours", "t-unknown"], "ephemeral": {"t-ours": False}},
+        {
+            "loaded": ["t-ours"],
+            "raw_threads": {"t-ours": {"status": {"type": "idle"}, "ephemeral": False}},
+        },
+    ],
+    ids=[
+        "two-empty",
+        "foreign-preview",
+        "empty-plus-foreign-non-ephemeral",
+        "has-parent",
+        "empty-plus-non-ephemeral-child",
+        "missing-ephemeral",
+        "sibling-missing-ephemeral",
+        "missing-preview",
+    ],
+)
+def test_whoami_returns_null_for_ambiguous_or_incomplete_starting_codex_threads(
+    bell: Bell,
+    monkeypatch: pytest.MonkeyPatch,
+    short_tmp: Path,
+    server_settings: dict[str, object],
+) -> None:
+    socket = short_tmp / "codex-coder.sock"
+    bell.sessions(bell.record("codex", "t-ours", "coder", pid=6161))
+    _begin_codex_start(bell, socket)
+
+    with app_server(socket, **server_settings):
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")
+        code, payload = bell.run("whoami")
+
+    assert (code, payload["session"]["agent"]) == (0, None)
+
+
+def test_whoami_returns_null_for_expired_starting_codex_agent_with_empty_thread(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, short_tmp: Path
+) -> None:
+    socket = short_tmp / "codex-coder.sock"
+    bell.sessions(bell.record("codex", "t-ours", "coder", pid=6161))
+    _begin_codex_start(bell, socket, updated_at=datetime.now(UTC) - timedelta(seconds=91))
+
+    with app_server(socket, loaded=["t-ours"], ephemeral={"t-ours": False}):
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")
+        code, payload = bell.run("whoami")
+
+    assert (code, payload["session"]["agent"]) == (0, None)
+
+
 def test_whoami_names_a_starting_antigravity_agent_from_its_pane(
     bell: Bell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -975,7 +1125,9 @@ def test_whoami_still_names_agent_if_drainer_finishes_start_mid_check(
 
     real_find_thread = launch_mod.find_thread
 
-    def finish_during_probe(sock: Path, message_id: str) -> str | None:
+    def finish_during_probe(
+        sock: Path, message_id: str, *, allow_empty_preview: bool = False
+    ) -> str | None:
         with closing(connect(state / "bellhop.sqlite")) as writer:
             current = get_binding(writer, "nanna")
             if current is not None and current.state == "starting":
@@ -985,7 +1137,7 @@ def test_whoami_still_names_agent_if_drainer_finishes_start_mid_check(
                     replace(current, state="live", session_id="t-ours", app_server_pid=6161),
                     now,
                 )
-        return real_find_thread(sock, message_id)
+        return real_find_thread(sock, message_id, allow_empty_preview=allow_empty_preview)
 
     monkeypatch.setattr(launch_mod, "find_thread", finish_during_probe)
     monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")

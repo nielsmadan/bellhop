@@ -521,6 +521,28 @@ def test_an_app_server_that_does_not_answer_has_no_thread_yet(short_tmp: Path) -
     assert find_thread(short_tmp / "missing.sock", "bh_1") is None
 
 
+def test_find_thread_prefers_a_prompt_match_over_an_empty_non_ephemeral_thread(
+    short_tmp: Path,
+) -> None:
+    path = short_tmp / "app.sock"
+    previews = {"t-empty": "", "t-prompt": "[bellhop bh_1 from x] hi"}
+    ephemeral = {"t-empty": False, "t-prompt": False}
+
+    with app_server(path, loaded=["t-empty", "t-prompt"], previews=previews, ephemeral=ephemeral):
+        found = find_thread(path, "bh_1", allow_empty_preview=True)
+
+    assert found == "t-prompt"
+
+
+def test_find_thread_empty_preview_fallback_is_opt_in(short_tmp: Path) -> None:
+    path = short_tmp / "app.sock"
+    with app_server(path, loaded=["t-ours"], ephemeral={"t-ours": False}):
+        strict = find_thread(path, "bh_1")
+        naming = find_thread(path, "bh_1", allow_empty_preview=True)
+
+    assert (strict, naming) == (None, "t-ours")
+
+
 @pytest.mark.parametrize("settled", [False, True], ids=["waiting", "settle asked"])
 def test_the_checker_finds_a_codex_thread_through_its_app_server(
     short_tmp: Path, tmp_path: Path, fake_tmux: FakeTmux, settled: bool
@@ -546,6 +568,39 @@ def test_the_checker_finds_a_codex_thread_through_its_app_server(
     conn.close()
 
     assert (progress.state, progress.binding.session_id, progress.binding.app_server_pid) == (
+        "ready",
+        "t-ours",
+        6161,
+    )
+
+
+def test_the_checker_waits_while_a_codex_thread_preview_is_empty_then_completes_on_prompt(
+    short_tmp: Path, tmp_path: Path, fake_tmux: FakeTmux
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    socket = short_tmp / "app.sock"
+    binding = starting(harness="codex", session_id=None, app_server_socket=str(socket))
+    begin_start(
+        conn, binding, make_message(1, target_kind="agent", target="enki", route="launch"), NOW
+    )
+    fake_tmux.show("› Ask Codex\n? for shortcuts\nContext 1% used\n")
+    check = start_checker(
+        conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)
+    )
+    thread = make_session("t-ours", harness="codex", pid=6161)
+
+    with app_server(socket, loaded=["t-ours"], ephemeral={"t-ours": False}) as server:
+        waiting = check(binding, [thread], NOW)
+        server.previews["t-ours"] = "[bellhop bh_000000000001 from x] hi"
+        ready = check(binding, [thread], NOW + timedelta(seconds=1))
+    conn.close()
+
+    assert (waiting.state, waiting.binding.session_id, waiting.detail) == (
+        "waiting",
+        None,
+        "waiting for the codex app server to open the thread",
+    )
+    assert (ready.state, ready.binding.session_id, ready.binding.app_server_pid) == (
         "ready",
         "t-ours",
         6161,

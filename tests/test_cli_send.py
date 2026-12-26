@@ -552,6 +552,46 @@ def test_the_sender_defaults_to_the_callers_starting_agent(
     assert payload_message(payload)["sender"] == "enki"
 
 
+def test_the_sender_defaults_to_a_starting_codex_agent_before_the_prompt_arrives(
+    bell: Bell, monkeypatch: pytest.MonkeyPatch, short_tmp: Path
+) -> None:
+    socket = short_tmp / "codex-coder.sock"
+    bell.sessions(
+        bell.record("codex", "t-ours", "starting-thread", pid=6161),
+        bell.record("claude", ALPHA, "alpha"),
+    )
+    state = bell.tmp / "state-home" / "bellhop"
+    now = datetime.now(UTC)
+    starting = Binding(
+        "coder",
+        "codex",
+        "starting",
+        None,
+        None,
+        None,
+        str(socket),
+        None,
+        None,
+        "launch",
+        None,
+        now,
+    )
+    with contextlib.closing(connect(state / "bellhop.sqlite")) as writer:
+        begin_start(
+            writer,
+            starting,
+            make_message(1, target_kind="agent", target="coder", route=LAUNCH_ROUTE),
+            now,
+        )
+
+    with app_server(socket, loaded=["t-ours"], ephemeral={"t-ours": False}):
+        monkeypatch.setenv("CODEX_THREAD_ID", "t-ours")
+        code, payload = bell.run("send", ALPHA, "x")
+
+    assert code == 0
+    assert payload_message(payload)["sender"] == "coder"
+
+
 def test_an_interrupt_after_the_message_is_stored_still_reports_it(
     bell: Bell, monkeypatch: pytest.MonkeyPatch
 ) -> None:
