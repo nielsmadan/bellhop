@@ -2,6 +2,31 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.6.0 - 2026-12-26
+
+### Features
+
+- Add settle to keep a waiting message the receiver already has from being pushed (#14)
+- Change a running drainer to a newly installed build by itself (#16)
+- Show waiting counts in agents and add unavailable config text (#20)
+- Start and wake Antigravity agents
+- Confirm messages to Antigravity agents
+
+### Fixes
+
+- Hold idle messages while a Claude or Pi session is mid-turn (#15)
+- Keep the drainer delivering when a look for a new build or a handover fails (#17)
+- Leave and free the lock when the drainer is refused (#18)
+- Detect refused drainer on held idle messages and test refusal wiring (#19)
+- Store full tmux target when binding an agent (#22)
+- Drainer build look, hooklinesinker exit, refusal tests, and detached signal skip (#21)
+- Retry opening a store file that vanished meanwhile
+- Name an agent in whoami while it is still starting
+- Keep a message waiting when the sender's sandbox refuses the route
+- Deliver waiting messages when a refused drainer holds the lock
+- Confirm messages in Antigravity transcripts up to 64 MiB
+- Name a starting Codex agent before its launch prompt appears
+
 ## 0.5.0 - 2026-12-22
 
 ### Features
