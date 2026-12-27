@@ -6,7 +6,7 @@ bellhop send [--session-only] <target> [TEXT] [--urgency now|idle|hold] [--from 
 ```
 
 TEXT is read from stdin when it is left out (8,000 characters at most). Put `--` before a TEXT
-that starts with `-`: `bellhop send enki -- "-x is ready"`. The text must be UTF-8 and may hold tab
+that starts with `-`: `bellhop send builder -- "-x is ready"`. The text must be UTF-8 and may hold tab
 and newline but no other control character (escape sequences, a carriage return on its own, NUL);
 anything else is `usage` and names the character. A CRLF line ending is read as a newline.
 
@@ -64,13 +64,13 @@ ends.
 
 ```sh
 bellhop send alpha "stop: the migration is running on prod" --urgency now
-bellhop send beta "the build is green; ship when ready" --urgency hold --from enki
+bellhop send beta "the build is green; ship when ready" --urgency hold --from builder
 ```
 
 ## What the receiver sees
 
 ```
-[bellhop bh_242e6d6e0aab from enki] the build is green; ship when ready
+[bellhop bh_242e6d6e0aab from builder] the build is green; ship when ready
 ```
 
 When `hold` messages are waiting for it, a pushed message ends with
@@ -150,7 +150,7 @@ is fine. An unknown id gets a warning, as with `status`. There are two exception
 bellhop sessions              # live sessions and their phase (--json adds reachable and route)
 bellhop whoami                # the session this command runs in
 bellhop agents                # configured and bound agents
-bellhop bind enki             # give this session the agent name enki
+bellhop bind builder          # give this session the agent name builder
 bellhop status bh_242e6d6e0aab
 bellhop doctor                # checks; --prune deletes finished messages over 30 days old
 ```

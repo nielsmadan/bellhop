@@ -88,7 +88,7 @@ profile's limits.
 warning `cannot launch '<agent>': …; the message waits`. Run `bellhop launch <agent>` outside the
 sandbox and it is delivered. Messages to running agents are unaffected.
 
-Start the fleet's tmux server yourself, outside any sandbox
+Start the agents' tmux server yourself, outside any sandbox
 ([Known limits](../reference/limits.md#launching-agents)).
 
 ## The Codex socket directory: reaching Codex sessions

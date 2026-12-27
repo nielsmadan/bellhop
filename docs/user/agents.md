@@ -9,30 +9,30 @@ characters.
 ## Config
 
 ```toml
-tmux_socket = "fleet"            # optional; "" (the default) is the default tmux server,
+tmux_socket = "agents"           # optional; "" (the default) is the default tmux server,
                                  # a name is `tmux -L <name>`, an absolute path `tmux -S <path>`;
                                  # bellhop never follows the caller's $TMUX
 runtime_dir = "/tmp/bellhop-501" # optional; where endpoint sockets live
 hooklinesinker_path = "/usr/local/bin/hooklinesinker" # optional absolute executable path
 
-[agents.enki]
+[agents.builder]
 harness = "claude"
-cwd = "~/fleet/work/slimemold"
-command = ["/opt/ac/bin/fleet-claude"]
-env = { CLAUDE_CONFIG_DIR = "~/fleet/harness/claude" }
+cwd = "~/code/website"
+command = ["/usr/local/bin/start-claude"]
+env = { CLAUDE_CONFIG_DIR = "~/.claude-agents" }
 
-[agents.nanna]
+[agents.reviewer]
 harness = "codex"
-cwd = "~/fleet/work/ziggurat"
-command = ["/opt/ac/bin/fleet-codex"]
-server_command = ["/opt/ac/bin/fleet-codex", "app-server"]
-env = { CODEX_HOME = "~/fleet/harness/codex" }
+cwd = "~/code/api"
+command = ["/usr/local/bin/start-codex"]
+server_command = ["/usr/local/bin/start-codex", "app-server"]
+env = { CODEX_HOME = "~/.codex-agents" }
 
-[agents.utu]
+[agents.writer]
 harness = "pi"
-cwd = "~/fleet/work/tablets"
-command = ["/opt/ac/bin/fleet-pi"]
-env = { PI_CODING_AGENT_DIR = "~/fleet/harness/pi" }
+cwd = "~/code/docs"
+command = ["/usr/local/bin/start-pi"]
+env = { PI_CODING_AGENT_DIR = "~/.pi-agents" }
 ```
 
 Set `hooklinesinker_path` at the top level when a background service needs a specific executable.
@@ -51,7 +51,7 @@ reports the failure.
 ## What bellhop runs
 
 bellhop starts the agent in a new detached tmux session on the configured server, named after
-the agent (`enki`, or `enki-2` … `enki-9` when that name is taken), in `cwd`. It uses
+the agent (`builder`, or `builder-2` … `builder-9` when that name is taken), in `cwd`. It uses
 `/usr/bin/env -i` to pass the agent's environment and arguments literally, without evaluating
 them. The agent's
 environment is exactly:
@@ -148,7 +148,7 @@ name; messages to an agent do not expire.
 `starting`: wait for it to go live, or `launch` it again.
 
 The tmux server a start used is recorded with its pane as tmux reports its socket's absolute path
-(`tmux_target`, e.g. `-S /private/tmp/tmux-501/fleet enki:%0`), and the readiness check and the
+(`tmux_target`, e.g. `-S /private/tmp/tmux-501/agents builder:%0`), and the readiness check and the
 attach hint always use that server, whatever `tmux_socket` or `TMUX_TMPDIR` say later. The tmux
 client itself gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TMPDIR`,
 `TERM` and `TMUX_TMPDIR`, so a server it starts holds none of the caller's session, key or
@@ -179,7 +179,7 @@ A start fails when:
   trust, theme or development-channels screen; Codex's hook review, directory trust, model
   notice or resume-directory choice; Antigravity's folder trust or sign-in screen. The binding's `detail` says which and how to attach, for
   example `start failed: stopped at the trust-folder screen; attach with: tmux -S
-  /private/tmp/tmux-501/fleet attach -t =enki`;
+  /private/tmp/tmux-501/agents attach -t =builder`;
 - it is not ready after 90 s (a permission prompt left open counts as not ready; an Antigravity
   permission prompt has not been measured, so no pattern is defined for it);
 - its tmux pane closes first, or tmux refuses the session (or does not answer for 90 s);

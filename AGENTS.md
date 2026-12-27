@@ -124,8 +124,10 @@ extension and Claude's MCP config. Release tooling (`just release`, `check-dist`
   (`wiring.antigravity_daemon_dir`: `daemon` next to `brain` in the transcript path, else
   `$HOME/.gemini/antigravity-cli/daemon`). `Lookups`, shared through `RouteSetup`, remembers each
   server-and-`GetConversation` lookup for a second, so reachability, obstacle and push probe once.
-  It queues until idle (`WHEN_IDLE`), interrupts with `NEXT_INVOCATION`, has no transcript reader
-  (messages stay `sent`) and never reports `replaced` ([ADR 0009](docs/decisions/0009-antigravity-route.md)).
+  It queues until idle (`WHEN_IDLE`), interrupts with `NEXT_INVOCATION` and never
+  reports `replaced`. `transcripts/antigravity` confirms a message from the session's root
+  transcript when the process generation matches and a pushed text follows its checkpoint;
+  otherwise it stays `sent` ([ADR 0009](docs/decisions/0009-antigravity-route.md)).
   `doctor` fails for an Antigravity session whose directory cannot be listed or whose server
   does not answer, and counts those that publish no server.
 - `wiring`: the one place that turns env and config into the route and reader setups
