@@ -55,6 +55,14 @@ delivered by a background drainer that bellhop starts by itself, that changes to
 build by itself, and that exits when nothing is
 left to deliver.
 
+When Codex reports `systemError`, an ordinary or `now` message can start a fresh turn
+even if `sessions` still shows phase `working`. If Codex rejects the start, the message
+fails with the returned reason. Use `bellhop status <id>` to check a message that was
+waiting. A turn can fail again after receiving the message, for example if the provider
+is still down. A `confirmed` receipt means the message reached the transcript. Bellhop
+sends it once, even if Codex produces no answer. Check the Codex session for the turn
+error and resolve it before sending further work.
+
 A Claude or Pi session that is mid-turn is handed nothing: bellhop keeps the `idle` message until
 [hooklinesinker](https://github.com/nielsmadan/hooklinesinker) reports the turn ended. Claude is
 then handed everything waiting for it at once, starts a turn on the first and takes the rest after
@@ -157,8 +165,12 @@ bellhop doctor                # checks; --prune deletes finished messages over 3
 
 `sessions` can match a full session ID with `--session`, an exact title with `--title`,
 and a working directory with `--cwd`. Selectors combine, and relative paths resolve from
-the current directory. JSON route checks run only for matches. Use `--no-probe` to list
-metadata without route checks.
+the current directory. Checks run only for matches. When Bellhop observes a Codex
+`systemError`, the text listing shows it under `THREAD STATUS` and JSON adds
+`thread_status`. The phase still comes from Hooklinesinker. Text checks share a short
+deadline and every session stays listed. Use `--session` to check a single thread or
+`--json` to also look up app servers recorded in agent bindings. Use `--no-probe` for
+metadata alone.
 
 Use the read-only listings for dashboards and other polling callers.
 

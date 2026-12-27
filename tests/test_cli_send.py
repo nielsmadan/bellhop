@@ -60,7 +60,7 @@ from conftest import (
 )
 from fake_antigravity_server import TOKEN as AGY_TOKEN
 from fake_antigravity_server import FakeAntigravity, antigravity_server, publish
-from fake_app_server import app_server
+from fake_app_server import FakeAppServer, StartReply, app_server
 
 SEND_BUDGET = 9.5
 
@@ -850,6 +850,106 @@ def test_send_to_pi_stays_under_ten_seconds_with_every_dependency_slow(
     payload = json.loads(capsys.readouterr().out)
     assert elapsed < SEND_BUDGET
     assert (code, payload.get("message", payload).get("state", payload)) == (0, "sent")
+
+
+@pytest.mark.parametrize("urgency", [[], ["--urgency", "now"]], ids=["ordinary", "now"])
+def test_send_starts_a_turn_in_a_codex_thread_that_failed(
+    bell: Bell, codex_socket: Path, urgency: list[str]
+) -> None:
+    bell.sessions(bell.record("codex", BETA, "beta", phase="working"))
+    with app_server(codex_socket, loaded=[BETA], raw_status={"type": "systemError"}) as server:
+        code, payload = bell.run("send", BETA, "recover", "--from", "sender", *urgency)
+        message = payload_message(payload)
+        status_code, status = bell.run("status", str(message["id"]))
+
+    assert (code, message["state"], message["detail"]) == (0, "sent", "turn/start turn-1")
+    assert (status_code, status["messages"][0]["state"]) == (0, "sent")
+    [start] = [params for method, params in server.calls if method == "turn/start"]
+    assert start["input"] == [
+        {
+            "type": "text",
+            "text": f"[bellhop {message['id']} from sender] recover",
+            "text_elements": [],
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("reply", "code", "state", "detail"),
+    [
+        ("error", 1, "failed", "thread is closed"),
+        ("drop", 0, "sent", "connection dropped after the write"),
+    ],
+)
+def test_send_reports_a_failed_threads_start_outcome(
+    bell: Bell,
+    codex_socket: Path,
+    reply: StartReply,
+    code: int,
+    state: str,
+    detail: str,
+) -> None:
+    bell.sessions(bell.record("codex", BETA, "beta", phase="working"))
+    with app_server(
+        codex_socket, loaded=[BETA], raw_status={"type": "systemError"}, start_reply=reply
+    ) as server:
+        receipt_code, receipt = bell.run("send", BETA, "try", "--key", "once")
+        repeat_code, repeat = bell.run("send", BETA, "try", "--key", "once")
+
+    message = payload_message(receipt)
+    assert (receipt_code, repeat_code, message["state"]) == (code, code, state)
+    assert detail in str(message["detail"])
+    assert payload_message(repeat)["id"] == message["id"]
+    assert server.methods().count("turn/start") == 1
+
+
+@pytest.mark.parametrize(
+    ("urgency", "state", "detail"),
+    [
+        ([], "pending", "turn active-turn is running"),
+        (["--urgency", "now"], "sent", "turn/steer active-turn"),
+    ],
+    ids=["ordinary", "now"],
+)
+def test_send_reads_a_codex_thread_again_if_it_recovers_after_the_probe(
+    bell: Bell,
+    codex_socket: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    urgency: list[str],
+    state: str,
+    detail: str,
+) -> None:
+    bell.sessions(bell.record("codex", BETA, "beta", phase="working"))
+    original = FakeAppServer.reply
+
+    def recover(
+        server: FakeAppServer, method: str, params: dict[str, object]
+    ) -> dict[str, object] | None:
+        result = original(server, method, params)
+        if method == "thread/read":
+            server.raw_status = None
+            server.running_turn = "active-turn"
+        return result
+
+    monkeypatch.setattr(FakeAppServer, "reply", recover)
+    with app_server(codex_socket, loaded=[BETA], raw_status={"type": "systemError"}) as server:
+        code, payload = bell.run("send", BETA, "hello", "--from", "sender", *urgency)
+
+    message = payload_message(payload)
+    assert (code, message["state"], message["detail"]) == (0, state, detail)
+    methods = ["thread/loaded/list", "thread/read", "thread/read", "thread/turns/list"]
+    assert server.methods() == ([*methods, "turn/steer"] if urgency else methods)
+
+
+def test_an_ordinary_send_to_a_running_codex_turn_still_waits(
+    bell: Bell, codex_socket: Path
+) -> None:
+    bell.sessions(bell.record("codex", BETA, "beta", phase="working"))
+    with app_server(codex_socket, loaded=[BETA], running_turn="turn-9") as server:
+        code, payload = bell.run("send", BETA, "after your turn", "--from", "sender")
+
+    assert (code, payload_message(payload)["state"]) == (0, "pending")
+    assert server.methods() == ["thread/loaded/list", "thread/read"]
 
 
 @pytest.mark.usefixtures("slow_dependencies")

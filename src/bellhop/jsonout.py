@@ -1,5 +1,6 @@
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -72,13 +73,19 @@ def message_object(message: Message) -> dict[str, object]:
     }
 
 
+@dataclass(frozen=True)
+class SessionRoute:
+    name: str | None = None
+    reachable: bool | None = None
+    reason: str | None = None
+    thread_status: str | None = None
+
+
 def session_object(
     session: Session,
     *,
     agent: str | None,
-    route: str | None,
-    reachable: bool | None,
-    reason: str | None,
+    route: SessionRoute,
     pending: int,
 ) -> dict[str, object]:
     return {
@@ -89,11 +96,12 @@ def session_object(
         "phase": session.phase,
         "observed_at": iso_utc(session.observed_at),
         "agent": agent,
-        "reachable": reachable is True,
-        "reachability_checked": reachable is not None,
-        "route": route,
-        "reason": reason,
+        "reachable": route.reachable is True,
+        "reachability_checked": route.reachable is not None,
+        "route": route.name,
+        "reason": route.reason,
         "pending": pending,
+        **({"thread_status": route.thread_status} if route.thread_status is not None else {}),
     }
 
 

@@ -62,6 +62,7 @@ from bellhop.models import (
     TargetKind,
 )
 from bellhop.paths import state_dir
+from bellhop.routes.codex import CodexRoute, Probes
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
@@ -79,6 +80,7 @@ from bellhop.store import (
 from bellhop.tmux import Tmux
 from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
+from bellhop.transcripts.codex import CodexTranscripts
 from conftest import (
     FAKE_HLS,
     NOW,
@@ -89,6 +91,7 @@ from conftest import (
     make_session,
     require_detached_signal,
 )
+from fake_app_server import app_server
 
 ENKI = Binding("enki", "claude", "live", "s1", 4242, STARTED, None, None, None, "bind", None, NOW)
 
@@ -1542,6 +1545,56 @@ def test_a_working_codex_or_antigravity_session_is_not_held(world: World, harnes
     tick(world.deps, State())
 
     assert pushed_bodies(world) == ["body 1"]
+
+
+def test_waiting_codex_messages_enter_once_when_the_thread_keeps_failing(
+    world: World, short_tmp: Path, tmp_path: Path
+) -> None:
+    transcript = tmp_path / "rollout.jsonl"
+    transcript.touch()
+    turn(world, "working", harness="codex")
+    world.sessions[0] = replace(world.sessions[0], transcript_path=transcript)
+    for number in (1, 2):
+        insert_message(world.conn, make_message(number, harness="codex", sender="sender"))
+
+    def probe_clock() -> float:
+        return world.clock[0].timestamp()
+
+    path = short_tmp / "app.sock"
+    route = CodexRoute(path, Probes(clock=probe_clock))
+    reader = CodexTranscripts(None)
+    deps = replace(
+        world.deps, routes=lambda session, binding: route, readers=lambda session, binding: reader
+    )
+    state = State()
+    with app_server(path, loaded=["s1"], running_turn="turn-0") as server:
+        tick(deps, state)
+        assert [state_of(world, n) for n in (1, 2)] == ["pending", "pending"]
+        server.raw_status = {"type": "systemError"}
+
+        for number in (1, 2):
+            world.advance(4)
+            tick(deps, state)
+            assert state_of(world, number) == "sent"
+            starts = [params for method, params in server.calls if method == "turn/start"]
+            assert len(starts) == number
+            text = f"[bellhop {numbered(number)} from sender] body {number}"
+            assert starts[-1]["input"] == [{"type": "text", "text": text, "text_elements": []}]
+            record = {
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            }
+            with transcript.open("a") as out:
+                out.write(json.dumps(record) + "\n")
+
+        world.advance(4)
+        tick(deps, state)
+        assert [state_of(world, n) for n in (1, 2)] == ["confirmed", "confirmed"]
+        assert server.methods().count("turn/start") == 2
 
 
 def test_a_text_settled_as_it_is_handed_over_does_not_pace_the_session(world: World) -> None:

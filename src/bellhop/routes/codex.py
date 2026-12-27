@@ -3,7 +3,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from bellhop.codex_rpc import Client, RpcError, Turn, Unwritten, connect
+from bellhop.codex_rpc import STARTING, SYSTEM_ERROR, Client, RpcError, Turn, Unwritten, connect
 from bellhop.errors import is_own_socket_refusal, is_refusal_errno
 from bellhop.models import PushResult, Session
 from bellhop.text import reason
@@ -39,9 +39,9 @@ class Probe:
     turns: dict[str, Turn | None] = field(default_factory=dict)
 
 
-def read_turn(client: Client, thread: str) -> Turn | None:
+def read_activity(client: Client, thread: str) -> Turn | None:
     try:
-        return client.turn(thread)
+        return client.status(thread) or STARTING
     except FAILURES:
         return None
 
@@ -59,11 +59,16 @@ class Probes:
         }
         return self.sockets.get(socket)
 
-    def probe(self, socket: Path, thread: str, known: Probe | None) -> Probe:
+    def probe(
+        self, socket: Path, thread: str, known: Probe | None, deadline: float | None
+    ) -> Probe:
+        seconds = PROBE_SECONDS if deadline is None else min(PROBE_SECONDS, deadline - self.clock())
+        if seconds <= 0:
+            return Probe(self.clock(), None)
         try:
-            with connect(socket, PROBE_SECONDS) as client:
+            with connect(socket, seconds) as client:
                 names = known.names if known is not None else frozenset(client.loaded())
-                turn = read_turn(client, thread) if names and thread in names else None
+                turn = read_activity(client, thread) if names and thread in names else None
         except FAILURES as error:
             if self.on_refusal is not None and is_own_socket_refusal(socket, error):
                 self.on_refusal(f"{NAME}: {socket}: {reason(error)}")
@@ -75,17 +80,17 @@ class Probes:
         self.sockets[socket] = found
         return found
 
-    def names(self, socket: Path, thread: str) -> frozenset[str] | None:
+    def names(self, socket: Path, thread: str, deadline: float | None) -> frozenset[str] | None:
         known = self.fresh(socket)
-        return (known or self.probe(socket, thread, None)).names
+        return (known or self.probe(socket, thread, None, deadline)).names
 
-    def turn(self, socket: Path, thread: str) -> Turn | None:
+    def turn(self, socket: Path, thread: str, deadline: float | None = None) -> Turn | None:
         known = self.fresh(socket)
         if known is not None and (known.names is None or thread not in known.names):
             return None
         if known is not None and thread in known.turns:
             return known.turns[thread]
-        return self.probe(socket, thread, known).turns.get(thread)
+        return self.probe(socket, thread, known, deadline).turns.get(thread)
 
 
 @dataclass(frozen=True)
@@ -103,13 +108,13 @@ class CodexRoute:
         first = [path for path in given if path in own]
         return [path for path in dict.fromkeys((*first, *own, *given)) if socket_present(path)]
 
-    def home(self, session: Session) -> Path | None:
+    def home(self, session: Session, deadline: float | None = None) -> Path | None:
         thread = session.session_id
         return next(
             (
                 path
                 for path in self.listening()
-                if thread in (self.probes.names(path, thread) or ())
+                if thread in (self.probes.names(path, thread, deadline) or ())
             ),
             None,
         )
@@ -120,6 +125,13 @@ class CodexRoute:
 
     def reachable(self, session: Session) -> bool:
         return self.home(session) is not None
+
+    def observation(self, session: Session, deadline: float) -> tuple[bool, str | None]:
+        target = self.home(session, deadline)
+        if target is None:
+            return False, None
+        turn = self.probes.turn(target, session.session_id, deadline)
+        return True, SYSTEM_ERROR if turn is not None and turn.state == "failed" else None
 
     def obstacle(self, session: Session) -> str:
         servers = len(self.listening())
@@ -139,7 +151,7 @@ class CodexRoute:
         if target is None:
             return None
         turn = self.probes.turn(target, session.session_id)
-        return turn.state != "idle" if turn is not None else None
+        return turn.state not in ("idle", "failed") if turn is not None else None
 
     def push(self, session: Session, text: str, *, interrupt: bool) -> PushResult:
         target = self.target(session)

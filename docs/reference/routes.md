@@ -205,25 +205,37 @@ file exists), the extension's report, then the per-cwd directory under `PI_CODIN
   under a long `CODEX_HOME` path can exceed the 104-byte socket limit; bellhop connects through
   the link's resolved target, and only when that target is a socket owned by the user in a
   directory nobody else can write to.
-- bellhop's Codex route, as built: `send` asks the app server once (`thread/loaded/list`,
-  then `thread/read` and, for an active thread, `thread/turns/list`) and pushes on a second
-  connection. An idle thread gets `turn/start`; a running turn gets `turn/steer` with its
-  `expectedTurnId` for a `now` message and `busy` otherwise; a thread that is active with no turn
-  listed yet is `busy` ("a turn is starting"); a thread waiting on an approval or a question
-  (`activeFlags`) is `busy` for every push, because Codex drops a steer queued behind a dialog the
-  user then escapes (ADR 0004). A refused `turn/steer` (the turn ended in between)
-  is `busy`, so the message is tried again. Replies are capped at 4 MiB. Only a thread whose
-  status is `idle` takes `turn/start`: `notLoaded` (the server would have to load the thread
-  itself), `systemError`, and any status bellhop does not know or cannot read are `busy`. bellhop
-  never answers a request the server sends it (an approval or a question meant for the TUI); it
-  leaves it unanswered and the connection ends at its deadline.
+- bellhop's Codex route checks `thread/loaded/list` and `thread/read`, then reads the
+  status again on the push connection. An `idle` or `systemError` thread gets `turn/start`.
+  A running turn gets `turn/steer` with its `expectedTurnId` for a `now` message and
+  `busy` otherwise. Bellhop gets the running turn ID from `thread/turns/list`. An active
+  thread without a listed turn is `busy` ("a turn is starting"). A thread waiting on an
+  approval or question (`activeFlags`) is `busy` for every push, because Codex drops a
+  steer queued behind a dialog the user then escapes (ADR 0004). A refused `turn/steer`
+  is `busy`, so the message is tried again. `notLoaded` and unknown or unreadable thread
+  statuses are also `busy`. A `turn/start` RPC rejection fails the message with the
+  server's reason. A lost reply leaves the message `sent` for transcript confirmation.
+  Replies are capped at 4 MiB. Requests from the server such as approvals and questions
+  are left to the TUI.
+- **Measured with codex-cli 0.179.0.** In an isolated Codex home, a loopback Responses
+  provider returned HTTP 400. Codex completed the turn as `failed` and `thread/read`
+  reported `systemError`. After the same endpoint switched to a synthetic successful
+  response, `turn/start` on the same thread returned `inProgress`. The thread went
+  `active`, then `idle` after the second turn completed. Both prompts appeared as user
+  input in the thread history. In a separate run against the same fixture, text and JSON
+  reported the error alongside phase `working`, and an ordinary Bellhop send was confirmed
+  from the Codex transcript with one occurrence of its envelope. This verifies recovery from
+  the tested provider error.
 - Within one second, Codex routes share one memo per app-server socket (`routes.codex.Probes`):
   the loaded list is read once per socket, a thread the daemon has not loaded is answered without
   a probe, and a failed probe answers every thread on that socket, so a daemon that accepts but
-  never answers costs one 0.5 s probe per socket per second. Each loaded thread's turn is read
-  once per second on a connection of its own. `sessions --json` stops checking routes after 5 s in
+  never answers costs one 0.5 s probe per socket per second. Each loaded thread's status is
+  read once per second on a connection of its own. `sessions --json` stops checking routes after 5 s in
   total; the warning says how many of the last rows were not checked and show
-  `reachable: false`.
+  `reachable: false`. Text `sessions` spends up to 100 ms checking Codex thread
+  status across the whole list, using the servers it can discover from session metadata
+  and runtime sockets. It keeps every session row. Both outputs report an observed
+  `systemError` separately from the Hooklinesinker phase.
 - `bind` from a Codex session records `$CODEX_HOME/app-server-control/app-server-control.sock`
   from the binding session's own environment, so a sender with another `CODEX_HOME` still reaches
   that agent. For any other binding of an agent in `config.toml`, the agent's `env` decides

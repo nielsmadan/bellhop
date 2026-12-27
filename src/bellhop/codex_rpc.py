@@ -34,12 +34,13 @@ class Unwritten(ConnectionError):
 
 @dataclass(frozen=True)
 class Turn:
-    state: Literal["idle", "starting", "running", "waiting", "unavailable"]
+    state: Literal["idle", "failed", "starting", "running", "waiting", "unavailable"]
     id: str | None = None
     status: str | None = None
 
 
 IDLE, STARTING = Turn("idle"), Turn("starting")
+SYSTEM_ERROR = "systemError"
 WAITING_FLAGS = frozenset({"waitingOnApproval", "waitingOnUserInput"})
 
 
@@ -142,6 +143,8 @@ def thread_status(read: Mapping[str, object]) -> Turn | None:
     kind = status.get("type") if isinstance(status, dict) else None
     if kind == "idle":
         return IDLE
+    if kind == SYSTEM_ERROR:
+        return Turn("failed")
     if kind != "active" or not isinstance(status, dict):
         return Turn("unavailable", status=kind if isinstance(kind, str) else None)
     flags = status.get("activeFlags")
@@ -270,13 +273,21 @@ class Client:
         read = self.call("thread/read", {"threadId": thread_id, "includeTurns": False})
         return thread_info(thread_id, read)
 
-    def turn(self, thread_id: str) -> Turn:
+    def status(self, thread_id: str) -> Turn | None:
         try:
-            known = thread_status(
+            return thread_status(
                 self.call("thread/read", {"threadId": thread_id, "includeTurns": False})
             )
-            if known is not None:
-                return known
+        except RpcError as error:
+            if any(marker in str(error) for marker in STARTING_ERRORS):
+                return STARTING
+            raise
+
+    def turn(self, thread_id: str) -> Turn:
+        known = self.status(thread_id)
+        if known is not None:
+            return known
+        try:
             turns = self.call(
                 "thread/turns/list",
                 {

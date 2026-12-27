@@ -407,6 +407,15 @@ def payload_message(payload: dict[str, object]) -> dict[str, object]:
 
 
 @pytest.fixture
+def codex_socket(short_tmp: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("CODEX_HOME", str(short_tmp))
+    monkeypatch.delenv("BELLHOP_FAKE_ROUTES", raising=False)
+    control = short_tmp / "app-server-control"
+    control.mkdir(mode=0o700)
+    return control / "app-server-control.sock"
+
+
+@pytest.fixture
 def short_tmp() -> Iterator[Path]:
     path = Path(tempfile.mkdtemp(prefix="bh-", dir="/tmp"))
     yield path
