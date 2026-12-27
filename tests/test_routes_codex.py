@@ -111,13 +111,13 @@ def test_a_refused_steer_leaves_the_message_waiting(short_tmp: Path) -> None:
     assert result == PushResult("busy", f"turn/steer refused: {refusal}")
 
 
-def test_a_turn_read_that_fails_leaves_the_thread_reachable_with_its_turn_unknown(
+def test_a_status_read_that_fails_leaves_the_thread_reachable_with_its_turn_unknown(
     short_tmp: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def broken(self: Client, thread_id: str) -> None:
         raise Unwritten("Broken pipe")
 
-    monkeypatch.setattr(Client, "turn", broken)
+    monkeypatch.setattr(Client, "status", broken)
     path = short_tmp / "app.sock"
     with app_server(path, loaded=[THREAD]):
         route = CodexRoute(path)
@@ -168,14 +168,13 @@ def test_a_thread_waiting_on_a_dialog_takes_no_push_not_even_now(
     "status",
     [
         {"type": "notLoaded"},
-        {"type": "systemError"},
         {"type": "somethingNew"},
         {"kind": "active"},
         "active",
     ],
-    ids=["not loaded", "system error", "unknown", "no type", "not an object"],
+    ids=["not loaded", "unknown", "no type", "not an object"],
 )
-def test_only_an_idle_thread_takes_a_turn_start(short_tmp: Path, status: object) -> None:
+def test_an_unavailable_thread_does_not_take_a_turn_start(short_tmp: Path, status: object) -> None:
     path = short_tmp / "app.sock"
     with app_server(path, loaded=[THREAD], running_turn="turn-9", raw_status=status) as server:
         result = CodexRoute(path).push(SESSION, "x", interrupt=False)

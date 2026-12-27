@@ -78,7 +78,9 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument("--session", metavar="ID", help="match an exact session id")
     sessions.add_argument("--title", help="match an exact session title")
     sessions.add_argument("--cwd", metavar="PATH", help="match an exact working directory")
-    sessions.add_argument("--no-probe", action="store_true", help="skip route checks in JSON")
+    sessions.add_argument(
+        "--no-probe", action="store_true", help="skip route and Codex thread status checks"
+    )
     _command(commands, "whoami", "show the session this command runs in")
     agents = _command(commands, "agents", "list configured and bound agents and waiting counts")
     for listing in (agents, sessions):

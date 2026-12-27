@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import replace
@@ -13,6 +14,8 @@ import bellhop.launch as launch_mod
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.info import probed_rows
+from bellhop.codex_rpc import Client
+from bellhop.codex_rpc import connect as connect_codex
 from bellhop.errors import BellhopError
 from bellhop.models import Binding, Harness, Session
 from bellhop.routes import Route
@@ -527,6 +530,124 @@ def test_a_codex_binding_keeps_the_app_server_of_the_session_that_bound(
 
     assert (code, payload["message"]["state"]) == (0, "sent")
     assert server.methods()[-1] == "turn/start"
+
+
+@pytest.mark.parametrize("output", [[], ["--json"]], ids=["text", "json"])
+def test_sessions_show_codex_system_error_alongside_the_phase(
+    fake_hls: FakeHls,
+    capsys: pytest.CaptureFixture[str],
+    codex_socket: Path,
+    output: list[str],
+) -> None:
+    fake_hls.respond(
+        [
+            FakeHls.record("codex", "c1", phase="working"),
+            FakeHls.record("codex", "c2", phase="working"),
+        ]
+    )
+    failed = {"status": {"type": "systemError"}}
+    with app_server(
+        codex_socket, loaded=["c1", "c2"], running_turn="turn-active", raw_threads={"c2": failed}
+    ) as server:
+        assert main(["sessions", "--read-only", *output]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if output:
+        active, failed_row = json.loads(captured.out)["sessions"]
+        assert (active["session_id"], active["phase"], active["reachable"]) == (
+            "c1",
+            "working",
+            True,
+        )
+        assert "thread_status" not in active
+        assert (
+            failed_row["session_id"],
+            failed_row["phase"],
+            failed_row["thread_status"],
+            failed_row["reachable"],
+        ) == ("c2", "working", "systemError", True)
+    else:
+        header, active_text, failed_text = captured.out.splitlines()
+        assert header.split() == ["ID", "HARNESS", "PHASE", "THREAD", "STATUS", "TITLE"]
+        assert active_text.split() == ["c1", "codex", "working", "-", "title-c1"]
+        assert failed_text.split() == ["c2", "codex", "working", "systemError", "title-c2"]
+    assert server.methods() == ["thread/loaded/list", "thread/read", "thread/read"]
+
+
+def test_text_sessions_share_a_short_deadline_across_codex_servers(
+    fake_hls: FakeHls,
+    capsys: pytest.CaptureFixture[str],
+    codex_socket: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other_home = codex_socket.parents[1] / "other"
+    control = other_home / "app-server-control"
+    control.mkdir(parents=True, mode=0o700)
+    fake_hls.respond(
+        [
+            FakeHls.record("codex", "c1", phase="working"),
+            FakeHls.record(
+                "codex",
+                "c2",
+                session={
+                    "id": "c2",
+                    "title": "other",
+                    "transcriptPath": str(other_home / "sessions/2026/12/27/rollout.jsonl"),
+                },
+            ),
+            FakeHls.record("pi", "p1"),
+        ]
+    )
+    probe_times: list[float] = []
+
+    def timed_connect(path: Path, seconds: float) -> Client:
+        started = time.monotonic()
+        try:
+            return connect_codex(path, seconds)
+        finally:
+            probe_times.append(time.monotonic() - started)
+
+    monkeypatch.setattr("bellhop.routes.codex.connect", timed_connect)
+    with (
+        app_server(codex_socket, loaded=["c1"], delay=1.0) as slow,
+        app_server(control / "app-server-control.sock", loaded=["c2"]) as next_server,
+    ):
+        assert main(["sessions", "--read-only", "--no-probe"]) == 0
+        assert probe_times == []
+        assert main(["sessions", "--read-only"]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert slow.calls[0][0] == "initialize"
+    assert next_server.calls == []
+    [elapsed] = probe_times
+    assert elapsed < 0.4
+    ids = ["ID", "c1", "c2", "p1"]
+    assert [line.split()[0] for line in captured.out.splitlines()] == [*ids, *ids]
+
+
+def test_text_sessions_keep_working_during_a_store_write(
+    bell: Bell, codex_socket: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bell.sessions(bell.record("codex", BETA, "beta", phase="working"))
+    monkeypatch.setattr("bellhop.store.BUSY_TIMEOUT_SECONDS", 0.01)
+    store = bell.tmp / "state-home" / "bellhop" / "bellhop.sqlite"
+    with closing(connect(store)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with app_server(codex_socket, loaded=[BETA], raw_status={"type": "systemError"}):
+            code = main(["sessions"])
+        writer.rollback()
+
+    captured = bell.capsys.readouterr()
+    assert code == 0
+    assert captured.out.splitlines()[1].split() == [
+        BETA[:8],
+        "codex",
+        "working",
+        "systemError",
+        "beta",
+    ]
 
 
 def test_sessions_stop_checking_routes_once_their_budget_is_spent(

@@ -56,7 +56,7 @@ Use [`--session-only`](docs/user/sending.md#targets) to require an exact live se
 
 For polling, add `--read-only` to `agents` or `sessions`, typically with `--json`. The listings
 show refreshed bindings without saving them, writing Bellhop state or trace files, or starting the
-drainer. `sessions --no-probe` still controls whether the JSON listing checks routes.
+drainer. `sessions --no-probe` skips Codex thread status checks and JSON route checks.
 
 A launched agent inherits only an allowlist of the caller's environment (home, user, `PATH`,
 shell, locale, `TMPDIR`, the SOPS and bellhop location variables), plus `TERM`, the agent's

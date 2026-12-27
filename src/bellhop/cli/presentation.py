@@ -28,15 +28,20 @@ def escape_text(text: str) -> str:
     return text.translate(_TEXT_ESCAPES)
 
 
-def _row(session: Session) -> tuple[str, str, str, str]:
+def _row(session: Session, thread_errors: Mapping[str, str]) -> tuple[str, ...]:
     title = escape_controls(session.title) if session.title else "-"
-    return (session.session_id[:SHORT_ID], session.harness, session.phase, title)
+    status = (thread_errors.get(session.session_id, "-"),) if thread_errors else ()
+    return (session.session_id[:SHORT_ID], session.harness, session.phase, *status, title)
 
 
-def session_lines(sessions: Sequence[Session]) -> list[str]:
+def session_lines(sessions: Sequence[Session], thread_errors: Mapping[str, str]) -> list[str]:
     if not sessions:
         return ["no live sessions"]
-    rows = [("ID", "HARNESS", "PHASE", "TITLE"), *(_row(session) for session in sessions)]
+    status = ("THREAD STATUS",) if thread_errors else ()
+    rows = [
+        ("ID", "HARNESS", "PHASE", *status, "TITLE"),
+        *(_row(session, thread_errors) for session in sessions),
+    ]
     padded = range(len(rows[0]) - 1)
     widths = [max(len(row[column]) for row in rows) for column in padded]
     return [

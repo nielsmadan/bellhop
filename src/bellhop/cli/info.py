@@ -17,34 +17,48 @@ from bellhop.config import NAME_LIMIT, Config, valid_name
 from bellhop.errors import BellhopError
 from bellhop.identity import alive
 from bellhop.identity import whoami as identify_caller
-from bellhop.jsonout import agent_object, ok_payload, session_object, whoami_object
+from bellhop.jsonout import SessionRoute, agent_object, ok_payload, session_object, whoami_object
 from bellhop.launch import agent_lock
 from bellhop.models import Binding, Harness, Session
-from bellhop.routes.codex import daemon_socket
+from bellhop.routes.codex import CodexRoute, daemon_socket
 from bellhop.store import get_binding, save_binding_unless
 from bellhop.targets import agent_names, agent_of, binding_for
 from bellhop.tmux import Place, tmux_target
-from bellhop.wiring import codex_home
+from bellhop.wiring import codex_home, wire
 
 PROBE_BUDGET_SECONDS = 5.0
+TEXT_PROBE_BUDGET_SECONDS = 0.1
 
 
-def session_row(session: Session, ctx: Context, *, probe: bool) -> dict[str, object]:
+def session_route(
+    session: Session, binding: Binding | None, ctx: Context, deadline: float
+) -> SessionRoute:
+    route = ctx.wiring.untraced(session, binding)
+    if isinstance(route, CodexRoute):
+        reachable, status = route.observation(session, deadline)
+    else:
+        reachable, status = (route is not None and ctx.reachable(route, session)), None
+    return SessionRoute(
+        name=route.name if route is not None and reachable else None,
+        reachable=reachable,
+        reason=ctx.obstacle(route, session) if not reachable else None,
+        thread_status=status,
+    )
+
+
+def session_row(
+    session: Session, ctx: Context, *, deadline: float | None = None
+) -> dict[str, object]:
     agent = agent_of(session, ctx.bindings)
-    route = ctx.wiring.untraced(session, binding_for(session, ctx.bindings)) if probe else None
-    reachable = (route is not None and ctx.reachable(route, session)) if probe else None
-    reason = ctx.obstacle(route, session) if reachable is False else None
     pending = ctx.pending_count("session", session.session_id) + (
         ctx.pending_count("agent", agent) if agent else 0
     )
-    return session_object(
-        session,
-        agent=agent,
-        route=route.name if route is not None and reachable else None,
-        reachable=reachable,
-        reason=reason,
-        pending=pending,
+    route = (
+        session_route(session, binding_for(session, ctx.bindings), ctx, deadline)
+        if deadline is not None
+        else SessionRoute()
     )
+    return session_object(session, agent=agent, route=route, pending=pending)
 
 
 def probed_rows(
@@ -56,8 +70,26 @@ def probed_rows(
     for session in listed:
         probe = clock() < deadline
         skipped += not probe
-        rows.append(session_row(session, ctx, probe=probe))
+        rows.append(session_row(session, ctx, deadline=deadline if probe else None))
     return rows, skipped
+
+
+def text_thread_errors(listed: Sequence[Session], ctx: Context) -> dict[str, str]:
+    codex = [session for session in listed if session.harness == "codex"]
+    if not codex:
+        return {}
+    errors: dict[str, str] = {}
+    deadline = time.monotonic() + TEXT_PROBE_BUDGET_SECONDS
+    find = wire(ctx.env, lambda: ctx.config, read_only=True).untraced
+    for session in codex:
+        if time.monotonic() >= deadline:
+            break
+        route = find(session, None)
+        if isinstance(route, CodexRoute):
+            _, status = route.observation(session, deadline)
+            if status is not None:
+                errors[session.session_id] = status
+    return errors
 
 
 def sessions(args: argparse.Namespace, ctx: Context) -> int:
@@ -73,7 +105,7 @@ def sessions(args: argparse.Namespace, ctx: Context) -> int:
         if listed:
             ctx.prepare_listing(listed)
         rows, skipped = (
-            ([session_row(session, ctx, probe=False) for session in listed], 0)
+            ([session_row(session, ctx) for session in listed], 0)
             if args.no_probe
             else probed_rows(listed, ctx)
         )
@@ -85,8 +117,13 @@ def sessions(args: argparse.Namespace, ctx: Context) -> int:
         ctx.trace("sessions", listed=len(rows), reachable=sum(1 for r in rows if r["reachable"]))
         print_json(ok_payload(ctx.warnings, {"sessions": rows}))
         return 0
+    try:
+        errors = {} if args.no_probe else text_thread_errors(listed, ctx)
+    except BellhopError as error:
+        errors = {}
+        ctx.warnings.append(f"cannot check codex thread status: {error}")
     print_warnings(ctx.warnings)
-    print_lines(session_lines(listed))
+    print_lines(session_lines(listed, errors))
     return 0
 
 
