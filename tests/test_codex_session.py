@@ -2,13 +2,20 @@ import contextlib
 import hashlib
 import os
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from bellhop import codex_session
 from bellhop.codex_session import (
     parse,
     remove_socket,
@@ -17,6 +24,11 @@ from bellhop.codex_session import (
     stop,
     wait_for_socket,
 )
+from bellhop.identity import Proc
+from bellhop.models import Binding
+from bellhop.paths import state_dir
+from bellhop.store import begin_start, get_binding, get_message, open_store
+from conftest import NOW, STARTED, make_message
 
 SERVER = """
 import os, sys, time
@@ -66,6 +78,79 @@ def wrapper(tmp_path: Path, server: str, tui: list[str]) -> tuple[list[str], Pat
 
 def env(tmp_path: Path) -> dict[str, str]:
     return {**os.environ, "XDG_STATE_HOME": str(tmp_path / "state")}
+
+
+def test_launch_listener_follows_only_the_daemon_link_for_that_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with (
+        tempfile.TemporaryDirectory(dir="/tmp", prefix="") as directory,
+        socket.socket(socket.AF_UNIX) as listener,
+    ):
+        root = Path(directory)
+        monkeypatch.setattr(codex_session, "DAEMON_ROOT", root)
+        runtime = root / "runtime"
+        runtime.mkdir(mode=0o700)
+        link = runtime / "codex-nanna-abcdef01.sock"
+        target = daemon_target(root, link)
+        target.parent.mkdir(mode=0o700)
+        link.symlink_to(target)
+        listener.bind(str(target))
+        listener.listen()
+        assert codex_session.launch_listener(runtime, "nanna", str(link)) == os.getpid()
+        other = runtime / "codex-nanna-abcdef02.sock"
+        other.symlink_to(target)
+        assert codex_session.launch_listener(runtime, "nanna", str(other)) is None
+
+
+@pytest.mark.parametrize("case", ["available", "no-table", "busy"])
+def test_the_launch_wrapper_records_its_child_before_the_tui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    launch_env = {"XDG_STATE_HOME": str(tmp_path / "state")}
+    path = tmp_path / "codex-nanna-abcdef01.sock"
+    start = Binding(
+        "nanna", "codex", "starting", None, None, None, str(path), None, None, "launch", None, NOW
+    )
+    child = Mock(pid=4343, poll=Mock(return_value=None))
+    table = {child.pid: Proc(child.pid, os.getpid(), STARTED)} if case != "no-table" else None
+    monkeypatch.setattr(codex_session, "process_table", lambda: table)
+    monkeypatch.setattr(codex_session, "start_server", lambda *_: child)
+    monkeypatch.setattr(codex_session, "wait_for_socket", lambda *_: True)
+    monkeypatch.setattr(codex_session, "forward_signals", lambda *_: None)
+    monkeypatch.setattr(codex_session, "stop", lambda *_: None)
+    monkeypatch.setattr(os, "umask", lambda _: 0)
+    with closing(open_store(state_dir(launch_env))) as conn:
+        message = make_message(1, target_kind="agent", target="nanna", route="launch")
+        stored, _ = begin_start(conn, start, message, NOW)
+        other = replace(start, agent="other", app_server_socket=str(path) + ".other")
+        begin_start(conn, other, None, NOW)
+
+        def attend(tui: codex_session.Attended, argv: list[str]) -> int:
+            current = get_binding(conn, "nanna")
+            assert current is not None
+            if case == "busy":
+                assert conn.in_transaction, "the wrapper waited for the writer to release"
+            assert (current.app_server_pid, current.process_started_at) == (
+                (child.pid, STARTED) if case == "available" else (None, None)
+            )
+            assert get_binding(conn, "other") == other
+            assert get_message(conn, message.id) == stored
+            return 7
+
+        monkeypatch.setattr(codex_session.Attended, "attend", attend)
+        argv = session_argv(path, ["fake-server"], ["fake-tui"])
+        release = threading.Timer(2, conn.rollback)
+        if case == "busy":
+            conn.execute("BEGIN IMMEDIATE")
+            release.start()
+        try:
+            assert codex_session.main(argv[1:], launch_env, 0o077) == 7
+        finally:
+            if case == "busy":
+                release.cancel()
+                release.join()
+                conn.rollback()
 
 
 def test_the_arguments_round_trip() -> None:

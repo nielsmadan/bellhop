@@ -85,7 +85,9 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "allowlist": frozenset(),
     "files": frozenset(),
     "tmux": frozenset({"allowlist", "codes", "errors"}),
-    "codex_session": frozenset({"codes", "files", "paths", "trace"}),
+    "codex_session": frozenset(
+        {"codes", "codex_rpc", "files", "identity", "paths", "store", "trace"}
+    ),
     "trace": frozenset({"files", "paths"}),
     "launch": frozenset(
         {
