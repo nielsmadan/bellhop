@@ -5,6 +5,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from bellhop.allowlist import LOCALE_PREFIX
 from bellhop.codes import LAUNCH_FAILED
@@ -13,6 +14,7 @@ from bellhop.errors import BellhopError, is_refusal_errno
 TMUX_SECONDS = 5.0
 WIDTH, HEIGHT = 200, 50
 NAME_TRIES = 9
+DEFAULT_TMPDIR = "/tmp"  # noqa: S108
 SYSTEM_TMUX = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
 NO_SERVER = ("no server running", "(No such file or directory)")
 GONE_PANE = (
@@ -53,7 +55,7 @@ def server_args(socket: str) -> list[str]:
 def server_path(env: Mapping[str, str], socket: str) -> Path:
     if "/" in socket:
         return Path(socket)
-    base = Path(env.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"  # noqa: S108
+    base = Path(env.get("TMUX_TMPDIR") or DEFAULT_TMPDIR) / f"tmux-{os.getuid()}"
     return base / (socket or "default")
 
 
@@ -203,3 +205,19 @@ def tmux_executable(env: Mapping[str, str]) -> str | None:
 
 def tmux_for(env: Mapping[str, str], socket: str, *, umask: int = -1) -> Tmux:
     return Tmux(socket, tmux_executable(env) or "tmux", umask)
+
+
+type StartServer = Tmux | Literal["unverified"] | None
+
+
+def start_server(env: Mapping[str, str], configured: str, socket: str) -> StartServer:
+    if configured_server(env, configured, socket):
+        return tmux_for(env, socket)
+    target = Path(socket)
+    if (
+        "/" not in configured
+        and target.is_absolute()
+        and target.parts[-2:] == server_path(env, configured).parts[-2:]
+    ):
+        return "unverified"
+    return None

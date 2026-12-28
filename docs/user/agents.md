@@ -147,14 +147,28 @@ name; messages to an agent do not expire.
 `bellhop bind <agent>` takes the same lock and refuses (`binding_conflict`) while the agent is
 `starting`: wait for it to go live, or `launch` it again.
 
-The tmux server a start used is recorded with its pane as tmux reports its socket's absolute path
-(`tmux_target`, e.g. `-S /private/tmp/tmux-501/agents builder:%0`), and the readiness check and the
-attach hint always use that server, whatever `tmux_socket` or `TMUX_TMPDIR` say later. The tmux
-client itself gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TMPDIR`,
-`TERM` and `TMUX_TMPDIR`, so a server it starts holds none of the caller's session, key or
-bellhop variables. With an empty `tmux_socket` and no tmux server running, bellhop's
-`new-session` starts your default server with that small environment. The drainer re-reads `config.toml` whenever the file changes. An agent's homes come from the
-config as it is now, so restart a running agent after changing its `env` homes.
+For a default or named server, tmux uses `TMUX_TMPDIR` from the command that opens the session,
+or `/tmp` when unset. The shared drainer keeps the environment of the command that started it,
+also across a change of build. If those commands can use different directories, set
+`tmux_socket` to the absolute path of your server in `config.toml`.
+
+Bellhop records the absolute socket path and pane reported by tmux in `tmux_target`, for example
+`-S /private/tmp/tmux-501/agents builder:%0`. The drainer checks that pane only when the path
+resolves to the server selected by the current config and the drainer's `TMUX_TMPDIR`. On every
+start check it looks for a change in the size or modification time of `config.toml` and reloads
+the file when either changes. An agent's homes come from the current config, so restart a
+running agent after changing its `env` homes.
+
+If the user ID and server name match under different directories, the binding stays `starting`
+and the first message stays `pending`. An absolute `tmux_socket` that identifies the recorded
+server before the deadline lets the next check continue the same start. If the directories
+still differ after 90 s, the start fails with `cannot verify its tmux server`. A different
+user ID, server name or explicit socket path fails immediately.
+
+The tmux client itself gets only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`,
+`TMPDIR`, `TERM` and `TMUX_TMPDIR`, so a server it starts holds none of the caller's session,
+key or bellhop variables. With an empty `tmux_socket` and no tmux server running, bellhop's
+`new-session` starts your default server with that small environment.
 
 `send --wake` and `launch --no-wait` return as soon as the tmux session is open. `launch` waits up
 to 95 s for the drainer to finish the start. The drainer checks each `starting` binding every

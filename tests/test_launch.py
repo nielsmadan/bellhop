@@ -695,6 +695,10 @@ def test_a_start_setup_keeps_the_callers_environment_out_of_its_repr() -> None:
     ("configured", "target"),
     [
         ("", "-S {tmp}/foreign.sock enki:%0"),
+        ("", "-S {tmp}/tmux-{other}/default enki:%0"),
+        ("", "-S {tmp}/tmux-{uid}/other enki:%0"),
+        ("named", "-S {tmp}/tmux-{uid}/default enki:%0"),
+        ("{tmp}/pinned/tmux-{uid}/default", "-S {tmp}/tmux-{uid}/default enki:%0"),
         ("fleet", "-L other enki:%0"),
         ("", "-L other enki:%0"),
     ],
@@ -704,10 +708,11 @@ def test_the_drainer_never_contacts_a_tmux_server_a_starting_row_chooses(
 ) -> None:
     conn = connect(tmp_path / "s.sqlite")
     env = {"PATH": str(Path(fake_tmux.executable).parent), "TMUX_TMPDIR": str(tmp_path)}
-    config = Config(Path("/c/config.toml"), tmux_socket=configured)
+    parts = {"tmp": tmp_path, "uid": os.getuid(), "other": os.getuid() + 1}
+    config = Config(Path("/c/config.toml"), tmux_socket=configured.format(**parts))
     check = drainer_starts(conn, lambda s, b: FakeRoute(), env, lambda: config)
 
-    progress = check(starting(tmux_target=target.format(tmp=tmp_path)), [], NOW)
+    progress = check(starting(tmux_target=target.format(**parts)), [], NOW)
     conn.close()
 
     assert progress.state == "failed"

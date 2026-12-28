@@ -48,8 +48,10 @@ text under the sender name the row carries:
   the Codex log are created fresh each time. A planted `-wal` or `-shm` is removed before
   SQLite opens the store (a hard link made in the gap after that check is not caught). The launch
   and relay lock files are opened without following a symlink and only locked.
-- It finishes a start only on the tmux server `config.toml` names; a start whose row names
-  another server fails without tmux being run.
+- It checks a start only on the tmux server selected by `config.toml` and its own
+  `TMUX_TMPDIR`. A different server fails the check immediately. When only the directory
+  differs for a default or named server, the drainer waits for an exact match until the
+  [start deadline](agents.md#launching-and-waking). Both cases leave tmux untouched.
 - It speaks to a Codex app server only at a socket you own in a private directory: the one a
   binding names, the shared daemon's, and each `codex-*.sock` in the runtime directory that links
   into `/tmp/codex-daemon-<uid>`. An agent that can write that directory can plant a server there
