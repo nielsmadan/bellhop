@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -11,13 +12,17 @@ from pathlib import Path
 from types import FrameType
 
 from bellhop.codes import FAILURE_EXIT, USAGE_EXIT
+from bellhop.codex_rpc import listener_pid
 from bellhop.files import open_private
+from bellhop.identity import process_table
 from bellhop.paths import state_dir
+from bellhop.store import try_record_launch_server
 from bellhop.trace import Emit, quiet
 
 SOCKET_WAIT_SECONDS = 15.0
 STOP_SECONDS = 5.0
 POLL_SECONDS = 0.1
+DAEMON_ROOT = Path("/tmp")  # noqa: S108
 
 
 @dataclass(frozen=True)
@@ -50,6 +55,25 @@ def daemon_target(link: Path, uid: int) -> Path | None:
     if target.parent.name != f"codex-daemon-{uid}" or target.name != expected:
         return None
     return target
+
+
+def launch_listener(runtime: Path, agent: str, socket: str) -> int | None:
+    path = Path(socket)
+    if path.parent != runtime or not re.fullmatch(
+        rf"codex-{re.escape(agent)}-[0-9a-f]{{8}}\.sock", path.name
+    ):
+        return None
+    if path.is_symlink():
+        target = daemon_target(path, os.getuid())
+        if (
+            target is None
+            or target.is_symlink()
+            or target.parent.is_symlink()
+            or target.parent.parent.resolve() != DAEMON_ROOT.resolve()
+        ):
+            return None
+        path = target
+    return listener_pid(path)
 
 
 def remove_socket(link: Path, uid: int) -> None:
@@ -179,6 +203,19 @@ def nothing(signum: int) -> None:
     return None
 
 
+def record_server(state: Path, socket: Path, server: subprocess.Popen[bytes]) -> None:
+    table = process_table()
+    child = table.get(server.pid) if table is not None else None
+    if (
+        child is None
+        or child.ppid != os.getpid()
+        or child.started is None
+        or server.poll() is not None
+    ):
+        return
+    try_record_launch_server(state, str(socket), child.pid, child.started)
+
+
 def run(
     plan: Plan,
     log_file: Path,
@@ -186,6 +223,7 @@ def run(
     fallback: Sequence[str] | None = None,
     trace: Emit = quiet,
     keep_log: bool = True,
+    launch_state: Path | None = None,
 ) -> int:
     attended = Attended()
     try:
@@ -208,6 +246,8 @@ def run(
     failed = False
     try:
         if wait_for_socket(plan.socket, server):
+            if launch_state is not None:
+                record_server(launch_state, plan.socket, server)
             trace("listening", socket=str(plan.socket), server=server.pid)
             code = attended.attend(plan.tui)
             trace("stop", socket=str(plan.socket), exit=code, signal=attended.signalled)
@@ -231,4 +271,4 @@ def main(argv: Sequence[str], env: Mapping[str, str], caller_umask: int) -> int:
         note("bad arguments")
         return USAGE_EXIT
     os.umask(caller_umask)
-    return run(plan, log_path(env, plan.socket))
+    return run(plan, log_path(env, plan.socket), launch_state=state_dir(env))

@@ -74,6 +74,7 @@ from bellhop.store import (
     get_binding,
     get_message,
     insert_message,
+    record_launch_server,
     record_outcome,
     save_binding_unless,
     settle_pending,
@@ -897,6 +898,39 @@ def test_a_ready_start_goes_live_marks_its_prompt_sent_and_drains_the_queue(worl
     assert get_binding(world.conn, "enki") == replace(
         STARTING, state="live", pid=4242, process_started_at=STARTED
     )
+
+
+def test_a_codex_start_retries_readiness_after_the_wrapper_records_its_server(world: World) -> None:
+    path = "/rt/codex-enki-abcdef01.sock"
+    start = replace(STARTING, harness="codex", session_id=None, app_server_socket=path)
+    message = make_message(1, target_kind="agent", target="enki", route="launch")
+    begin_start(world.conn, start, message, NOW)
+    world.sessions = [make_session("thread", harness="codex")]
+
+    def ready(binding: Binding, sessions: Sequence[Session], now: datetime) -> Progress:
+        record_launch_server(world.conn, path, 4242, STARTED)
+        return Progress(
+            "ready",
+            "",
+            replace(
+                binding,
+                state="live",
+                session_id="thread",
+                app_server_pid=4242,
+                process_started_at=STARTED,
+            ),
+        )
+
+    deps = replace(world.deps, starts=ready)
+    state = State()
+    tick(deps, state)
+    pinned = replace(start, app_server_pid=4242, process_started_at=STARTED)
+    assert get_binding(world.conn, "enki") == pinned
+    assert get_message(world.conn, message.id).state == "pending"
+
+    tick(deps, state)
+    assert get_binding(world.conn, "enki") == replace(pinned, state="live", session_id="thread")
+    assert get_message(world.conn, message.id).state == "sent"
 
 
 def test_a_start_that_fails_after_its_pane_opened_leaves_its_prompt_outcome_unknown(

@@ -4,6 +4,7 @@ import os
 import socket
 import stat
 import struct
+import sys
 import time
 import uuid
 from collections.abc import Mapping
@@ -62,6 +63,20 @@ def owned_socket(path: Path) -> Path:
         raise ConnectionError(f"{target} is not a socket owned by uid {uid}")
     private_directory(target.parent)
     return target
+
+
+def listener_pid(path: Path) -> int | None:
+    if sys.platform not in ("darwin", "linux"):
+        return None
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.settimeout(0.5)
+        peer.connect(str(owned_socket(path)))
+        if sys.platform == "darwin":
+            # SOL_LOCAL and LOCAL_PEERPID are absent from Python's macOS socket constants.
+            return peer.getsockopt(0, 2)
+        credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+        pid, _, _ = struct.unpack("iII", credentials)
+        return int(pid)
 
 
 def handshake(key: str) -> bytes:

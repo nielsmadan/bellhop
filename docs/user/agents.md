@@ -147,6 +147,13 @@ name; messages to an agent do not expire.
 `bellhop bind <agent>` takes the same lock and refuses (`binding_conflict`) while the agent is
 `starting`: wait for it to go live, or `launch` it again.
 
+After a failed Codex start, `bind` can recover the launch socket even if the failure came
+before bellhop learned the thread ID. The launch wrapper tries to record its app server's PID
+and start time before opening the TUI. To reuse the socket, bellhop checks that process against
+hooklinesinker and the process table, checks any recorded thread ID, and verifies the socket
+listener's PID. If any check fails or the launch lacks the process record, `bind` uses the
+usual Codex control socket for the caller's `CODEX_HOME`.
+
 For a default or named server, tmux uses `TMUX_TMPDIR` from the command that opens the session,
 or `/tmp` when unset. The shared drainer keeps the environment of the command that started it,
 also across a change of build. If those commands can use different directories, set

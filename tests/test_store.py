@@ -13,6 +13,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -56,6 +57,7 @@ from bellhop.store import (
     pending_targets,
     prune,
     read_listing,
+    record_launch_server,
     record_outcome,
     save_binding_unless,
     schema_version,
@@ -63,6 +65,7 @@ from bellhop.store import (
     settle_pending,
     sweep_sending,
     take_inbox,
+    try_record_launch_server,
 )
 from bellhop.store import connect as open_connection
 from bellhop.transcripts import PlainTranscripts
@@ -921,6 +924,104 @@ def test_only_launch_messages_of_agents_no_longer_starting_are_abandoned(tmp_pat
         "failed",
         ABANDONED_DETAIL,
     )
+
+
+@pytest.mark.parametrize("version", [None, 1, SCHEMA_VERSION + 1])
+def test_optional_launch_metadata_never_creates_or_migrates_a_store(
+    tmp_path: Path, version: int | None
+) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    if version is not None:
+        with closing(sqlite3.connect(path)) as conn, conn:
+            for statement in V1:
+                conn.execute(statement)
+            conn.execute("INSERT INTO meta VALUES ('schema_version', ?)", (str(version),))
+    before = snapshot_files(tmp_path)
+    try_record_launch_server(tmp_path, "/rt/codex-enki-abcdef01.sock", 123, NOW)
+    assert snapshot_files(tmp_path) == before
+
+
+@pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
+def test_optional_launch_metadata_refuses_linked_store_files(tmp_path: Path, suffix: str) -> None:
+    path = tmp_path / "bellhop.sqlite"
+    with closing(open_connection(path)) as conn:
+        begin_start(conn, STARTING, None, NOW)
+    target = tmp_path / "unrelated"
+    target.write_bytes(b"untouched")
+    link = path.with_name(path.name + suffix)
+    link.unlink(missing_ok=True)
+    link.symlink_to(target)
+    try_record_launch_server(tmp_path, "/rt/codex-enki-abcdef01.sock", 123, NOW)
+    assert link.is_symlink()
+    assert target.read_bytes() == b"untouched"
+
+
+@pytest.mark.parametrize("order", ["before-open", "after-open", "after-failure"])
+def test_a_codex_start_preserves_server_identity_across_launch_writes(
+    tmp_path: Path, order: str
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    path = "/rt/codex-enki-abcdef01.sock"
+    start = replace(
+        STARTING, harness="codex", session_id=None, app_server_socket=path, tmux_target=None
+    )
+    begin_start(
+        conn, start, make_message(1, target_kind="agent", target="enki", route="launch"), NOW
+    )
+    if order == "before-open":
+        record_launch_server(conn, path, 123, NOW)
+    opened = replace(start, tmux_target="-S /t enki:%0")
+    assert open_start(conn, start, opened)
+    if order == "after-open":
+        record_launch_server(conn, path, 123, NOW)
+    failed = replace(opened, state="failed", detail="start failed: x")
+    assert fail_start(conn, opened, failed, NOW, prompted=True)
+    if order == "after-failure":
+        record_launch_server(conn, path, 123, NOW)
+    assert get_binding(conn, "enki") == replace(failed, app_server_pid=123, process_started_at=NOW)
+    assert get_message(conn, "bh_000000000001").state == "sent"
+
+
+def test_a_late_codex_wrapper_cannot_modify_a_replacement_launch(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    path = "/rt/codex-enki-abcdef01.sock"
+    start = replace(
+        STARTING, harness="codex", session_id=None, app_server_socket=path, tmux_target=None
+    )
+    begin_start(conn, start, None, NOW)
+    newer = replace(start, app_server_socket="/rt/codex-enki-abcdef02.sock")
+    message = make_message(1, target_kind="agent", target="enki", route="launch")
+    stored, _ = begin_start(conn, newer, message, NOW)
+    record_launch_server(conn, path, 123, NOW)
+    assert not open_start(conn, start, replace(start, tmux_target="-S /t enki:%0"))
+    assert not fail_start(conn, start, replace(start, state="failed"), NOW, prompted=True)
+    assert get_binding(conn, "enki") == newer
+    assert get_message(conn, message.id) == stored
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"app_server_pid": 123},
+        {"process_started_at": NOW},
+        {"app_server_pid": 123, "process_started_at": NOW, "session_id": "different"},
+    ],
+)
+def test_open_does_not_merge_a_partial_or_changed_codex_launch(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    conn = connect(tmp_path / "s.sqlite")
+    path = "/rt/codex-enki-abcdef01.sock"
+    start = replace(
+        STARTING, harness="codex", session_id=None, app_server_socket=path, tmux_target=None
+    )
+    current = replace(start, **changes)
+    message = make_message(1, target_kind="agent", target="enki", route="launch")
+    stored, _ = begin_start(conn, current, message, NOW)
+    record_launch_server(conn, path, 456, NOW)
+    assert not open_start(conn, start, replace(start, tmux_target="-S /t enki:%0"))
+    assert get_binding(conn, "enki") == current
+    assert get_message(conn, message.id) == stored
 
 
 def test_an_abandoned_prompt_that_reached_tmux_is_outcome_unknown(tmp_path: Path) -> None:

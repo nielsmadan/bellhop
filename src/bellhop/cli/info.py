@@ -13,14 +13,16 @@ from bellhop.cli.presentation import (
     session_lines,
 )
 from bellhop.codes import BINDING_CONFLICT, USAGE
+from bellhop.codex_session import launch_listener
 from bellhop.config import NAME_LIMIT, Config, valid_name
 from bellhop.errors import BellhopError
-from bellhop.identity import alive
+from bellhop.identity import alive, same_start
 from bellhop.identity import whoami as identify_caller
 from bellhop.jsonout import SessionRoute, agent_object, ok_payload, session_object, whoami_object
 from bellhop.launch import agent_lock
 from bellhop.models import Binding, Harness, Session
 from bellhop.routes.codex import CodexRoute, daemon_socket
+from bellhop.runtime import resolve_runtime_dir
 from bellhop.store import get_binding, save_binding_unless
 from bellhop.targets import agent_names, agent_of, binding_for
 from bellhop.tmux import Place, tmux_target
@@ -217,6 +219,31 @@ def kept_socket(existing: Binding | None, binding: Binding) -> str | None:
     return binding.app_server_socket
 
 
+def verified_launch(existing: Binding | None, session: Session, ctx: Context) -> bool:
+    if (
+        existing is None
+        or existing.state != "failed"
+        or existing.harness != "codex"
+        or session.harness != "codex"
+        or existing.session_id not in (None, session.session_id)
+        or not existing.app_server_socket
+        or session.pid is None
+        or session.pid <= 0
+        or existing.app_server_pid != session.pid
+        or existing.process_started_at is None
+        or not same_start(session.process_started_at, existing.process_started_at)
+    ):
+        return False
+    proc = ctx.table.get(session.pid) if ctx.table is not None else None
+    if proc is None or proc.started != existing.process_started_at:
+        return False
+    try:
+        runtime = resolve_runtime_dir(ctx.env, ctx.config, create=False)
+        return launch_listener(runtime, existing.agent, existing.app_server_socket) == session.pid
+    except (BellhopError, OSError, ValueError, RuntimeError):
+        return False
+
+
 def bound_socket(env: Mapping[str, str]) -> str | None:
     socket = daemon_socket(codex_home(env))
     return str(socket) if socket is not None else None
@@ -259,9 +286,9 @@ def bind(args: argparse.Namespace, ctx: Context) -> int:
         updated_at=ctx.now(),
     )
     with agent_lock(ctx.env, name):
-        binding = replace(
-            binding, app_server_socket=kept_socket(get_binding(ctx.conn, name), binding)
-        )
+        previous = get_binding(ctx.conn, name)
+        recovered = verified_launch(previous, session, ctx)
+        binding = replace(binding, app_server_socket=kept_socket(previous, binding))
         held = save_binding_unless(
             ctx.conn,
             binding,
@@ -269,6 +296,7 @@ def bind(args: argparse.Namespace, ctx: Context) -> int:
                 existing is not None
                 and (existing.state == "starting" or _bound_elsewhere(existing, session, ctx))
             ),
+            preserve_socket_of=previous if recovered else None,
         )
     if held is not None and held.state == "starting":
         raise BellhopError(

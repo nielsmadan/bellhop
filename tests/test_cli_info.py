@@ -1,5 +1,9 @@
 import json
 import os
+import select
+import socket as unix
+import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Sequence
@@ -7,16 +11,20 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import bellhop.launch as launch_mod
+from bellhop import codex_session
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.info import probed_rows
-from bellhop.codex_rpc import Client
+from bellhop.codex_rpc import Client, listener_pid
 from bellhop.codex_rpc import connect as connect_codex
+from bellhop.drain import Deps, State, drainer_starts, tick
 from bellhop.errors import BellhopError
+from bellhop.identity import Proc
 from bellhop.models import Binding, Harness, Session
 from bellhop.routes import Route
 from bellhop.store import (
@@ -27,6 +35,7 @@ from bellhop.store import (
     fail_start,
     finish_start,
     get_binding,
+    get_message,
     insert_message,
     open_start,
     save_binding_unless,
@@ -36,8 +45,10 @@ from conftest import (
     ALPHA,
     BETA,
     NOW,
+    STARTED,
     Bell,
     FakeHls,
+    FakeTmux,
     check_golden,
     make_message,
     make_session,
@@ -777,6 +788,231 @@ def test_bind_inside_a_launched_codex_agent_keeps_its_own_app_server(
     conn.close()
     assert binding is not None
     assert (binding.app_server_socket, binding.cause) == ("/rt/codex-nanna-ab.sock", "bind")
+
+
+@pytest.mark.parametrize("recorded, delayed", [(True, False), (False, False), (True, True)])
+def test_bind_after_a_codex_start_fails_before_thread_discovery(
+    bell: Bell,
+    fake_tmux: FakeTmux,
+    codex_socket: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded: bool,
+    delayed: bool,
+) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        f'[agents.nanna]\nharness = "codex"\ncwd = "{bell.tmp}"\ncommand = ["codex"]\n'
+    )
+    tmux_socket = fake_tmux.directory / "socket"
+    if delayed:
+        tmux_socket = bell.tmp / "ordinary" / f"tmux-{os.getuid()}" / "default"
+        (fake_tmux.directory / "socket-path").write_text(str(tmux_socket))
+        monkeypatch.setenv("TMUX_TMPDIR", str(bell.tmp / "ordinary"))
+    code, payload = bell.run("send", "nanna", "hi", "--wake", "--from", "x")
+    assert code == 0
+    argv = fake_tmux.argv("nanna")
+    socket = Path(argv[argv.index("_codex_session") + 1])
+    assert argv[-2] == f"unix://{socket}"
+    fake_server = """
+import select, socket, sys
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(sys.argv[1])
+    listener.listen()
+    select.select([sys.stdin], [], [], 15)
+    if select.select([listener], [], [], 0)[0]:
+        with listener.accept()[0] as peer:
+            assert peer.recv(1) == b""
+"""
+    ctx = Context(os.environ)
+    with (
+        closing(ctx.conn) as conn,
+        subprocess.Popen(
+            [sys.executable, "-I", "-c", fake_server, str(socket)], stdin=subprocess.PIPE
+        ) as child,
+    ):
+        assert codex_session.wait_for_socket(socket, child)
+        pid = child.pid
+        started = datetime.now(UTC).replace(microsecond=0)
+        table = {pid: Proc(pid, os.getpid(), started)}
+        monkeypatch.setattr("bellhop.cli.context.process_table", lambda: table)
+        bell.sessions(
+            bell.record(
+                "codex",
+                BETA,
+                "nanna",
+                process={"pid": pid, "startedAt": started.isoformat()},
+                tmux=None,
+            )
+        )
+        monkeypatch.setenv("CODEX_THREAD_ID", BETA)
+        if recorded:
+            monkeypatch.setattr(codex_session, "process_table", lambda: table)
+            codex_session.record_server(bell.tmp / "state-home" / "bellhop", socket, child)
+        env = {**os.environ, "TMUX_TMPDIR": str(bell.tmp / "private")}
+        check = drainer_starts(conn, ctx.routes, env, lambda: ctx.config)
+        deps = Deps(
+            conn,
+            lambda: ctx.sessions.sessions,
+            ctx.routes,
+            ctx.readers,
+            lambda: table,
+            ctx.now,
+            lambda _: None,
+            check,
+        )
+        state = State()
+        tick(deps, state)
+        if delayed:
+            waiting = get_binding(conn, "nanna")
+            assert waiting is not None and waiting.state == "starting"
+            deadline = waiting.updated_at + launch_mod.STARTUP + timedelta(seconds=1)
+            tick(replace(deps, now=lambda: deadline), state)
+        failed = get_binding(conn, "nanna")
+        assert failed is not None
+        assert ("cannot verify" if delayed else "not the configured one") in str(failed.detail)
+        assert (
+            failed.state,
+            failed.session_id,
+            failed.app_server_pid,
+            failed.process_started_at,
+        ) == ("failed", None, pid if recorded else None, started if recorded else None)
+        assert failed.app_server_socket == str(socket)
+        assert failed.tmux_target == f"-S {tmux_socket} nanna:%0"
+        assert fake_tmux.commands() == ["list-sessions", "new-session"]
+        message = get_message(conn, payload["message"]["id"])
+        assert (message.state, message.route, message.session_id) == ("sent", "launch", None)
+        assert bell.run("bind", "nanna")[0] == 0
+        bound = get_binding(conn, "nanna")
+        assert bound is not None
+        assert bound.tmux_target is None
+        assert (bound.state, bound.session_id, bound.app_server_pid, bound.process_started_at) == (
+            "live",
+            BETA,
+            pid,
+            started,
+        )
+        assert bound.app_server_socket == str(socket if recorded else codex_socket)
+    assert child.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"session_id": ALPHA},
+        {"app_server_pid": 4242},
+        {"app_server_pid": None},
+        {"process_started_at": STARTED - timedelta(seconds=1)},
+        {"process_started_at": None},
+        {"harness": "pi"},
+    ],
+)
+def test_bind_ignores_a_failed_launch_with_conflicting_or_missing_identity(
+    bell: Bell, codex_socket: Path, monkeypatch: pytest.MonkeyPatch, changes: dict[str, Any]
+) -> None:
+    runtime = Path(os.environ["BELLHOP_RUNTIME_DIR"])
+    runtime.mkdir(mode=0o700)
+    path = runtime / "codex-nanna-3d184135.sock"
+    failed = Binding(
+        "nanna",
+        "codex",
+        "failed",
+        None,
+        None,
+        STARTED,
+        str(path),
+        4343,
+        "-S /t nanna:%0",
+        "launch",
+        "start failed: x",
+        NOW,
+    )
+    monkeypatch.setenv("CODEX_THREAD_ID", BETA)
+    with closing(Context(os.environ).conn) as conn, unix.socket(unix.AF_UNIX) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        save_binding_unless(conn, replace(failed, **changes), lambda _: False)
+        assert bell.run("bind", "nanna")[0] == 0
+        bound = get_binding(conn, "nanna")
+        assert bound is not None
+        assert bound.app_server_socket == str(codex_socket)
+        assert select.select([listener], [], [], 0)[0] == []
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no-table",
+        "no-start",
+        "other-listener",
+        "unsupported",
+        "outside",
+        "other-name",
+        "link",
+        "changed",
+    ],
+)
+def test_bind_requires_a_verified_launch_listener(
+    bell: Bell, codex_socket: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    runtime = Path(os.environ["BELLHOP_RUNTIME_DIR"])
+    runtime.mkdir(mode=0o700)
+    path = runtime / "codex-nanna-3d184135.sock"
+    endpoint = path
+    if case == "outside":
+        path = endpoint = codex_socket.parent / path.name
+    elif case == "other-name":
+        path = endpoint = runtime / "codex-other-3d184135.sock"
+    elif case == "link":
+        endpoint = codex_socket
+        path.symlink_to(endpoint)
+    pid = os.getpid() if case != "other-listener" else os.getpid() + 1
+    table = {pid: Proc(pid, 1, STARTED)}
+    monkeypatch.setattr(
+        "bellhop.cli.context.process_table", lambda: None if case == "no-table" else table
+    )
+    process: dict[str, object] = {"pid": pid}
+    if case != "no-start":
+        process["startedAt"] = STARTED.isoformat()
+    bell.sessions(bell.record("codex", BETA, "nanna", process=process, tmux=None))
+    monkeypatch.setenv("CODEX_THREAD_ID", BETA)
+    failed = Binding(
+        "nanna",
+        "codex",
+        "failed",
+        BETA,
+        None,
+        STARTED,
+        str(path),
+        pid,
+        "-S /t nanna:%0",
+        "launch",
+        "start failed: x",
+        NOW,
+    )
+    with closing(Context(os.environ).conn) as conn, unix.socket(unix.AF_UNIX) as listener:
+        listener.bind(str(endpoint))
+        listener.listen()
+        save_binding_unless(conn, failed, lambda _: False)
+        if case == "unsupported":
+            monkeypatch.setattr(sys, "platform", "unsupported")
+        if case == "changed":
+
+            def replace_during_check(path: Path) -> int | None:
+                result = listener_pid(path)
+                newer = replace(
+                    failed, app_server_socket=str(path.with_name("codex-nanna-12345678.sock"))
+                )
+                save_binding_unless(conn, newer, lambda _: False)
+                return result
+
+            monkeypatch.setattr(codex_session, "listener_pid", replace_during_check)
+        assert bell.run("bind", "nanna")[0] == 0
+        bound = get_binding(conn, "nanna")
+        assert bound is not None
+        assert bound.app_server_socket == str(codex_socket)
+        contacted = bool(select.select([listener], [], [], 0)[0])
+        assert contacted == (case in ("other-listener", "changed"))
 
 
 def test_bind_refuses_a_name_over_64_characters_as_usage(

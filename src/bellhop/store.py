@@ -6,7 +6,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -928,12 +928,18 @@ def put_binding(conn: sqlite3.Connection, binding: Binding) -> None:
 
 
 def save_binding_unless(
-    conn: sqlite3.Connection, binding: Binding, refused: Callable[[Binding | None], bool]
+    conn: sqlite3.Connection,
+    binding: Binding,
+    refused: Callable[[Binding | None], bool],
+    *,
+    preserve_socket_of: Binding | None = None,
 ) -> Binding | None:
     with write(conn):
         existing = get_binding(conn, binding.agent)
         if refused(existing):
             return existing
+        if existing is not None and existing == preserve_socket_of:
+            binding = replace(binding, app_server_socket=existing.app_server_socket)
         put_binding(conn, binding)
     return None
 
@@ -977,12 +983,67 @@ def launch_message(conn: sqlite3.Connection, agent: str) -> Message | None:
     return _message(row) if row else None
 
 
+def try_record_launch_server(state: Path, socket: str, pid: int, started: datetime) -> None:
+    path = state / FILE_NAME
+    try:
+        os.close(open_private(path, os.O_RDWR))
+        for suffix in ("-wal", "-shm"):
+            companion = path.with_name(path.name + suffix)
+            try:
+                os.close(open_private(companion, os.O_RDWR))
+            except FileNotFoundError:
+                continue
+        with closing(
+            sqlite3.connect(f"{path.as_uri()}?mode=rw", uri=True, timeout=0, isolation_level=None)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            if schema_version(conn) == SCHEMA_VERSION:
+                record_launch_server(conn, socket, pid, started)
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return
+
+
+def record_launch_server(
+    conn: sqlite3.Connection, socket: str, pid: int, started: datetime
+) -> None:
+    with write(conn):
+        conn.execute(
+            """UPDATE bindings SET app_server_pid = ?, process_started_at = ?
+            WHERE harness = 'codex' AND state IN ('starting', 'failed')
+            AND app_server_socket = ? AND app_server_pid IS NULL AND process_started_at IS NULL
+            AND (SELECT count(*) FROM bindings WHERE app_server_socket = ?) = 1""",
+            (pid, iso(started), socket, socket),
+        )
+
+
 def _update_start(
     conn: sqlite3.Connection, before: Binding, after: Binding, sets: str, values: list[object]
 ) -> bool:
     with write(conn):
-        if get_binding(conn, before.agent) != before:
-            return False
+        current = get_binding(conn, before.agent)
+        if current != before:
+            # The wrapper can report its child before tmux returns the pane.
+            if (
+                current is None
+                or before.harness != "codex"
+                or before.state != "starting"
+                or not before.app_server_socket
+                or after.app_server_socket != before.app_server_socket
+                or before.app_server_pid is not None
+                or before.process_started_at is not None
+                or after.app_server_pid is not None
+                or after.process_started_at is not None
+                or current.app_server_pid is None
+                or current.process_started_at is None
+                or after.state not in ("starting", "failed")
+                or replace(current, app_server_pid=None, process_started_at=None) != before
+            ):
+                return False
+            after = replace(
+                after,
+                app_server_pid=current.app_server_pid,
+                process_started_at=current.process_started_at,
+            )
         put_binding(conn, after)
         conn.execute(
             f"UPDATE messages SET {sets} WHERE {LAUNCHED_WHERE}",
