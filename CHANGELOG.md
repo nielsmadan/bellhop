@@ -2,6 +2,15 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.6.1 - 2026-12-28
+
+### Fixes
+
+- Resolve smoke test helpers from environment or PATH and parse Pi wrappers (#31)
+- Recover message delivery to failed Codex threads (#33)
+- Wait for an exact tmux server match across different roots (#35)
+- Recover the verified launch socket when rebinding a failed Codex start (#36)
+
 ## 0.6.0 - 2026-12-26
 
 ### Features
