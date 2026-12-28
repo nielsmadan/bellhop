@@ -1,5 +1,7 @@
 #!/bin/sh
 dir=$(dirname "$(dirname "$0")")
+socket="$dir/socket"
+if [ -f "$dir/socket-path" ]; then socket=$(cat "$dir/socket-path"); fi
 {
     printf 'CALL\n'
     for arg; do printf '%s\n' "$arg"; done
@@ -40,10 +42,10 @@ case "$command" in
             esac
         done
         if [ -e "$dir/new-session-hangs" ]; then sleep 30; fi
-        echo "%$count $dir/socket" ;;
+        echo "%$count $socket" ;;
     display-message)
         [ -e "$dir/sessions/$target" ] || exit 1
-        printf '%s %s\n' "$(cat "$dir/sessions/$target")" "$dir/socket" ;;
+        printf '%s %s\n' "$(cat "$dir/sessions/$target")" "$socket" ;;
     capture-pane)
         if [ -e "$dir/refused" ]; then echo "error connecting to $dir/socket (Operation not permitted)" >&2; exit 1; fi
         if [ -e "$dir/pane-gone" ]; then echo "can't find pane: $target" >&2; exit 1; fi

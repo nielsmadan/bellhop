@@ -78,7 +78,7 @@ from bellhop.targets import (
     session_addresses,
 )
 from bellhop.text import reason
-from bellhop.tmux import Tmux, configured_server, tmux_for
+from bellhop.tmux import start_server
 from bellhop.trace import Emit, quiet, tracer
 from bellhop.transcripts import ReaderFinder
 from bellhop.transcripts.antigravity import root_path
@@ -558,11 +558,12 @@ def drainer_starts(
     *,
     on_refusal: Callable[[str], None] | None = None,
 ) -> StartCheck:
-    def server(socket: str) -> Tmux | None:
-        allowed = configured_server(env, config().tmux_socket, socket)
-        return tmux_for(env, socket) if allowed else None
-
-    return start_checker(conn, routes, server, on_refusal=on_refusal)
+    return start_checker(
+        conn,
+        routes,
+        lambda socket: start_server(env, config().tmux_socket, socket),
+        on_refusal=on_refusal,
+    )
 
 
 def keeping_config(error: Exception) -> None:

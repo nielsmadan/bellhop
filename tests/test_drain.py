@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -51,7 +52,7 @@ from bellhop.drain import (
 from bellhop.drain import main as drain_main
 from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
-from bellhop.launch import Progress, StartCheck, expired, failure, start_checker
+from bellhop.launch import STARTUP, Progress, StartCheck, expired, failure, start_checker
 from bellhop.models import (
     Binding,
     Harness,
@@ -85,10 +86,12 @@ from conftest import (
     FAKE_HLS,
     NOW,
     STARTED,
+    Bell,
     FakeHls,
     FakeTmux,
     make_message,
     make_session,
+    payload_message,
     require_detached_signal,
 )
 from fake_app_server import app_server
@@ -1060,6 +1063,170 @@ def test_the_drainer_checks_a_start_on_the_server_it_was_recorded_on(
     assert fake_tmux.calls()[-1][:2] == ["-S", "/srv/tmux/fleet"]
 
 
+def spawned_drainer(
+    caller: dict[str, str], *, called_by: str | None = None
+) -> tuple[list[str], dict[str, str]]:
+    spawned: list[tuple[list[str], dict[str, str]]] = []
+
+    def spawn(path: str, argv: list[str], env: dict[str, str], **options: Any) -> int:
+        spawned.append((argv, env))
+        return 1
+
+    start_drainer(caller, spawn, called_by=called_by)
+    ((argv, env),) = spawned
+    return argv, env
+
+
+@pytest.mark.parametrize(
+    ("setting", "drainer_root", "launch_root"),
+    [
+        pytest.param("", "private", "", id="private-drainer"),
+        pytest.param("", "", "", id="ordinary-default"),
+        pytest.param("", "custom", "custom", id="custom-root"),
+        pytest.param("named", "private", "", id="named-server"),
+        pytest.param("absolute", "private", "custom", id="absolute-socket"),
+    ],
+)
+def test_a_shared_drainer_requires_an_exact_server_before_finishing_a_wake(
+    bell: Bell,
+    fake_tmux: FakeTmux,
+    short_tmp: Path,
+    setting: str,
+    drainer_root: str,
+    launch_root: str,
+) -> None:
+    default = short_tmp / "ordinary"
+    bell.monkeypatch.delenv("TMUX_TMPDIR", raising=False)
+    bell.monkeypatch.setattr("bellhop.tmux.DEFAULT_TMPDIR", str(default))
+    root = short_tmp / launch_root if launch_root else default
+    address = root / f"tmux-{os.getuid()}" / (setting or "default")
+    ambiguous = drainer_root != launch_root and setting != "absolute"
+    if setting == "absolute":
+        address = short_tmp / "chosen.sock"
+        setting = str(address)
+    address.parent.mkdir(parents=True, exist_ok=True)
+    (fake_tmux.directory / "socket-path").write_text(str(address))
+    fake_tmux.show("ready\n")
+    config = config_path(os.environ)
+    config.parent.mkdir(parents=True)
+    agent = '[agents.builder]\nharness = "claude"\ncommand = ["/fixture/claude"]\n'
+    config.write_text(f'tmux_socket = "{setting}"\n{agent}' if setting else agent)
+    caller = dict(os.environ)
+    if drainer_root:
+        (short_tmp / drainer_root).mkdir(exist_ok=True)
+        caller["TMUX_TMPDIR"] = str(short_tmp / drainer_root)
+    argv, env = spawned_drainer(caller)
+    if launch_root:
+        bell.monkeypatch.setenv("TMUX_TMPDIR", str(root))
+    code, payload = bell.run("send", "builder", "start", "--from", "tester", "--wake")
+    message = payload_message(payload)
+    assert (code, message["state"]) == (0, "pending")
+    message_id = str(message["id"])
+    db = state_dir(env) / "bellhop.sqlite"
+    with closing(connect(db)) as conn:
+        binding = get_binding(conn, "builder")
+    assert binding is not None and binding.session_id is not None
+    assert (binding.state, binding.tmux_target) == ("starting", f"-S {address} builder:%0")
+    bell.sessions(
+        bell.record(
+            "claude",
+            binding.session_id,
+            "builder",
+            tmux={"socket": str(address), "sessionName": "builder", "pane": "%0"},
+        )
+    )
+
+    def check_starts(deps: Deps, lock: DrainLock, state: State | None = None) -> int:
+        current = State()
+        tick(deps, current)
+        if ambiguous:
+            assert get_binding(deps.conn, "builder") == binding
+            assert get_message(deps.conn, message_id).state == "pending"
+            assert fake_tmux.commands() == ["list-sessions", "new-session"]
+            config.write_text(f'tmux_socket = "{address}"\n{agent}')
+            tick(deps, current)
+        return 0
+
+    with pysock.socket(pysock.AF_UNIX) as server, bell.monkeypatch.context() as child:
+        server.bind(str(address))
+        child.setattr(os, "environ", env)
+        child.setattr("bellhop.drain.run", check_starts)
+        child.setattr("bellhop.drain.process_table", dict)
+        child.chdir(bell.tmp)
+        assert argv[4] == "_drain"
+        assert drain_main(env, argv[5:]) == 0
+
+    with closing(connect(db)) as conn:
+        result = get_binding(conn, "builder")
+        first = get_message(conn, message_id)
+    assert result is not None
+    assert (result.state, result.detail, first.state, first.detail) == (
+        "live",
+        None,
+        "sent",
+        "started with this prompt",
+    )
+    assert fake_tmux.commands() == ["list-sessions", "new-session", "capture-pane"]
+    assert fake_tmux.calls()[-1] == ["-S", str(address), "capture-pane", "-p", "-J", "-t", "%0"]
+    assert bell.pushes() == []
+
+
+@pytest.mark.parametrize("custom_running", [False, True])
+def test_a_different_root_stays_unverified_until_the_original_deadline(
+    world: World,
+    short_tmp: Path,
+    fake_tmux: FakeTmux,
+    monkeypatch: pytest.MonkeyPatch,
+    custom_running: bool,
+) -> None:
+    monkeypatch.setattr("bellhop.tmux.DEFAULT_TMPDIR", str(short_tmp / "ordinary"))
+    relative = Path(f"tmux-{os.getuid()}") / "default"
+    ordinary = short_tmp / "ordinary" / relative
+    custom = short_tmp / "custom" / relative
+    ordinary.parent.mkdir(parents=True)
+    custom.parent.mkdir(parents=True)
+    (fake_tmux.directory / "socket-path").write_text(str(ordinary))
+    fake_tmux.occupy("enki")
+    binding = replace(STARTING, tmux_target=f"-S {ordinary} enki:%9")
+    prompt = make_message(1, target_kind="agent", target="enki", route="launch")
+    begin_start(world.conn, binding, prompt, NOW)
+    queued = insert_message(world.conn, make_message(2, target_kind="agent", target="enki"))
+    world.sessions = [
+        make_session("s1", tmux_socket=str(ordinary), tmux_session="enki", tmux_pane="%9")
+    ]
+    env = {**os.environ, "TMUX_TMPDIR": str(short_tmp / "custom")}
+    config = Config(short_tmp / "config.toml")
+    check = drainer_starts(world.conn, world.deps.routes, env, lambda: config)
+    deps = replace(world.deps, starts=check)
+    state = State()
+
+    with pysock.socket(pysock.AF_UNIX) as standard, pysock.socket(pysock.AF_UNIX) as other:
+        standard.bind(str(ordinary))
+        standard.listen()
+        if custom_running:
+            other.bind(str(custom))
+            other.listen()
+        progress = check(binding, world.sessions, NOW)
+        assert progress.state == "waiting"
+        assert "cannot verify" in progress.detail
+        tick(deps, state)
+        world.advance(STARTUP.total_seconds())
+        tick(deps, state)
+        assert get_binding(world.conn, "enki") == binding
+        assert get_message(world.conn, prompt.id).state == "pending"
+        world.advance(1)
+        tick(deps, state)
+
+    failed = get_binding(world.conn, "enki")
+    assert failed is not None and failed.state == "failed"
+    assert failed.detail == f"start failed: not ready after 90s ({progress.detail})"
+    first = get_message(world.conn, prompt.id)
+    assert (first.state, first.detail) == ("sent", f"outcome unknown; {failed.detail}")
+    assert get_message(world.conn, queued.id).state == "pending"
+    assert fake_tmux.calls() == []
+    assert world.route.pushes == []
+
+
 def sent_at(world: World, minutes_ago: int, transcript: Path) -> str:
     message = insert_message(world.conn, make_message(1, created_at=NOW))
     then = NOW - timedelta(minutes=minutes_ago)
@@ -1805,12 +1972,14 @@ def test_the_next_build_gets_the_held_lock_and_the_environment(
     def execute(path: str, argv: list[str], env: Any) -> None:
         ran.append((path, argv, env, os.get_inheritable(lock.handle.fileno())))
 
-    env = {"PATH": "/p", "PYTHONPATH": "/worktree/src"}
+    env = {"PATH": "/p", "PYTHONPATH": "/worktree/src", "TMUX_TMPDIR": "/private-root"}
     replacing(lock, env, status, quiet, execute)(NEXT)
 
     descriptor = str(lock.handle.fileno())
     options = ["--from", "/opt/bin/bellhop", "--lock", descriptor, "--expect", NEXT.build]
-    assert ran == [(NEXT.argv[0], [*NEXT.argv, *options], {"PATH": "/p"}, True)]
+    assert ran == [
+        (NEXT.argv[0], [*NEXT.argv, *options], {"PATH": "/p", "TMUX_TMPDIR": "/private-root"}, True)
+    ]
     assert is_free(tmp_path / "drain.lock") is False
 
 
@@ -1895,16 +2064,10 @@ def test_the_drainer_is_told_the_path_the_command_was_called_by(
     script.parent.mkdir()
     script.write_text("#!/bin/sh\n")
     script.chmod(0o755)
-    spawned: list[list[str]] = []
+    through, _ = spawned_drainer(process_env, called_by=str(script))
+    direct, _ = spawned_drainer(process_env, called_by=str(tmp_path / "pytest"))
 
-    def spawn(path: str, argv: list[str], env: dict[str, str], **options: Any) -> int:
-        spawned.append(argv)
-        return 1
-
-    start_drainer(process_env, spawn, called_by=str(script))
-    start_drainer(process_env, spawn, called_by=str(tmp_path / "pytest"))
-
-    assert [argv[4:] for argv in spawned] == [["_drain", "--from", str(script)], ["_drain"]]
+    assert (through[4:], direct[4:]) == (["_drain", "--from", str(script)], ["_drain"])
 
 
 def test_a_status_from_a_newer_build_is_read_without_the_fields_it_added(tmp_path: Path) -> None:

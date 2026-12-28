@@ -33,6 +33,7 @@ from bellhop.store import (
 )
 from bellhop.tmux import (
     Place,
+    StartServer,
     Tmux,
     TmuxRefused,
     TmuxTimeout,
@@ -319,9 +320,11 @@ def failure(binding: Binding, detail: str, now: datetime) -> Progress:
     return Progress("failed", failed.detail or "", failed)
 
 
-def stalled(binding: Binding, waiting: str, hint: str, now: datetime) -> Progress:
+def stalled(binding: Binding, waiting: str, hint: str | None, now: datetime) -> Progress:
     if expired(binding, now):
-        detail = f"not ready after {STARTUP.seconds}s ({waiting}); attach with: {hint}"
+        detail = f"not ready after {STARTUP.seconds}s ({waiting})"
+        if hint is not None:
+            detail += f"; attach with: {hint}"
         return failure(binding, detail, now)
     return Progress("waiting", waiting, binding)
 
@@ -518,7 +521,7 @@ def reachable(routes: RouteFinder, session: Session, binding: Binding) -> bool:
 def start_checker(
     conn: sqlite3.Connection,
     routes: RouteFinder,
-    tmux: Callable[[str], Tmux | None],
+    tmux: Callable[[str], StartServer],
     on_refusal: Callable[[str], None] | None = None,
 ) -> StartCheck:
     def check(binding: Binding, sessions: Sequence[Session], now: datetime) -> Progress:
@@ -528,6 +531,9 @@ def start_checker(
                 return failure(binding, "its tmux session never opened", now)
             return Progress("waiting", "opening its tmux session", binding)
         server = tmux(place.socket)
+        if server == "unverified":
+            detail = f"cannot verify its tmux server {place.socket} without an absolute tmux_socket"
+            return stalled(binding, detail, None, now)
         if server is None:
             return failure(
                 binding, f"its tmux server {place.socket} is not the configured one", now
