@@ -2,6 +2,13 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.7.0 - 2026-12-29
+
+### Features
+
+- Deliver messages to OpenCode roots via v2 plugin (#39)
+- Add --start-prompt option to bellhop launch (#40)
+
 ## 0.6.1 - 2026-12-28
 
 ### Fixes
