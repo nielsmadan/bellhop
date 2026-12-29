@@ -40,7 +40,7 @@ bellhop sessions [--session ID] [--title TITLE] [--cwd PATH] [--no-probe] [--rea
 bellhop whoami [--json]
 bellhop agents [--read-only] [--json]
 bellhop bind <agent> [--json]                       # bind the calling session to a name
-bellhop launch <agent> [--prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
+bellhop launch <agent> [--prompt TEXT | --start-prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
 bellhop integration show <claude|codex|opencode|pi|antigravity|skill> [--json]   # what to install, and where
 bellhop integration export <claude|opencode|pi|skill> --to DIR   # copy the Pi extension, OpenCode plugin, Claude's MCP config or the skill to DIR
 bellhop codex [CODEX ARGUMENTS...]                  # start codex so that bellhop can reach the session

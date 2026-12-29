@@ -368,6 +368,7 @@ def test_codex_without_a_prompt_cannot_be_launched() -> None:
         plan_start(CODEX, None, runtime_dir=Path, python="py", new_id=lambda: SID)
 
     assert raised.value.code == USAGE
+    assert "--prompt or --start-prompt" in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -797,6 +798,7 @@ def test_launching_an_antigravity_agent_requires_a_prompt_and_uses_prompt_intera
     start = plan_start(agent, "hello", runtime_dir=Path, python="py", new_id=str)
 
     assert missing.value.code == "usage"
+    assert "--prompt or --start-prompt" in str(missing.value)
     assert (start.argv, start.session_id, start.socket) == (
         [*command, "--prompt-interactive", "hello"],
         None,

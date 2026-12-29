@@ -135,8 +135,8 @@ def plan_start(
         case "codex":
             if prompt is None:
                 raise BellhopError(
-                    f"'{agent.name}' is a codex agent; launch it with --prompt, since "
-                    "hooklinesinker lists a codex thread only after its first turn",
+                    f"'{agent.name}' is a codex agent; launch it with --prompt or --start-prompt, "
+                    "since hooklinesinker lists a codex thread only after its first turn",
                     code=USAGE,
                 )
             socket = runtime_dir() / f"codex-{agent.name}-{token()}.sock"
@@ -148,8 +148,9 @@ def plan_start(
         case "antigravity":
             if prompt is None:
                 raise BellhopError(
-                    f"'{agent.name}' is an antigravity agent; launch it with --prompt, since "
-                    "hooklinesinker lists an antigravity session only after its first turn",
+                    f"'{agent.name}' is an antigravity agent; launch it with --prompt or "
+                    "--start-prompt, since hooklinesinker lists an antigravity session only after "
+                    "its first turn",
                     code=USAGE,
                 )
             return Start([*agent.command, "--prompt-interactive", prompt], None, None)

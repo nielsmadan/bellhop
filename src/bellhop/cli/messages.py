@@ -309,7 +309,7 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
         woken = None
         if waking and target.kind == "agent" and target.session is None:
             unsent = build(target, unrouted(args.urgency), draft, new_id(), ctx.now())
-            woken = wake_locked(target.name, unsent, f"send --wake from {sender}", ctx, retry=False)
+            woken = wake_locked(target.name, unsent, f"send --wake from {sender}", ctx, mode="wake")
     if woken is not None and woken.outcome != "send" and woken.message is not None:
         if args.confirm and woken.outcome in ("start", "queue"):
             ctx.warnings.append("--confirm does not wait for a message that starts its agent")

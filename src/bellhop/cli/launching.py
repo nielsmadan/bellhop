@@ -17,7 +17,7 @@ from bellhop.cli.messages import (
     unrouted,
 )
 from bellhop.cli.presentation import escape_controls, print_json, print_lines, print_warnings
-from bellhop.cli.waking import key_reused, wake_locked
+from bellhop.cli.waking import WakeMode, key_reused, wake_locked
 from bellhop.codes import INVALID_CONFIG, LAUNCH_FAILED, TARGET_NOT_FOUND
 from bellhop.delivery import new_id
 from bellhop.envelope import check_body, check_controls, clean_sender
@@ -26,6 +26,7 @@ from bellhop.jsonout import agent_object, message_object, ok_payload
 from bellhop.launch import STARTUP, agent_lock, failed_start, no_command_reason
 from bellhop.models import Binding, Harness, Message
 from bellhop.store import find_by_key, get_binding
+from bellhop.targets import Target
 
 LAUNCH_WAIT_SECONDS = STARTUP.total_seconds() + 5
 LAUNCH_POLL_SECONDS = 0.25
@@ -58,6 +59,24 @@ def launch_lines(agent: str, binding: Binding | None, stored: Message | None) ->
     return [f"{agent} {binding.state}{session}{tmux}", *tail]
 
 
+def _draft_builder(
+    body: str, explicit: str | None, key: str | None, ctx: Context
+) -> Callable[[], Draft]:
+    def build_draft() -> Draft:
+        return Draft(body, clean_sender(explicit or default_sender(ctx)), key, True)
+
+    return build_draft
+
+
+def _message_builder(
+    target: Target, build_draft: Callable[[], Draft], ctx: Context
+) -> Callable[[], Message]:
+    def build_message() -> Message:
+        return build(target, unrouted("idle"), build_draft(), new_id(), ctx.now())
+
+    return build_message
+
+
 def launch(args: argparse.Namespace, ctx: Context) -> int:
     name = args.agent
     agent = ctx.config.agents.get(name)
@@ -72,28 +91,37 @@ def launch(args: argparse.Namespace, ctx: Context) -> int:
             f"cannot launch '{name}': {no_command_reason(agent)} ({ctx.config.path})",
             code=INVALID_CONFIG,
         )
+    prompt_text = args.prompt if args.prompt is not None else args.start_prompt
+    mode: WakeMode = "start_only" if args.start_prompt is not None else "launch"
+    replay: Message | None = None
     with agent_lock(ctx.env, name):
         if args.key is not None:
-            existing = find_by_key(ctx.conn, args.key)
-            if existing is not None:
-                if args.prompt is None or not asked_for(existing, name, normal_body(args.prompt)):
-                    ctx.warnings.append(key_reused(args.key, existing))
-                binding = next((b for b in ctx.bindings if b.agent == name), None)
-                return emit_launch(name, agent.harness, binding, existing, args, ctx)
-        target = ctx.resolve_target(name)
-        sender = clean_sender(explicit_sender(args) or default_sender(ctx))
-        draft = None
-        unsent = None
-        if args.prompt is not None:
-            draft = Draft(check_body(normal_body(args.prompt)), sender, args.key, True)
-            unsent = build(target, unrouted("idle"), draft, new_id(), ctx.now())
-        cause = check_controls(args.cause, "--cause") if args.cause else "launch"
-        woken = wake_locked(name, unsent, cause, ctx, retry=True)
+            replay = find_by_key(ctx.conn, args.key)
+            if replay is not None and (
+                prompt_text is None or not asked_for(replay, name, normal_body(prompt_text))
+            ):
+                ctx.warnings.append(key_reused(args.key, replay))
+        if replay is None:
+            target = ctx.resolve_target(name)
+            explicit = explicit_sender(args)
+            build_draft = (
+                _draft_builder(check_body(normal_body(prompt_text)), explicit, args.key, ctx)
+                if prompt_text is not None
+                else None
+            )
+            build_message = (
+                _message_builder(target, build_draft, ctx) if build_draft is not None else None
+            )
+            cause = check_controls(args.cause, "--cause") if args.cause else "launch"
+            woken = wake_locked(name, build_message, cause, ctx, mode=mode)
+    if replay is not None:
+        binding = next((b for b in ctx.bindings if b.agent == name), None)
+        return emit_launch(name, agent.harness, binding, replay, args, ctx)
     if woken.outcome == "start":
         ctx.kick(again=True)
     stored, binding = woken.message, woken.binding
-    if woken.outcome == "send" and draft is not None:
-        stored = send_message(target, draft, "idle", ctx, or_hold=False, confirm=None)
+    if woken.outcome == "send" and build_draft is not None:
+        stored = send_message(target, build_draft(), "idle", ctx, or_hold=False, confirm=None)
     if woken.outcome in ("start", "queue") and not args.no_wait:
         binding = wait_for_start(ctx, name)
         stored = latest(ctx, stored) if stored is not None else None
