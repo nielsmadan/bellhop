@@ -45,6 +45,9 @@ into already-running interactive `agy` sessions, while leaving configured and la
 4. **Startup screens.** `readiness` and `testing/screens` classify `antigravity` sign-in as
    `auth`, folder trust as `dialog` (`trust-folder`), and the idle TUI (`Antigravity CLI`,
    horizontal rule, `>`) as `ready`. No `permission` pattern is added because none was measured.
+   Antigravity can show sign-in while loading a saved login. Before the session is listed,
+   bellhop waits on `auth` during the first 20 seconds from launch. A later check that still
+   sees `auth` fails the start with the login message. Folder trust fails immediately.
 5. **Receipts for `antigravity` agents.** Messages addressed to an `antigravity` agent
    (including the first message of a start) reach `confirmed` via `antigravity_receipts` when the
    process generation and root transcript match. On a retry after `busy`, an agent-targeted
