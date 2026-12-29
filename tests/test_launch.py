@@ -974,25 +974,38 @@ def test_an_antigravity_start_waits_for_a_readable_prompt_transcript_when_two_sh
     assert (picked_prompted.state, picked_prompted.binding.session_id) == ("ready", sid_prompted)
 
 
-@pytest.mark.parametrize(
-    ("pane", "expected"),
-    [
-        (
-            "Do you trust the contents of this project?\n> Yes, I trust this folder\n",
-            "stopped at the trust-folder screen",
-        ),
-        (
-            "Welcome to the Antigravity CLI. You are currently not signed in.\nSelect login method:\n",
-            "stopped at a login screen (You are currently not signed in)",
-        ),
-    ],
-)
-def test_antigravity_trust_and_sign_in_screens_fail_the_start_with_their_name(
-    pane: str, expected: str
-) -> None:
+ANTIGRAVITY_SIGN_IN = "You are currently not signed in.\nSelect login method:\n"
+
+
+def test_antigravity_folder_trust_fails_immediately() -> None:
+    pane = "Do you trust the contents of this project?\n> Yes, I trust this folder\n"
     progress = check_start(
         starting(harness="antigravity", session_id=None), look(pane, sessions=[]), NOW
     )
 
     assert progress.state == "failed"
-    assert expected in progress.detail
+    assert "stopped at the trust-folder screen" in progress.detail
+
+
+def test_antigravity_can_finish_signing_in_during_startup() -> None:
+    binding = starting(harness="antigravity", session_id=None)
+    initial = check_start(binding, look(ANTIGRAVITY_SIGN_IN, sessions=[]), NOW)
+    assert initial.state == "waiting"
+    session = make_session(SID, harness="antigravity", pid=5151)
+    ready = check_start(
+        initial.binding, look("", thread=SID, sessions=[session]), NOW + timedelta(seconds=1)
+    )
+    assert (ready.state, ready.binding.state, ready.binding.session_id) == ("ready", "live", SID)
+
+
+def test_antigravity_sign_in_grace_runs_from_the_original_start() -> None:
+    binding = starting(harness="antigravity", session_id=None)
+    screen = look(ANTIGRAVITY_SIGN_IN, sessions=[])
+    waiting = check_start(binding, screen, NOW + timedelta(seconds=19))
+    assert waiting.state == "waiting"
+    failed = check_start(waiting.binding, screen, NOW + timedelta(seconds=20))
+    assert failed.state == "failed"
+    assert failed.detail == (
+        f"{START_FAILED}: stopped at a login screen (You are currently not signed in); "
+        f"attach with: {HINT}"
+    )

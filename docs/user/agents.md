@@ -210,7 +210,10 @@ A start fails when:
 
 - the pane shows a login screen, or a first-start screen bellhop never answers: Claude's folder
   trust, theme or development-channels screen; Codex's hook review, directory trust, model
-  notice or resume-directory choice; Antigravity's folder trust or sign-in screen. The binding's `detail` says which and how to attach, for
+  notice or resume-directory choice; Antigravity's folder trust screen. Antigravity can briefly
+  show sign-in while loading a saved login, so bellhop ignores that screen for the first 20 seconds
+  after launch. If it still appears before the session is listed, the start fails.
+  The binding's `detail` says which and how to attach, for
   example `start failed: stopped at the trust-folder screen; attach with: tmux -S
   /private/tmp/tmux-501/agents attach -t =builder`;
 - it is not ready after 90 s (a permission prompt left open counts as not ready; an Antigravity

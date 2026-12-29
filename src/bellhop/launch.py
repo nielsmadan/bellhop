@@ -45,6 +45,7 @@ from bellhop.tmux import (
 from bellhop.transcripts.antigravity import has_prompt_prefix
 
 STARTUP = timedelta(seconds=90)
+ANTIGRAVITY_SIGN_IN_GRACE = timedelta(seconds=20)
 STALE_START = STARTUP + timedelta(seconds=30)
 START_TOLERANCE = timedelta(seconds=1)
 START_FAILED = "start failed"
@@ -391,6 +392,12 @@ def check_start(binding: Binding, look: Look, now: datetime) -> Progress:
     screen = classify(harness, look.pane)
     stuck = screen_failure(screen, look.hint) if listed is None else None
     if stuck is not None:
+        if (
+            harness == "antigravity"
+            and screen.state == "auth"
+            and now - binding.updated_at < ANTIGRAVITY_SIGN_IN_GRACE
+        ):
+            return Progress("waiting", "the sign-in screen is showing", known)
         return failure(binding, stuck, now)
     return stalled(known, waiting_reason(harness, session_id, listed, screen), look.hint, now)
 
