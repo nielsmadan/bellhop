@@ -93,7 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
     bind.add_argument("agent", help="lowercase letters, digits, '_' and '-'")
     launch = _command(commands, "launch", "start a configured agent unless it is running")
     launch.add_argument("agent", help="a configured agent name")
-    launch.add_argument("--prompt", metavar="TEXT", help="the first message for the agent")
+    prompts = launch.add_mutually_exclusive_group()
+    prompts.add_argument(
+        "--prompt",
+        metavar="TEXT",
+        help="the first message for the agent; sent or queued if already starting or live",
+    )
+    prompts.add_argument(
+        "--start-prompt",
+        metavar="TEXT",
+        help="the first message only when starting the agent; skipped when already starting or live",
+    )
     launch.add_argument("--cause", metavar="TEXT", help="why it was started; kept on the binding")
     launch.add_argument("--from", dest="sender", metavar="NAME", help="the prompt's sender")
     launch.add_argument("--key", type=_key, help="idempotency key for the prompt")

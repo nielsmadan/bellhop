@@ -169,7 +169,7 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 - **A Codex thread whose TUI has quit stays loaded in the app server.** A message to it starts a
   turn that nobody is watching.
 - **hooklinesinker lists a Codex thread only after its first turn**, so a Codex agent can be
-  launched only with a first message (`launch --prompt`).
+  launched only with a first message (`launch --prompt` or `launch --start-prompt`).
 - **Each launched Codex agent keeps a small `bellhop _codex_session` process** (about 27 MB)
   that stops its app server when the TUI exits.
 

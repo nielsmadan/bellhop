@@ -75,7 +75,8 @@ wrapper (for example through `sops exec-env`), never from `env`: the `NAME=value
 arguments of `/usr/bin/env`, and tmux keeps them as the pane's start command for as long as the
 pane exists.
 
-The first message (the `--prompt` of `launch`, or the message `send --wake` was given) is passed
+The first message (the `--prompt` or `--start-prompt` of `launch`, or the message `send --wake`
+was given) is passed
 as the harness's prompt argument: its envelope, `[bellhop <id> from <sender>] <text>`, and the
 `run bellhop inbox` line when hold messages are waiting. Like any argument it is visible in the
 process list for the life of the agent, so it is not the place for secrets.
@@ -96,30 +97,41 @@ reach its socket matters more there. Delivery into such a session has not been s
 | Claude | `--session-id <uuid> --mcp-config <bellhop-mcp.json> -- <prompt>` (no `--` and prompt without one) | keeps its own flags before `"$@"`, since `--` ends Claude's options; `bellhop` must be on `PATH`, because the MCP config starts `bellhop _relay` |
 | Codex | bellhop runs `python -I -m bellhop _codex_session`, which starts `server_command --listen unix://<socket>` and then `command --remote unix://<socket> <prompt>`, both with the agent's environment | `server_command` must start `codex app-server` with the arguments it is given; `CODEX_HOME` belongs in `env`, since both processes need it |
 | Pi | `--session-id <uuid> <prompt>` | hooklinesinker 1.5.3 or newer lists Pi automatically once its Pi hooks are installed (versions before 1.5.3 need `exec` of an executable named `pi`); bellhop's Pi extension is installed in the agent's `PI_CODING_AGENT_DIR` |
-| Antigravity | `--prompt-interactive <prompt>` | needs a first message (`launch --prompt`): hooklinesinker lists an `agy` session only after its first text |
+| Antigravity | `--prompt-interactive <prompt>` | needs a first message (`launch --prompt` or `launch --start-prompt`): hooklinesinker lists an `agy` session only after its first text |
 
 `_codex_session` stops the app server when the Codex TUI exits (or when its tmux pane is closed)
 and removes the socket; the app server's output goes to `$XDG_STATE_HOME/bellhop/codex-<agent>.log`,
-started afresh with each launch. A Codex agent needs a first message (`launch --prompt`): hooklinesinker
+started afresh with each launch. A Codex agent needs a first message (`launch --prompt` or
+`launch --start-prompt`): hooklinesinker
 lists a Codex thread only after its first turn, and bellhop identifies the new thread on its app
 server by that message.
 
 ## Launching and waking
 
-`bellhop launch <agent> [--prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait]`
-and `bellhop send <agent> TEXT --wake`, under one lock per agent:
+`bellhop launch <agent> [--prompt TEXT | --start-prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait]`
+and `bellhop send <agent> TEXT --wake`, under one lock per agent (`--prompt` and `--start-prompt`
+are mutually exclusive):
 
 - The agent's binding is `live`: nothing is started. `launch --prompt` sends the prompt as an
-  `idle` message; `send --wake` is a plain send.
-- The binding is `starting`: the message is stored `pending` behind the start and delivered, in
-  order, once the agent is live. Concurrent requests share one start: each checks the binding
-  and live sessions after taking the lock. `launch` starts the agent again when a binding has
-  been `starting` for more than two minutes; the old start's first message then ends like
-  an abandoned one (below) and the new start has its own.
+  `idle` message; `launch --start-prompt` skips the prompt without storing, holding or sending
+  anything (`message: null` in `--json`); `send --wake` is a plain send. The same holds for a
+  Codex agent whose app server is still running while hooklinesinker does not list its thread.
+- The binding is `starting`: with `launch --prompt` or `send --wake`, the message is stored
+  `pending` behind the start and delivered, in order, once the agent is live. With
+  `launch --start-prompt`, no message is stored, held or queued (`message: null` in `--json`), and
+  `launch` still waits for the in-flight start to finish unless `--no-wait` is given. Concurrent
+  requests share one start: each checks the binding and live sessions after taking the lock, so a
+  concurrent `launch --start-prompt` that loses the race skips its prompt. `launch` starts the
+  agent again when a binding has been `starting` for more than two minutes; the old start's first
+  message then ends like an abandoned one (below) and the new start uses the new prompt.
 - No binding, a binding whose process is gone, or a failed start that `launch` retries: bellhop
   writes a `starting` binding (with `cause`: `--cause`, `launch`, or `send --wake from <sender>`)
-  and the first message (route `launch`, state `pending`) in one step, then opens the tmux
-  session.
+  and the first message (route `launch`, state `pending`, from `--prompt`, `--start-prompt` or
+  `send --wake`) in one step, then opens the tmux session.
+- `--key` on `launch`: if the key is already stored, bellhop returns the stored message and current
+  binding without starting or sending (warning if the target or prompt text differs). When
+  `--start-prompt` is skipped because the agent is already `starting`, `live`, or a Codex agent
+  whose app server is still running, no message is stored and the key is not recorded.
 - A failed start: `send --wake` answers `launch_failed` at once with the failure's detail and
   stores its message `failed`; `launch` clears it and starts again.
 - A `--wake` that cannot start the agent stores the message `pending` with a warning naming the

@@ -6,16 +6,18 @@ import sqlite3
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
 from bellhop.cli import main
 from bellhop.cli.context import Context
 from bellhop.cli.launching import wait_for_start
+from bellhop.cli.presentation import print_json as real_print_json
 from bellhop.drain import Deps, State, tick
 from bellhop.identity import Proc
 from bellhop.launch import (
@@ -39,6 +41,7 @@ from bellhop.store import (
 from bellhop.tmux import Place, Tmux, TmuxTimeout
 from conftest import (
     ALPHA,
+    BETA,
     CLAUDE_TRUST,
     NOW,
     STARTED,
@@ -1006,3 +1009,859 @@ def test_launch_prompt_to_live_antigravity_agent_keeps_pending_when_sandbox_refu
     )
     assert len(payload["warnings"]) == 1
     assert "sandbox refused the route" in payload["warnings"][0]
+
+
+def bind_live_enki(agents: Bell, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    assert agents.run("bind", "enki")[0] == 0
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+
+
+def fail_enki_start(agents: Bell, fake_tmux: FakeTmux) -> None:
+    with closing(database(agents)) as conn:
+        fake_tmux.show(CLAUDE_TRUST)
+        check = start_checker(
+            conn, lambda s, b: FakeRoute(), lambda socket: Tmux(socket, fake_tmux.executable)
+        )
+        deps = Deps(
+            conn,
+            list,
+            lambda s, b: None,
+            lambda s, b: None,
+            dict,
+            lambda: NOW,
+            lambda s: None,
+            check,
+        )
+        tick(deps, State())
+
+
+def bound_wait(monkeypatch: pytest.MonkeyPatch, on_enter: threading.Event | None = None) -> None:
+    monkeypatch.setattr("bellhop.cli.launching.LAUNCH_POLL_SECONDS", 0.02)
+
+    def bounded(ctx: Context, agent: str) -> Binding | None:
+        if on_enter is not None:
+            on_enter.set()
+        return wait_for_start(ctx, agent, seconds=5.0)
+
+    monkeypatch.setattr("bellhop.cli.launching.wait_for_start", bounded)
+
+
+def run_with_helper(
+    helper_fn: Callable[[], None], action: Callable[[], tuple[int, dict[str, Any]]]
+) -> tuple[int, dict[str, Any]]:
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            helper_fn()
+        except BaseException as error:  # noqa: BLE001
+            errors.append(error)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    try:
+        result = action()
+    finally:
+        thread.join(10)
+    assert not thread.is_alive()
+    assert errors == []
+    return result
+
+
+def wait_for_enki_tmux_target(agents: Bell) -> None:
+    database_path = agents.tmp / "state-home" / "bellhop" / "bellhop.sqlite"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if database_path.exists():
+            with closing(connect(database_path)) as conn:
+                binding = get_binding(conn, "enki")
+                if binding is not None and binding.tmux_target is not None:
+                    return
+        time.sleep(0.01)
+    raise AssertionError("enki starting binding never recorded tmux_target")
+
+
+def run_concurrent_launches(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch, argvs: Sequence[list[str]]
+) -> tuple[list[int], list[dict[str, Any]]]:
+    monkeypatch.setattr(sys, "stdin", None)
+    out_lock = threading.Lock()
+    codes: list[int] = []
+    errors: list[BaseException] = []
+
+    def locked_print_json(payload: Mapping[str, object]) -> None:
+        with out_lock:
+            real_print_json(payload)
+
+    monkeypatch.setattr("bellhop.cli.launching.print_json", locked_print_json)
+
+    def worker(argv: list[str]) -> None:
+        try:
+            code = main(argv)
+            with out_lock:
+                codes.append(code)
+        except BaseException as error:  # noqa: BLE001
+            with out_lock:
+                errors.append(error)
+
+    threads = [threading.Thread(target=worker, args=(argv,)) for argv in argvs]
+    with agent_lock(os.environ, "enki"):
+        for thread in threads:
+            thread.start()
+        time.sleep(0.3)
+        waiting = [thread.is_alive() for thread in threads]
+    for thread in threads:
+        thread.join(30)
+    captured = agents.capsys.readouterr()
+    assert waiting == [True] * len(argvs)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert captured.err == ""
+    return codes, [json.loads(line) for line in captured.out.splitlines()]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--prompt", "a", "--start-prompt", "b"),
+        ("--start-prompt", "b", "--prompt", "a"),
+        ("--prompt", "", "--start-prompt", "b"),
+    ],
+)
+def test_launch_refuses_combining_prompt_and_start_prompt(
+    agents: Bell, fake_tmux: FakeTmux, flags: tuple[str, ...]
+) -> None:
+    code, payload = agents.run("launch", "enki", *flags)
+
+    assert (code, payload["error"]["code"]) == (2, "usage")
+    assert "not allowed with argument" in payload["error"]["message"]
+    assert fake_tmux.calls() == []
+    assert agents.stored() == []
+
+
+def test_start_prompt_starts_fresh_agent_with_from_and_cause(
+    agents: Bell, fake_tmux: FakeTmux
+) -> None:
+    code, payload = agents.run(
+        "launch",
+        "enki",
+        "--start-prompt",
+        "boot up",
+        "--from",
+        "ops",
+        "--cause",
+        "fresh start",
+        "--no-wait",
+    )
+
+    message = payload_message(payload)
+    binding = stored_binding(agents)
+    assert binding is not None
+    argv = fake_tmux.argv("enki")
+    assert (
+        code,
+        payload["agent"]["binding"]["state"],
+        payload["agent"]["binding"]["cause"],
+        message["route"],
+        message["state"],
+        message["sender"],
+    ) == (0, "starting", "fresh start", "launch", "pending", "ops")
+    assert argv[argv.index("/opt/fleet/claude") :] == [
+        "/opt/fleet/claude",
+        "--session-id",
+        binding.session_id,
+        "--mcp-config",
+        str(claude_mcp_config()),
+        "--",
+        f"[bellhop {message['id']} from ops] boot up",
+    ]
+
+
+def test_start_prompt_waits_for_fresh_start_to_become_live(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bound_wait(monkeypatch)
+
+    def drainer() -> None:
+        wait_for_enki_tmux_target(agents)
+        finish_enki_start(agents)
+
+    code, payload = run_with_helper(
+        drainer, lambda: agents.run("launch", "enki", "--start-prompt", "boot")
+    )
+
+    message = payload_message(payload)
+    assert (
+        code,
+        payload["agent"]["binding"]["state"],
+        message["state"],
+        message["route"],
+        message["detail"],
+    ) == (0, "live", "sent", "launch", "started with this prompt")
+
+
+def test_start_prompt_satisfies_codex_and_antigravity_first_prompt_requirement(
+    agents: Bell, fake_tmux: FakeTmux
+) -> None:
+    (agents.tmp / "config-home" / "bellhop" / "config.toml").write_text(
+        'tmux_socket = "bellhop-test"\n'
+        '[agents.nanna]\nharness = "codex"\ncommand = ["/bin/codex"]\n'
+        '[agents.ki]\nharness = "antigravity"\ncommand = ["/bin/agy"]\n'
+    )
+
+    codex_code, codex_payload = agents.run(
+        "launch", "nanna", "--start-prompt", "codex boot", "--from", "ops", "--no-wait"
+    )
+    ag_code, ag_payload = agents.run(
+        "launch", "ki", "--start-prompt", "ag boot", "--from", "ops", "--no-wait"
+    )
+
+    codex_msg = payload_message(codex_payload)
+    ag_msg = payload_message(ag_payload)
+    assert (codex_code, codex_msg["route"], ag_code, ag_msg["route"]) == (0, "launch", 0, "launch")
+    assert fake_tmux.argv("nanna")[-1] == f"[bellhop {codex_msg['id']} from ops] codex boot"
+    assert fake_tmux.argv("ki")[-2:] == [
+        "--prompt-interactive",
+        f"[bellhop {ag_msg['id']} from ops] ag boot",
+    ]
+
+
+def test_start_prompt_starts_over_dead_binding(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+    monkeypatch.setattr("bellhop.cli.context.process_table", dict)
+
+    code, payload = agents.run(
+        "launch", "enki", "--start-prompt", "after exit", "--from", "ops", "--no-wait"
+    )
+
+    message = payload_message(payload)
+    assert (code, payload["agent"]["binding"]["state"], message["route"]) == (
+        0,
+        "starting",
+        "launch",
+    )
+    assert fake_tmux.argv("enki")[-1] == f"[bellhop {message['id']} from ops] after exit"
+
+
+def test_start_prompt_starts_over_stale_start(agents: Bell) -> None:
+    old = stale_start(agents, "enki", "claude", opened=True)
+
+    code, payload = agents.run("launch", "enki", "--start-prompt", "after stale", "--no-wait")
+
+    with closing(database(agents)) as conn:
+        [before] = get_messages(conn, [old])
+        current = launch_message(conn, "enki")
+    assert (code, payload["agent"]["binding"]["state"], payload_message(payload)["route"]) == (
+        0,
+        "starting",
+        "launch",
+    )
+    assert (before.state, before.detail) == ("sent", f"outcome unknown; {ABANDONED_DETAIL}")
+    assert current is not None and current.id == payload_message(payload)["id"]
+
+
+def test_start_prompt_retries_a_failed_start(agents: Bell, fake_tmux: FakeTmux) -> None:
+    assert agents.run("launch", "enki", "--start-prompt", "try 1", "--no-wait")[0] == 0
+    fail_enki_start(agents, fake_tmux)
+
+    code, payload = agents.run(
+        "launch", "enki", "--start-prompt", "try 2", "--from", "ops", "--no-wait"
+    )
+
+    message = payload_message(payload)
+    assert (code, payload["agent"]["binding"]["state"], message["route"]) == (
+        0,
+        "starting",
+        "launch",
+    )
+    assert fake_tmux.sessions() == ["enki", "enki-2"]
+    assert fake_tmux.argv("enki-2")[-1] == f"[bellhop {message['id']} from ops] try 2"
+
+
+def test_start_prompt_skips_delivery_when_agent_is_live(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+    agents.route(ALPHA, reachable=False, reason="route down")
+
+    code, payload = agents.run(
+        "launch", "enki", "--start-prompt", "never send", "--from", "ops", "--cause", "ignored"
+    )
+
+    assert (
+        code,
+        payload["warnings"],
+        payload["agent"]["binding"]["state"],
+        payload["agent"]["binding"]["cause"],
+        payload["agent"]["waiting"],
+        payload["message"],
+    ) == (0, [], "live", "bind", 0, None)
+    assert agents.stored() == []
+    assert agents.pushes() == []
+    assert fake_tmux.calls() == []
+
+
+def test_start_prompt_text_output_on_live_agent_prints_only_binding(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+
+    code = main(["launch", "enki", "--start-prompt", "never send"])
+    captured = capsys.readouterr()
+
+    assert (code, captured.err, captured.out.splitlines()) == (
+        0,
+        "",
+        [f"enki live {ALPHA} (tmux -S /sockets/tmux-501/default main:%3)"],
+    )
+    assert agents.stored() == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ("--start-prompt", ""),
+        ("--start-prompt", "bad\x1b[2J"),
+        ("--start-prompt", "ok", "--from", "bad\x1b[2J"),
+        ("--start-prompt", "ok", "--cause", "bad\x1b[2J"),
+    ],
+)
+def test_start_prompt_validates_inputs_when_live_or_starting(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch, extra: tuple[str, ...]
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+    assert agents.run("launch", "ninurta", "--no-wait")[0] == 0
+
+    live_code, live_payload = agents.run("launch", "enki", *extra)
+    starting_code, starting_payload = agents.run("launch", "ninurta", *extra, "--no-wait")
+
+    assert (live_code, live_payload["error"]["code"]) == (2, "usage")
+    assert (starting_code, starting_payload["error"]["code"]) == (2, "usage")
+    assert agents.stored() == []
+    assert agents.pushes() == []
+
+
+@pytest.mark.parametrize(
+    ("second", "expects_warning"),
+    [
+        (("--no-wait", "--prompt", "", "--key", "k1"), True),
+        (("--no-wait", "--key", "k1"), True),
+        (("--no-wait", "--start-prompt", "", "--key", "k1"), True),
+        (
+            (
+                "--no-wait",
+                "--prompt",
+                "hi",
+                "--from",
+                "bad\x1b[2J",
+                "--cause",
+                "bad\x1b[2J",
+                "--key",
+                "k1",
+            ),
+            False,
+        ),
+    ],
+)
+def test_launch_key_replay_keeps_legacy_key_first_semantics(
+    agents: Bell, fake_tmux: FakeTmux, second: tuple[str, ...], expects_warning: bool
+) -> None:
+    first_code, first = agents.run("launch", "enki", "--no-wait", "--prompt", "hi", "--key", "k1")
+
+    replay_code, replay = agents.run("launch", "enki", *second)
+
+    first_id = payload_message(first)["id"]
+    expected = (
+        [f"key 'k1' is already stored for {first_id} with another target or text"]
+        if expects_warning
+        else []
+    )
+    assert (first_code, replay_code, payload_message(replay)["id"], replay["warnings"]) == (
+        0,
+        0,
+        first_id,
+        expected,
+    )
+    assert fake_tmux.commands().count("new-session") == 1
+    assert len(agents.stored()) == 1
+
+
+def test_live_launch_key_replay_keeps_legacy_key_first_semantics_without_new_send(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+    first_code, first = agents.run("launch", "enki", "--prompt", "hi", "--key", "k-live")
+    pushes_before = len(agents.pushes())
+
+    empty_code, empty_replay = agents.run("launch", "enki", "--prompt", "", "--key", "k-live")
+    bare_code, bare_replay = agents.run("launch", "enki", "--key", "k-live")
+
+    first_id = payload_message(first)["id"]
+    warning = f"key 'k-live' is already stored for {first_id} with another target or text"
+    assert (first_code, empty_code, bare_code) == (0, 0, 0)
+    assert (payload_message(empty_replay)["id"], empty_replay["warnings"]) == (first_id, [warning])
+    assert (payload_message(bare_replay)["id"], bare_replay["warnings"]) == (first_id, [warning])
+    assert len(agents.pushes()) == pushes_before
+    assert len(agents.stored()) == 1
+
+
+def test_start_prompt_skips_when_codex_app_server_is_still_running(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CODEX_THREAD_ID", BETA)
+    assert agents.run("bind", "nanna")[0] == 0
+    monkeypatch.delenv("CODEX_THREAD_ID")
+    agents.sessions()
+
+    code, payload = agents.run("launch", "nanna", "--start-prompt", "never send")
+
+    assert (code, payload["agent"]["binding"]["state"], payload["message"]) == (0, "failed", None)
+    assert payload["warnings"] == [
+        (
+            "'nanna' has a running codex app server whose thread hooklinesinker no "
+            "longer lists; messages wait until it is listed again"
+        )
+    ]
+    assert agents.stored() == []
+    assert agents.pushes() == []
+    assert fake_tmux.calls() == []
+
+
+def test_start_prompt_on_already_starting_agent_stores_nothing_with_no_wait(
+    agents: Bell, fake_tmux: FakeTmux
+) -> None:
+    first_code, first = agents.run("launch", "enki", "--start-prompt", "first", "--no-wait")
+    second_code, second = agents.run(
+        "launch", "enki", "--start-prompt", "second", "--from", "ops", "--no-wait"
+    )
+
+    first_id = str(payload_message(first)["id"])
+    assert (
+        first_code,
+        second_code,
+        second["agent"]["binding"]["state"],
+        second["agent"]["waiting"],
+        second["message"],
+        second["warnings"],
+    ) == (0, 0, "starting", 1, None, [])
+    assert fake_tmux.commands().count("new-session") == 1
+    assert [m["id"] for m in agents.stored()] == [first_id]
+
+    route = FakeRoute()
+    session = make_session(SID)
+
+    def ready(binding: Binding, sessions: object, now: object) -> Progress:
+        return Progress(
+            "ready",
+            "",
+            replace(binding, state="live", session_id=SID, pid=4242, process_started_at=STARTED),
+        )
+
+    with closing(database(agents)) as conn:
+        deps = Deps(
+            conn,
+            lambda: [session],
+            lambda s, b: route,
+            lambda s, b: None,
+            lambda: {4242: Proc(4242, 1, STARTED)},
+            lambda: NOW,
+            lambda s: None,
+            ready,
+        )
+        state = State()
+        tick(deps, state)
+        tick(
+            replace(
+                deps,
+                now=lambda: NOW + timedelta(seconds=5),
+                sessions=lambda: [replace(session, observed_at=NOW + timedelta(seconds=5))],
+            ),
+            state,
+        )
+        live_binding = get_binding(conn, "enki")
+        [after_first] = get_messages(conn, [first_id])
+
+    assert live_binding is not None and live_binding.state == "live"
+    assert after_first.state == "sent"
+    assert route.pushes == []
+
+
+@pytest.mark.parametrize("succeeds", [True, False], ids=["becomes live", "start fails"])
+def test_start_prompt_on_starting_agent_waits_for_in_flight_start_without_storing(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch, succeeds: bool
+) -> None:
+    entered_wait = threading.Event()
+    bound_wait(monkeypatch, on_enter=entered_wait)
+    first_code, first = agents.run("launch", "enki", "--start-prompt", "first", "--no-wait")
+    assert first_code == 0
+
+    def finish_in_flight() -> None:
+        assert entered_wait.wait(timeout=5.0)
+        if succeeds:
+            finish_enki_start(agents)
+        else:
+            fail_enki_start(agents, fake_tmux)
+
+    code, payload = run_with_helper(
+        finish_in_flight, lambda: agents.run("launch", "enki", "--start-prompt", "second")
+    )
+
+    assert fake_tmux.commands().count("new-session") == 1
+    assert [m["id"] for m in agents.stored()] == [payload_message(first)["id"]]
+    if succeeds:
+        assert (code, payload["agent"]["binding"]["state"], payload["message"]) == (0, "live", None)
+    else:
+        assert (code, payload["error"]["code"]) == (1, "launch_failed")
+        assert "message" not in payload
+
+
+def test_concurrent_start_prompt_launches_start_once_and_drop_losers(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codes, payloads = run_concurrent_launches(
+        agents,
+        monkeypatch,
+        [
+            ["launch", "enki", "--start-prompt", f"boot-{n}", "--no-wait", "--json"]
+            for n in range(4)
+        ],
+    )
+
+    assert codes == [0, 0, 0, 0]
+    assert len(payloads) == 4
+    assert fake_tmux.sessions() == ["enki"]
+    assert fake_tmux.commands().count("new-session") == 1
+    assert len(agents.stored()) == 1
+    with_message = [p for p in payloads if p["message"] is not None]
+    without_message = [p for p in payloads if p["message"] is None]
+    assert (len(with_message), len(without_message)) == (1, 3)
+    winner = payload_message(with_message[0])
+    assert (winner["route"], winner["id"]) == ("launch", agents.stored()[0]["id"])
+    assert all(
+        p["warnings"] == [] and p["agent"]["binding"]["state"] == "starting"
+        for p in without_message
+    )
+
+
+def test_start_prompt_skips_when_first_launch_finishes_while_waiting_for_lock(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents.sessions()
+    table: dict[int, Proc] = {}
+    monkeypatch.setattr("bellhop.cli.context.process_table", lambda: dict(table))
+    flock = fcntl.flock
+
+    def finish_first_launch(fd: int, operation: int) -> None:
+        monkeypatch.setattr(fcntl, "flock", flock)
+        code, _ = agents.run("launch", "enki", "--no-wait")
+        assert code == 0
+        session = finish_enki_start(agents)
+        agents.sessions(agents.record("claude", session, "enki"))
+        table[4242] = Proc(4242, 1, STARTED)
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", finish_first_launch)
+
+    code, payload = agents.run(
+        "launch", "enki", "--start-prompt", "never send", "--no-wait", "--from", "ops"
+    )
+
+    assert (code, payload["agent"]["binding"]["state"], payload["message"]) == (0, "live", None)
+    assert fake_tmux.sessions() == ["enki"]
+    assert agents.stored() == []
+    assert agents.pushes() == []
+
+
+def test_start_prompt_skips_when_binding_goes_live_during_snapshot(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agents.sessions()
+    assert agents.run("launch", "enki", "--no-wait")[0] == 0
+
+    def snapshot_before_agent_went_live() -> dict[int, Proc]:
+        finish_enki_start(agents)
+        return {}
+
+    monkeypatch.setattr("bellhop.cli.context.process_table", snapshot_before_agent_went_live)
+
+    code, payload = agents.run("launch", "enki", "--start-prompt", "never send", "--no-wait")
+
+    binding = stored_binding(agents)
+    assert binding is not None and binding.state == "live"
+    assert (code, payload["agent"]["binding"]["state"], payload["message"]) == (0, "live", None)
+    assert fake_tmux.sessions() == ["enki"]
+    assert agents.stored() == []
+    assert agents.pushes() == []
+
+
+def test_mixed_start_prompt_and_prompt_preserves_prompt_queueing(
+    agents: Bell, fake_tmux: FakeTmux
+) -> None:
+    first_code, first = agents.run("launch", "enki", "--start-prompt", "boot", "--no-wait")
+    second_code, second = agents.run("launch", "enki", "--prompt", "follow-up", "--no-wait")
+
+    assert (first_code, second_code) == (0, 0)
+    assert payload_message(first)["route"] == "launch"
+    assert (payload_message(second)["state"], payload_message(second)["route"]) == (
+        "pending",
+        "none",
+    )
+    assert [m["body"] for m in agents.stored()] == ["boot", "follow-up"]
+    assert fake_tmux.commands().count("new-session") == 1
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected_exit", "expected_code"),
+    [
+        ("no_command", 2, "invalid_config"),
+        ("bad_cwd", 2, "invalid_config"),
+        ("no_tmux", 2, "invalid_config"),
+        ("no_names", 1, "launch_failed"),
+        ("unsafe_runtime", 1, "runtime_dir_unsafe"),
+    ],
+)
+def test_start_prompt_pre_tmux_failures_store_nothing_and_do_not_consume_key(
+    agents: Bell,
+    fake_tmux: FakeTmux,
+    monkeypatch: pytest.MonkeyPatch,
+    cause: str,
+    expected_exit: int,
+    expected_code: str,
+) -> None:
+    agent = "enki"
+    if cause == "no_command":
+        agent = "utu"
+    elif cause == "bad_cwd":
+        (agents.tmp / "config-home" / "bellhop" / "config.toml").write_text(
+            '[agents.enki]\nharness = "claude"\ncwd = "/no/such/dir"\ncommand = ["/bin/claude"]\n'
+        )
+    elif cause == "no_tmux":
+        monkeypatch.setattr("bellhop.launch.tmux_executable", lambda env: None)
+    elif cause == "no_names":
+        for name in ["enki", *(f"enki-{n}" for n in range(2, 10))]:
+            fake_tmux.occupy(name)
+    elif cause == "unsafe_runtime":
+        agent = "nanna"
+        unsafe = agents.tmp / "runtime-file"
+        unsafe.write_text("")
+        monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(unsafe))
+
+    code, payload = agents.run(
+        "launch", agent, "--start-prompt", "boot", "--key", f"k-{cause}", "--no-wait"
+    )
+
+    assert (code, payload["error"]["code"]) == (expected_exit, expected_code)
+    assert "message" not in payload
+    assert agents.stored() == []
+    with closing(database(agents)) as conn:
+        assert get_binding(conn, agent) is None
+
+
+def test_start_prompt_tmux_refusal_returns_launch_failed_with_failed_message(
+    agents: Bell, fake_tmux: FakeTmux
+) -> None:
+    fake_tmux.refuse()
+
+    code, payload = agents.run("launch", "enki", "--start-prompt", "boot", "--no-wait")
+
+    message = payload_message(payload)
+    assert (code, payload["error"]["code"], message["state"], message["route"]) == (
+        1,
+        "launch_failed",
+        "failed",
+        "launch",
+    )
+
+
+def test_start_prompt_key_replays_when_started_and_warns_on_text_or_target_mismatch(
+    agents: Bell, fake_tmux: FakeTmux
+) -> None:
+    first_code, first = agents.run(
+        "launch", "enki", "--start-prompt", "boot", "--from", "ops", "--key", "k-start", "--no-wait"
+    )
+    same_code, same = agents.run(
+        "launch", "enki", "--start-prompt", "boot", "--from", "ops", "--key", "k-start", "--no-wait"
+    )
+    diff_text_code, diff_text = agents.run(
+        "launch", "enki", "--start-prompt", "other", "--key", "k-start", "--no-wait"
+    )
+    diff_target_code, diff_target = agents.run(
+        "launch", "ninurta", "--start-prompt", "boot", "--key", "k-start", "--no-wait"
+    )
+
+    first_id = payload_message(first)["id"]
+    warning = f"key 'k-start' is already stored for {first_id} with another target or text"
+    assert (first_code, same_code, diff_text_code, diff_target_code) == (0, 0, 0, 0)
+    assert (payload_message(same)["id"], same["warnings"]) == (first_id, [])
+    assert (payload_message(diff_text)["id"], diff_text["warnings"]) == (first_id, [warning])
+    assert (payload_message(diff_target)["id"], diff_target["warnings"]) == (first_id, [warning])
+    assert fake_tmux.sessions() == ["enki"]
+    assert fake_tmux.commands().count("new-session") == 1
+    assert len(agents.stored()) == 1
+
+
+def test_skipped_start_prompt_does_not_store_or_consume_key(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+
+    live_code, live = agents.run(
+        "launch", "enki", "--start-prompt", "boot", "--key", "k-later", "--no-wait"
+    )
+    assert (live_code, live["message"], live["warnings"]) == (0, None, [])
+    assert agents.stored() == []
+
+    monkeypatch.setattr("bellhop.cli.context.process_table", dict)
+    start_code, started = agents.run(
+        "launch", "enki", "--start-prompt", "boot", "--key", "k-later", "--no-wait"
+    )
+    assert (start_code, payload_message(started)["route"], payload_message(started)["key"]) == (
+        0,
+        "launch",
+        "k-later",
+    )
+    assert fake_tmux.commands().count("new-session") == 1
+
+    starting_code, skipped_starting = agents.run(
+        "launch", "enki", "--start-prompt", "other", "--key", "k-unused", "--no-wait"
+    )
+    assert (starting_code, skipped_starting["message"], skipped_starting["warnings"]) == (
+        0,
+        None,
+        [],
+    )
+    assert [m["key"] for m in agents.stored()] == ["k-later"]
+
+
+def test_start_prompt_replays_existing_key_even_when_agent_is_live(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+
+    sent_code, sent = agents.run("send", "enki", "boot", "--key", "k-existing")
+    assert sent_code == 0
+    pushes_before = len(agents.pushes())
+
+    replay_code, replay = agents.run(
+        "launch", "enki", "--start-prompt", "boot", "--key", "k-existing"
+    )
+    mismatch_code, mismatch = agents.run(
+        "launch", "enki", "--start-prompt", "different", "--key", "k-existing"
+    )
+
+    sent_id = payload_message(sent)["id"]
+    assert (replay_code, payload_message(replay)["id"], replay["warnings"]) == (0, sent_id, [])
+    assert (mismatch_code, payload_message(mismatch)["id"]) == (0, sent_id)
+    assert mismatch["warnings"] == [
+        f"key 'k-existing' is already stored for {sent_id} with another target or text"
+    ]
+    assert len(agents.pushes()) == pushes_before
+    assert fake_tmux.calls() == []
+
+
+def test_concurrent_start_prompt_with_same_key_starts_once_and_replays(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codes, payloads = run_concurrent_launches(
+        agents,
+        monkeypatch,
+        [
+            ["launch", "enki", "--start-prompt", "boot", "--key", "k-race", "--no-wait", "--json"]
+            for _ in range(3)
+        ],
+    )
+
+    assert codes == [0, 0, 0]
+    assert fake_tmux.commands().count("new-session") == 1
+    assert len(agents.stored()) == 1
+    stored_id = agents.stored()[0]["id"]
+    assert [payload_message(p)["id"] for p in payloads] == [stored_id, stored_id, stored_id]
+    assert [p["warnings"] for p in payloads] == [[], [], []]
+
+
+def test_start_prompt_on_live_antigravity_agent_does_not_probe_or_store_when_sandbox_refuses(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (agents.tmp / "config-home" / "bellhop" / "config.toml").write_text(
+        '[agents.ki]\nharness = "antigravity"\ncommand = ["/bin/agy"]\n'
+    )
+    ag_sid = "11111111-1111-1111-1111-111111111111"
+    agents.sessions(agents.record("antigravity", ag_sid, "ki", pid=8181))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", ag_sid)
+    assert agents.run("bind", "ki")[0] == 0
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    monkeypatch.delenv("BELLHOP_FAKE_ROUTES", raising=False)
+
+    scandir_calls = 0
+
+    def deny_scandir(path: object) -> object:
+        nonlocal scandir_calls
+        scandir_calls += 1
+        raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr("os.scandir", deny_scandir)
+
+    code, payload = agents.run("launch", "ki", "--start-prompt", "hello")
+
+    assert (
+        code,
+        scandir_calls,
+        payload["agent"]["binding"]["state"],
+        payload["message"],
+        payload["warnings"],
+    ) == (0, 0, "live", None, [])
+    assert agents.stored() == []
+
+
+def test_start_prompt_that_fails_during_wait_returns_launch_failed_with_outcome_unknown(
+    agents: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bound_wait(monkeypatch)
+
+    def drainer() -> None:
+        wait_for_enki_tmux_target(agents)
+        fail_enki_start(agents, fake_tmux)
+
+    code, payload = run_with_helper(
+        drainer, lambda: agents.run("launch", "enki", "--start-prompt", "boot")
+    )
+
+    message = payload_message(payload)
+    assert (code, payload["error"]["code"], message["state"], message["route"]) == (
+        1,
+        "launch_failed",
+        "sent",
+        "launch",
+    )
+    assert str(message["detail"]).startswith(f"outcome unknown; {START_FAILED}:")
+
+
+def test_start_prompt_skips_default_sender_lookup_when_skipped_or_promptless(
+    agents: Bell, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bind_live_enki(agents, monkeypatch)
+    calls = 0
+
+    def fail_default_sender(ctx: Context) -> str:
+        nonlocal calls
+        calls += 1
+        raise AssertionError("default_sender should not be called")
+
+    monkeypatch.setattr("bellhop.cli.launching.default_sender", fail_default_sender)
+
+    live_code, live_payload = agents.run("launch", "enki", "--start-prompt", "boot")
+    bare_code, bare_payload = agents.run("launch", "ninurta", "--no-wait")
+    starting_code, starting_payload = agents.run(
+        "launch", "ninurta", "--start-prompt", "boot", "--no-wait"
+    )
+
+    assert (live_code, live_payload["message"], bare_code, bare_payload["message"]) == (
+        0,
+        None,
+        0,
+        None,
+    )
+    assert (starting_code, starting_payload["message"], calls) == (0, None, 0)
