@@ -44,7 +44,7 @@ target resolution, not the harness's delivery behavior; Claude's messaging frame
 | `--urgency` | What happens |
 |---|---|
 | `idle` (default) | delivered when the receiver's current turn ends; at once when it is idle. Until then it is `pending`, and [`settle`](#settling) can withdraw it |
-| `now` | pushed at once, into a running turn too (Codex steers the turn; Claude, Pi and Antigravity take it at their next step); a route that cannot interrupt delivers it as `idle` and the receipt says `degraded from now` |
+| `now` | pushed at once, into a running turn too (Codex and OpenCode steer the turn; Claude, Pi and Antigravity take it at their next step); a route that cannot interrupt delivers it as `idle` and the receipt says `degraded from now` |
 | `hold` | never pushed; kept until the receiver runs `bellhop inbox` |
 
 Messages of one urgency to one receiver are delivered in the order they were sent. A `now` does
@@ -101,16 +101,16 @@ bellhop inbox --peek   # shows them and leaves them
 | `pending` | stored, not pushed yet |
 | `sending` | a push is in flight |
 | `sent` | the route took it, or the outcome is unknown (`detail` says which); never pushed again. bellhop keeps checking for `confirmed` while the receiver works and for 10 minutes after; `bellhop status` checks again when asked |
-| `confirmed` | it appeared in the receiver's own transcript; for Antigravity, the exact envelope was recorded as explicit user input on the addressed root and matched its pre-push process generation and transcript checkpoint |
+| `confirmed` | it appeared in the receiver's own transcript; for Antigravity, the exact envelope was recorded as explicit user input on the addressed root and matched its pre-push process generation and transcript checkpoint; for OpenCode, the exact envelope appeared as a new committed user message on the addressed root after its pre-push checkpoint and on the same process generation |
 | `read` | a `hold` taken by `bellhop inbox`, or a waiting message marked by `bellhop settle` |
 | `failed` | not delivered; `detail` says why |
 
 A message is pushed at most once: bellhop never repeats a push whose outcome it does not know.
 
-An Antigravity confirmation is for one logical message, not each retry, the foreground conversation, an answer, or turn completion. If the reported process generation, transcript path, or captured prefix cannot be verified, the message stays `sent`. An unavailable checkpoint (including a partial last line or a transcript over 64 MiB), or a suffix larger than 64 MiB, cannot establish confirmation. Bellhop does not resubmit to obtain a receipt.
+An Antigravity or OpenCode confirmation is for one logical message, not each retry, the foreground conversation, an answer, or turn completion. For OpenCode, messages queued in `session_inbox` remain `sent` until they appear as a committed user message in `ctx.session.context({ sessionID })`, and prior identical text never confirms a later delivery. If the reported process generation, transcript path, or pre-push checkpoint cannot be verified, the message stays `sent`. For Antigravity, an unavailable checkpoint (including a partial last line or a transcript over 64 MiB), or a suffix larger than 64 MiB, cannot establish confirmation. Bellhop does not resubmit to obtain a receipt.
 
 When sharing a schema-3 store, older Bellhop writers can deliver but cannot establish a native
-Antigravity receipt. An older writer taking a retry clears any earlier evidence for that message.
+Antigravity or OpenCode receipt. An older writer taking a retry clears any earlier evidence for that message.
 See [sharing or rolling back the store](getting-started.md#4-check).
 
 ## Settling

@@ -21,13 +21,17 @@ from conftest import (
     ALPHA,
     ANTIGRAVITY_PID,
     ANTIGRAVITY_SESSION,
+    OPENCODE_ROOT_A,
+    OPENCODE_ROOT_B,
     STARTED,
     Bell,
     FakeHls,
+    FakeOpenCodePlugin,
     accepting_claude,
     check_golden,
     claude_peer,
     make_message,
+    opencode_plugin_server,
     pong_line,
     pong_server,
 )
@@ -689,3 +693,51 @@ def test_doctor_reports_when_a_drainer_left_because_it_was_refused(
         1,
         (False, f"drainer 4242 left because it was refused: {detail}"),
     )
+
+
+def test_doctor_reports_opencode_plugin_reachability(
+    fake_hls: FakeHls, capsys: pytest.CaptureFixture[str], runtime: Path
+) -> None:
+    pid = os.getpid()
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                "opencode",
+                OPENCODE_ROOT_A,
+                session={"id": OPENCODE_ROOT_A, "cwd": "/work", "transcriptPath": None},
+                process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"},
+            ),
+            FakeHls.record(
+                "opencode",
+                OPENCODE_ROOT_B,
+                session={"id": OPENCODE_ROOT_B, "cwd": "/work", "transcriptPath": None},
+                process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"},
+            ),
+        ]
+    )
+    name = "opencode-plugin sessions"
+
+    def doctor() -> tuple[int, tuple[bool, str]]:
+        code = main(["doctor", "--json"])
+        return code, checks(json.loads(capsys.readouterr().out))[name]
+
+    unpublished = doctor()
+    assert unpublished[0] == 0
+    assert unpublished[1][0] is True
+    assert unpublished[1][1].startswith("opencode sessions: 2, reachable: 0; 2 have no plugin")
+
+    fake = FakeOpenCodePlugin()
+    fake.add_root(OPENCODE_ROOT_A)
+    fake.add_root(OPENCODE_ROOT_B)
+    with opencode_plugin_server(runtime, fake):
+        healthy = doctor()
+    assert healthy == (0, (True, "opencode sessions: 2, reachable: 2"))
+
+    broken = FakeOpenCodePlugin()
+    broken.add_root(OPENCODE_ROOT_A)
+    broken.add_root(OPENCODE_ROOT_B, parent_id=OPENCODE_ROOT_A)
+    with opencode_plugin_server(runtime, broken):
+        failed = doctor()
+    assert failed[0] == 1
+    assert failed[1][0] is False
+    assert f"{OPENCODE_ROOT_B}: opencode session is a child of {OPENCODE_ROOT_A}" in failed[1][1]

@@ -11,7 +11,7 @@ from bellhop.models import HARNESSES, URGENCIES
 MISSING_COMMAND = "missing command; see 'bellhop --help'"
 HARNESS_NAMES = tuple(HARNESSES)
 INTEGRATIONS = (*HARNESS_NAMES, "skill")
-EXPORTS = ("claude", "pi", "skill")
+EXPORTS = ("claude", "opencode", "pi", "skill")
 READ_ONLY = "--read-only"
 
 
@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     inbox.add_argument("--target", help="read another target's hold messages")
     inbox.add_argument("--peek", action="store_true", help="leave the messages unread")
     sessions = _command(
-        commands, "sessions", "list live Claude, Codex, Pi and Antigravity sessions"
+        commands, "sessions", "list live Claude, Codex, Pi, Antigravity and OpenCode sessions"
     )
     sessions.add_argument("--session", metavar="ID", help="match an exact session id")
     sessions.add_argument("--title", help="match an exact session title")

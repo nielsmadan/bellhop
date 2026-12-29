@@ -138,6 +138,7 @@ def isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ite
         "CODEX_THREAD_ID",
         "PI_SESSION_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
+        "OPENCODE_SESSION_ID",
     ):
         monkeypatch.delenv(name, raising=False)
     for name in [name for name in os.environ if name.startswith("FAKE_HLS_")]:
@@ -485,6 +486,211 @@ CLAUDE_PID = 4242
 ANTIGRAVITY_SESSION = "ec6cd418-25bd-4bc1-a160-3e884ed7664b"
 ANTIGRAVITY_PID = 76041
 ANTIGRAVITY_GENERATION = ProcessGeneration(ANTIGRAVITY_PID, "2026-11-13T09:00:00.000000001Z")
+OPENCODE_ROOT_A = "ses_root_alpha_0001"
+OPENCODE_ROOT_B = "ses_root_beta_0002"
+OPENCODE_CHILD = "ses_child_alpha_0003"
+OPENCODE_STARTED = "2026-11-13T09:00:00Z"
+
+
+def opencode_session(
+    session_id: str = OPENCODE_ROOT_A,
+    *,
+    pid: int | None = None,
+    started_at: str | None = OPENCODE_STARTED,
+    phase: str = "idle",
+) -> Session:
+    actual_pid = os.getpid() if pid is None else pid
+    generation = (
+        ProcessGeneration(actual_pid, started_at)
+        if actual_pid > 0 and started_at is not None
+        else None
+    )
+    return make_session(
+        session_id,
+        harness="opencode",
+        title=None,
+        transcript_path=None,
+        phase=phase,
+        pid=actual_pid if actual_pid > 0 else None,
+        generation=generation,
+    )
+
+
+@dataclass
+class FakeOpenCodePlugin:
+    roots: dict[str, dict[str, Any]] = field(default_factory=dict)
+    committed: dict[str, list[dict[str, str]]] = field(default_factory=dict)
+    inbox: dict[str, list[dict[str, str]]] = field(default_factory=dict)
+    active_dirs: set[str] = field(default_factory=lambda: {"/work"})
+    wire: int = 2
+    reported_pid: int | None = None
+    auto_commit: bool = True
+    deliver_mode: str = "ok"
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    _seq: int = 0
+
+    def add_root(
+        self,
+        session_id: str,
+        *,
+        directory: str = "/work",
+        parent_id: str | None = None,
+        archived: bool = False,
+        initial: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        self.roots[session_id] = {
+            "id": session_id,
+            "parentID": parent_id,
+            "directory": directory,
+            "archived": archived,
+        }
+        self.committed[session_id] = [{"id": mid, "text": text} for mid, text in initial]
+        self.inbox.setdefault(session_id, [])
+
+    def commit_inbox(self, session_id: str) -> list[dict[str, str]]:
+        moved = list(self.inbox.get(session_id, []))
+        self.inbox[session_id] = []
+        self.committed.setdefault(session_id, []).extend(moved)
+        return moved
+
+    def _validate(self, session_id: str) -> tuple[dict[str, Any] | None, str | None]:
+        info = self.roots.get(session_id)
+        if info is None:
+            return None, f"error session_not_found {session_id}"
+        if info.get("parentID"):
+            return None, f"error child_session {info['parentID']}"
+        if info.get("archived"):
+            return None, f"error archived_session {session_id}"
+        if info.get("directory") not in self.active_dirs:
+            return None, f"error inactive_location {info.get('directory')}"
+        return info, None
+
+    def _deliver(self, when: str, sid: str, count: str, body: str) -> bytes | None:
+        if int(count) != len(body.encode()):
+            return b"error truncated\n"
+        _, err = self._validate(sid)
+        if err:
+            return f"{err}\n".encode()
+        if self.deliver_mode == "drop":
+            return None
+        if self.deliver_mode == "bad_json":
+            return b"ok not-json\n"
+        if self.deliver_mode == "wrong_session":
+            wrong = json.dumps({"delivery": "queue", "id": "msg_x", "session": "ses_other"})
+            return f"ok {wrong}\n".encode()
+        self._seq += 1
+        msg_id = f"msg_{self._seq:06d}"
+        delivery = "steer" if when == "interrupt" else "queue"
+        entry = {"id": msg_id, "text": body}
+        target = self.committed if self.auto_commit else self.inbox
+        target.setdefault(sid, []).append(entry)
+        return f"ok {json.dumps({'delivery': delivery, 'id': msg_id, 'session': sid})}\n".encode()
+
+    def _confirm(self, sid: str, count: str, body: str) -> bytes:
+        if int(count) != len(body.encode()):
+            return b"error truncated\n"
+        _, err = self._validate(sid)
+        if err:
+            return f"{err}\n".encode()
+        req = json.loads(body)
+        after_id = req.get("after_id")
+        native_id = req.get("native_id")
+        envelope = req.get("envelope")
+        users = self.committed.get(sid, [])
+        candidates = users
+        if after_id is not None:
+            idxs = [i for i, item in enumerate(users) if item["id"] == after_id]
+            if idxs:
+                candidates = users[idxs[0] + 1 :]
+            elif native_id is not None:
+                candidates = [item for item in users if item["id"] == native_id]
+            else:
+                return b'ok {"confirmed": false}\n'
+        matched = next(
+            (
+                item
+                for item in candidates
+                if item["text"] == envelope and (native_id is None or item["id"] == native_id)
+            ),
+            None,
+        )
+        if matched is not None:
+            return f"ok {json.dumps({'confirmed': True, 'id': matched['id']})}\n".encode()
+        return b'ok {"confirmed": false}\n'
+
+    def answer(self, header: str, body: str) -> bytes | None:
+        self.requests.append((header, body))
+        pid = os.getpid() if self.reported_pid is None else self.reported_pid
+        parts = header.split()
+        if header == "ping":
+            payload = {
+                "wire": self.wire,
+                "harness": "opencode",
+                "pid": pid,
+                "locations": len(self.active_dirs),
+            }
+            return f"ok pong {json.dumps(payload)}\n".encode()
+        if len(parts) == 2 and parts[0] == "probe":
+            info, err = self._validate(parts[1])
+            if err or info is None:
+                return f"{err}\n".encode()
+            payload = {
+                "wire": self.wire,
+                "pid": pid,
+                "session": info["id"],
+                "directory": info["directory"],
+            }
+            return f"ok root {json.dumps(payload)}\n".encode()
+        if len(parts) == 2 and parts[0] == "checkpoint":
+            _, err = self._validate(parts[1])
+            if err:
+                return f"{err}\n".encode()
+            users = self.committed.get(parts[1], [])
+            ckpt = json.dumps({"count": len(users), "last_id": users[-1]["id"] if users else None})
+            return f"ok checkpoint {ckpt}\n".encode()
+        if len(parts) == 4 and parts[0] == "deliver":
+            return self._deliver(parts[1], parts[2], parts[3], body)
+        if len(parts) == 3 and parts[0] == "confirm":
+            return self._confirm(parts[1], parts[2], body)
+        return f"error unknown header {header}\n".encode()
+
+
+@contextmanager
+def opencode_plugin_server(
+    runtime: Path, fake: FakeOpenCodePlugin, *, pid: int | None = None
+) -> Iterator[Path]:
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime.chmod(0o700)
+    sock_path = runtime / f"opencode-{os.getpid() if pid is None else pid}.sock"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(sock_path))
+    sock_path.chmod(0o600)
+    server.listen(8)
+
+    def serve() -> None:
+        with contextlib.suppress(OSError):
+            while True:
+                conn, _ = server.accept()
+                with conn, contextlib.suppress(OSError):
+                    data = b""
+                    while chunk := conn.recv(65536):
+                        data += chunk
+                    if not data:
+                        continue
+                    head, _, rest = data.partition(b"\n")
+                    reply = fake.answer(
+                        head.decode("utf-8", errors="replace").strip(),
+                        rest.decode("utf-8", errors="replace"),
+                    )
+                    if reply is not None:
+                        conn.sendall(reply)
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        yield sock_path
+    finally:
+        server.close()
+        sock_path.unlink(missing_ok=True)
 
 
 @pytest.fixture

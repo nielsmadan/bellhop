@@ -19,6 +19,7 @@ from bellhop.store import (
 )
 from bellhop.transcripts import TranscriptReader
 from bellhop.transcripts.antigravity import checkpoint, contains_input, has_prompt_prefix, root_path
+from bellhop.transcripts.opencode import OpenCodeReader, encode_cursor
 
 BUSY_PHASES = frozenset({"permission", "compacting", "unknown"})
 # bellhop keeps an idle text this long before the harness queues it, in case the phase is wrong.
@@ -94,6 +95,32 @@ def drainer_may_push(route: Route, session: Session, urgency: Urgency) -> bool:
     return push_mode(urgency, route).interrupt or ready_for_idle(route, session)
 
 
+def _opencode_capture(
+    session: Session,
+    route_name: str,
+    reader: TranscriptReader | None,
+    waiting: int,
+) -> Push:
+    generation = session.generation
+    captured = (
+        reader.checkpoint(session)
+        if generation is not None and isinstance(reader, OpenCodeReader)
+        else None
+    )
+    if captured is not None:
+        return Push(
+            session.session_id,
+            route_name,
+            captured[0],
+            None,
+            generation,
+            encode_cursor(captured[1], None),
+            waiting,
+            harness="opencode",
+        )
+    return Push(session.session_id, route_name, None, None, generation, harness="opencode")
+
+
 def push(
     conn: sqlite3.Connection,
     message: Message,
@@ -104,27 +131,35 @@ def push(
     interrupt: bool,
 ) -> Message:
     route, reader = channel.route, channel.reader
-    offset = reader.size(session) if reader is not None else None
-    transcript = reader.path(session) if reader is not None and offset is not None else None
     waiting = holds_for_session(conn, session.session_id)
-    generation = session.generation if session.harness == "antigravity" else None
-    native = checkpoint(session) if generation is not None else None
-    capture = (
-        Push(
-            session.session_id,
-            route.name,
-            native[1],
-            native[0],
-            generation,
-            native[2],
-            waiting,
-            harness=session.harness,
+    if session.harness == "opencode":
+        capture = _opencode_capture(session, route.name, reader, waiting)
+    else:
+        offset = reader.size(session) if reader is not None else None
+        transcript = reader.path(session) if reader is not None and offset is not None else None
+        generation = session.generation if session.harness == "antigravity" else None
+        native = checkpoint(session) if generation is not None else None
+        capture = (
+            Push(
+                session.session_id,
+                route.name,
+                native[1],
+                native[0],
+                generation,
+                native[2],
+                waiting,
+                harness=session.harness,
+            )
+            if native is not None
+            else Push(
+                session.session_id,
+                route.name,
+                offset,
+                transcript,
+                generation,
+                harness=session.harness,
+            )
         )
-        if native is not None
-        else Push(
-            session.session_id, route.name, offset, transcript, generation, harness=session.harness
-        )
-    )
     if not claim(conn, message.id, capture, now):
         return get_message(conn, message.id)
     text = render(message.id, message.sender, message.body, waiting)
@@ -169,6 +204,23 @@ def seen(message: Message, session: Session, reader: TranscriptReader | None) ->
                 message.transcript_prefix,
                 render(message.id, message.sender, message.body, message.envelope_waiting),
             )
+        )
+    if message.harness == "opencode" or session.harness == "opencode":
+        if not (
+            message.harness == session.harness
+            and message.session_id == session.session_id
+            and (message.target_kind == "agent" or message.target == session.session_id)
+            and message.generation is not None
+            and message.generation == session.generation
+            and message.transcript_prefix is not None
+            and message.envelope_waiting is not None
+            and isinstance(reader, OpenCodeReader)
+        ):
+            return False
+        return reader.confirm(
+            session,
+            message.transcript_prefix,
+            render(message.id, message.sender, message.body, message.envelope_waiting),
         )
     if reader is None:
         return False

@@ -32,6 +32,7 @@ The [README](../README.md) is the entry page and the CLI synopsis; the user manu
 | [0010](decisions/0010-holding-idle-texts.md) | Holding an `idle` text until the receiver is between turns |
 | [0011](decisions/0011-drainer-handover.md) | The drainer changes to a newly installed build by itself |
 | [0012](decisions/0012-antigravity-agents.md) | Configuring and launching Antigravity agents |
+| [0013](decisions/0013-opencode-route.md) | OpenCode through an opt-in v2 plugin socket |
 
 ## Maintenance
 

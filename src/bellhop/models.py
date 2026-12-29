@@ -5,16 +5,19 @@ from pathlib import Path
 from typing import Literal
 
 type AgentHarness = Literal["claude", "codex", "pi", "antigravity"]
-type Harness = AgentHarness
+type Harness = AgentHarness | Literal["opencode"]
 type Phase = Literal["idle", "working", "permission", "compacting", "unknown"]
 
-HARNESSES: Mapping[str, Harness] = {
+AGENT_HARNESSES: Mapping[str, AgentHarness] = {
     "claude": "claude",
     "codex": "codex",
     "pi": "pi",
     "antigravity": "antigravity",
 }
-AGENT_HARNESSES: Mapping[str, AgentHarness] = HARNESSES
+HARNESSES: Mapping[str, Harness] = {
+    **AGENT_HARNESSES,
+    "opencode": "opencode",
+}
 PHASES: Mapping[str, Phase] = {
     "idle": "idle",
     "working": "working",
@@ -63,6 +66,7 @@ FAKE_ROUTES_ENV = "BELLHOP_FAKE_ROUTES"
 class PushResult:
     outcome: PushOutcome
     detail: str
+    native_id: str | None = None
 
 
 @dataclass(frozen=True)

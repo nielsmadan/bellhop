@@ -11,6 +11,7 @@ from bellhop.routes.claude import RELAY_ROUTE, ClaudeRoute, ClaudeSocketRoute
 from bellhop.routes.codex import SESSION_SOCKETS, CodexRoute, Probes, daemon_socket
 from bellhop.routes.endpoint import EndpointKind, EndpointRoute, Pongs
 from bellhop.routes.fake import fake_finder
+from bellhop.routes.opencode import OpenCodeProbes, OpenCodeRoute
 from bellhop.routes.pi import NAME as PI_NAME
 from bellhop.routes.pi import UNLISTED_PI
 
@@ -50,6 +51,8 @@ class RouteSetup:
     claude_dir: Callable[[Session, Binding | None], Path | None] = lambda session, binding: None
     antigravity_daemon_dir: Callable[[Session], Path | None] = lambda session: None
     antigravity_lookups: Lookups = field(default_factory=Lookups)
+    opencode_probes: OpenCodeProbes = field(default_factory=OpenCodeProbes)
+    opencode_route: OpenCodeRoute | None = None
     on_refusal: Callable[[str], None] | None = None
 
 
@@ -98,6 +101,7 @@ def route_finder(setup: RouteSetup) -> RouteFinder:
         fake = fake_finder(setup.fake_routes)
         return lambda session, binding: fake(session)
     endpoints = setup.endpoints or endpoint_routes(setup.runtime_dir, setup.pongs)
+    opencode = setup.opencode_route or OpenCodeRoute(setup.runtime_dir, setup.opencode_probes)
 
     def find(session: Session, binding: Binding | None) -> Route | None:
         if session.harness == "claude" and "claude" in endpoints:
@@ -118,6 +122,8 @@ def route_finder(setup: RouteSetup) -> RouteFinder:
             return AntigravityRoute(
                 setup.antigravity_daemon_dir(session), setup.antigravity_lookups
             )
+        if session.harness == "opencode":
+            return opencode
         return None
 
     return find

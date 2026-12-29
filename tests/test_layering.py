@@ -170,15 +170,19 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "claude": frozenset({"unix"}),
         "codex": frozenset(),
         "antigravity": frozenset(),
-        "__init__": frozenset({"antigravity", "claude", "codex", "endpoint", "fake", "pi"}),
+        "opencode": frozenset({"unix"}),
+        "__init__": frozenset(
+            {"antigravity", "claude", "codex", "endpoint", "fake", "opencode", "pi"}
+        ),
     },
     "transcripts": {
         "antigravity": frozenset(),
         "common": frozenset(),
+        "opencode": frozenset(),
         "pi": frozenset({"common"}),
         "codex": frozenset({"common"}),
         "claude": frozenset({"common"}),
-        "__init__": frozenset({"claude", "codex", "common", "pi"}),
+        "__init__": frozenset({"claude", "codex", "common", "opencode", "pi"}),
     },
     "testing": {
         "__init__": frozenset({"run"}),

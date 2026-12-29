@@ -266,6 +266,7 @@ session (S10 3/3).
 | Claude | `CLAUDE_CODE_SESSION_ID` (in Bash tool and hook processes) | yes: after `/clear` a hook saw the new id, equal to the hook input's `session_id` |
 | Codex | `CODEX_THREAD_ID` (equal to hls's `session.id`) | not verified: the prompt typed after `/new` was swallowed by the welcome screen |
 | Pi | `PI_SESSION_ID` (seen in Pi's tool shell; its source in the bundle was not located) | yes: after `/new` it printed the new session id |
+| OpenCode | `OPENCODE_SESSION_ID` (in OpenCode tool shell subprocesses, v2.2.5) | not measured |
 
 Walking the process tree up to a pid hls reports also works for Claude, stand-alone Codex and Pi,
 but not for app-server Codex sessions, whose hls pid is the server's.
@@ -392,6 +393,64 @@ Measured on 2026-12-19 against agy 1.6.1 with hooklinesinker 1.7.1, one interact
   `bellhop whoami` named the session.
 - **Not measured:** a hung server (a stopped TUI under tmux never stopped its server), a TUI that
   switches conversations, and which HTTP statuses agy answers for a refused send.
+
+### OpenCode, as built
+
+Measured on 2026-12-29 against `opencode v2.2.5` with `hooklinesinker 1.8.0` (protocol 1), running
+disposable isolated `HOME`/`XDG_*` homes against a local scripted mock model with zero credentials
+and no `service.json` ([ADR 0013](../decisions/0013-opencode-route.md)).
+
+- **Opt-in plugin, no HTTP credentials.** OpenCode v2.2.5 loads plugins from
+  `$XDG_CONFIG_HOME/opencode/plugins/*.ts` using v2 module shape
+  `export default { id: "bellhop", async setup(ctx) }`. Legacy named-function exports fail with
+  `PluginModule.LoadError`. Export with
+  `bellhop integration export opencode --to "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins"`.
+  Plugins load once an OpenCode directory location boots; an idle server with no booted location
+  has no plugin socket yet.
+- **Native IDs and Hooklinesinker discovery.** OpenCode root session IDs match
+  `^ses[A-Za-z0-9_-]+$`. Hooklinesinker 1.8.0 reports `agent: "opencode"`, `session.transcriptPath: null`,
+  and the shared server's `process.pid` and `process.startedAt` across every root in that server.
+  A newly created root is not listed by Hooklinesinker until after its first native prompt. Child
+  sessions (`parentID` set) are excluded from Hooklinesinker and rejected by the plugin.
+- **Multi-root socket & wire 2.** One OpenCode process serves one mode-`0600` unix socket at
+  `<runtime_dir>/opencode-<pid>.sock` inside the `0700` runtime directory, keyed process-wide on
+  `Symbol.for("bellhop.opencode.v1")` so multiple active locations in the same process register
+  their `OpenCodePluginContext` by resolved directory without binding a second socket. Bellhop
+  verifies socket ownership (`0600`, user UID) and kernel peer PID (`LOCAL_PEERPID` on macOS,
+  `SO_PEERCRED` on Linux) against the Hooklinesinker `session.pid` before writing any bytes.
+  Because one socket serves many roots, Bellhop caches probes strictly by `(socket_path, session_id)`
+  and never shares a probe answer across roots.
+- **Plugin commands (wire 2):**
+  - `ping` → `ok pong {"wire":2,"harness":"opencode","pid":<pid>,"locations":<n>}`
+  - `probe <session-id>` → verifies the session is a non-archived root in an active location; returns
+    `ok root {"wire":2,"pid":<pid>,"session":<id>,"directory":<dir>}` or an error
+    (`child_session`, `archived_session`, `inactive_location`, `session_not_found`,
+    `invalid_session`, `session_mismatch`, `lookup_failed`).
+  - `checkpoint <session-id>` → captures committed user-message count and last committed message ID
+    from `ctx.session.context({ sessionID })`, returning
+    `ok checkpoint {"count":<n>,"last_id":<id or null>}`.
+  - `deliver <boundary|interrupt> <session-id> <bytes>` → maps `boundary` to `delivery: "queue"` and
+    `interrupt` to `delivery: "steer"` via `ctx.session.prompt(...)`, returning
+    `ok {"delivery":"queue"|"steer","id":<id or null>,"session":<id or null>}`.
+  - `confirm <session-id> <bytes>` (JSON body `{ "after_id": ..., "native_id": ..., "envelope": ... }`) →
+    inspects committed `type === "user"` messages strictly after `after_id` (or all committed user
+    messages when `after_id` is null) for exact text match (and matching `native_id` when present),
+    returning `ok {"confirmed":true,"id":"msg_..."}` or `ok {"confirmed":false}`.
+- **Confirmation & held-turn behavior.** While a root is mid-turn, `delivery: "queue"` places the
+  prompt in OpenCode's `session_inbox`, which is NOT included in `ctx.session.context({ sessionID })`.
+  Bellhop therefore keeps the message `sent` until the turn finishes and OpenCode commits the prompt
+  into conversation context, then transitions it to `confirmed` with the exact envelope and
+  `process_generation` verified. Two concurrent roots sharing one server PID (`rootA` and `rootB`)
+  were delivered distinct messages and confirmed independently; stale targets exited 3
+  (`target_not_found`), and direct probes of child sessions returned `error child_session <parent>`.
+- **Permission prompts.** Measured on OpenCode v2.2.5: both `delivery: "queue"` and
+  `delivery: "steer"` left an open permission prompt open and unapproved.
+- **Signals & exit cleanup.** The plugin installs zero `SIGTERM`/`SIGINT`/`SIGHUP` listeners,
+  calls `server.unref()`, and unlinks its socket (checking inode ownership) on last `dispose()` or
+  synchronous `process.once("exit", ...)`. Measured on OpenCode v2.2.5: sending `SIGTERM` preserved
+  OpenCode's native exit code (`130`) and removed `<runtime_dir>/opencode-<pid>.sock`.
+- **Not measured:** compaction dropping `after_id` while a `deliver` reply was lost (`outcome unknown`),
+  and multi-hour server lifetimes across OpenCode version upgrades.
 
 ## Known limits found
 

@@ -339,3 +339,23 @@ def test_only_a_claude_record_carries_its_background_count(
     text = json.dumps({"protocol": 1, "sessions": [record]})
 
     assert parse_sessions(text).sessions[0].background_tasks == count
+
+
+def test_opencode_records_carry_process_generation() -> None:
+    record = FakeHls.record(
+        "opencode",
+        "ses_root_1",
+        session={"id": "ses_root_1", "cwd": "/work/oc", "transcriptPath": None},
+        process={"pid": 88748, "startedAt": "2026-12-29T06:19:22Z", "host": "test"},
+    )
+    listed = parse_sessions(json.dumps({"protocol": 1, "sessions": [record]}))
+
+    assert len(listed.sessions) == 1
+    session = listed.sessions[0]
+    assert session.harness == "opencode"
+    assert session.transcript_path is None
+    assert session.generation is not None
+    assert (session.generation.pid, session.generation.started_at) == (
+        88748,
+        "2026-12-29T06:19:22Z",
+    )

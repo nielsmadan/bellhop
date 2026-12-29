@@ -197,7 +197,7 @@ def _session(raw: Mapping[str, object], harness: Harness) -> Session:
         tmux_pane=_optional_text(tmux.get("pane")),
         tmux_socket=_optional_text(tmux.get("socket")),
         tmux_session=_optional_text(tmux.get("sessionName")),
-        generation=_generation(process) if harness == "antigravity" else None,
+        generation=_generation(process) if harness in ("antigravity", "opencode") else None,
         background_tasks=_background_tasks(raw) if harness == "claude" else 0,
     )
 

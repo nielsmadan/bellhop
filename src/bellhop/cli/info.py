@@ -204,7 +204,7 @@ def _bound_elsewhere(binding: Binding | None, session: Session, ctx: Context) ->
     if binding is None or not _holder_alive(binding, ctx):
         return False
     if binding.pid is not None:
-        return not (binding.pid == session.pid and session.harness != "codex")
+        return not (binding.pid == session.pid and session.harness not in ("codex", "opencode"))
     return binding.session_id != session.session_id
 
 
@@ -271,15 +271,16 @@ def bind(args: argparse.Namespace, ctx: Context) -> int:
             code=USAGE,
         )
     codex = session.harness == "codex"
+    shared_process = session.harness in ("codex", "opencode")
     binding = Binding(
         agent=name,
         harness=session.harness,
         state="live",
         session_id=session.session_id,
-        pid=None if codex else session.pid,
+        pid=None if shared_process else session.pid,
         process_started_at=session.process_started_at,
         app_server_socket=bound_socket(ctx.env) if codex else None,
-        app_server_pid=session.pid if codex else None,
+        app_server_pid=session.pid if shared_process else None,
         tmux_target=bound_tmux_target(session),
         cause="bind",
         detail=None,

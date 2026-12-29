@@ -12,6 +12,7 @@ from bellhop.cli.presentation import print_json, print_lines, print_warnings
 from bellhop.codes import EXPORT_FAILED, USAGE
 from bellhop.errors import BellhopError
 from bellhop.jsonout import integration_object, ok_payload
+from bellhop.paths import xdg_home
 from bellhop.routes.antigravity import APP_DIR as ANTIGRAVITY_APP_DIR
 from bellhop.routes.antigravity import DAEMON as ANTIGRAVITY_DAEMON
 from bellhop.routes.claude import (
@@ -24,7 +25,7 @@ from bellhop.routes.claude import (
 from bellhop.routes.pi import UNLISTED_PI
 from bellhop.wiring import pi_agent_dir
 
-FILES = {"claude": "bellhop-mcp.json", "pi": "bellhop.ts"}
+FILES = {"claude": "bellhop-mcp.json", "opencode": "bellhop.ts", "pi": "bellhop.ts"}
 SHARED_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
 
@@ -42,10 +43,16 @@ def packaged(harness: str) -> Traversable:
 
 
 def install_dir(harness: str, ctx: Context) -> Path | None:
-    if harness != "pi":
-        return None
-    agent_dir = pi_agent_dir(ctx.env)
-    return (agent_dir if agent_dir is not None else Path("~/.pi/agent")) / "extensions"
+    if harness == "pi":
+        agent_dir = pi_agent_dir(ctx.env)
+        return (agent_dir if agent_dir is not None else Path("~/.pi/agent")) / "extensions"
+    if harness == "opencode":
+        try:
+            config_home = xdg_home(ctx.env, "XDG_CONFIG_HOME", ".config")
+        except BellhopError:
+            config_home = Path("~/.config")
+        return config_home / "opencode" / "plugins"
+    return None
 
 
 def claude_lines(source: Path, target: Path | None) -> list[str]:
@@ -87,6 +94,30 @@ def pi_lines(source: Path, target: Path | None) -> list[str]:
     ]
 
 
+def opencode_lines(source: Path, target: Path | None) -> list[str]:
+    return [
+        (
+            "bellhop's OpenCode v2 plugin listens on <runtime_dir>/opencode-<pid>.sock and "
+            "delivers into existing root conversations inside the OpenCode server process."
+        ),
+        f"packaged file: {source}",
+        f"install: bellhop integration export opencode --to {target}",
+        (
+            "OpenCode 2.2.5 loads v2 *.ts plugins from $XDG_CONFIG_HOME/opencode/plugins "
+            "once a directory location boots; restart OpenCode after exporting or upgrading."
+        ),
+        (
+            "OpenCode must share bellhop's runtime directory ($BELLHOP_RUNTIME_DIR, "
+            "config.toml runtime_dir, or /tmp/bellhop-<uid>)."
+        ),
+        (
+            "hooklinesinker lists OpenCode roots once its opencode hooks are installed "
+            "(hooklinesinker hooks install --agent opencode) and each root has had its first "
+            "native prompt."
+        ),
+    ]
+
+
 def skill_lines(source: Path, target: Path | None) -> list[str]:
     return [
         "bellhop's skill tells an agent when and how to send and read messages.",
@@ -99,6 +130,7 @@ def skill_lines(source: Path, target: Path | None) -> list[str]:
 
 LINES: Mapping[str, Callable[[Path, Path | None], list[str]]] = {
     "claude": claude_lines,
+    "opencode": opencode_lines,
     "pi": pi_lines,
     "skill": skill_lines,
 }

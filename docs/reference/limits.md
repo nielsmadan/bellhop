@@ -190,6 +190,27 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 - **An Antigravity permission prompt has not been measured**; no readiness pattern is defined for it.
 - **hooklinesinker's Antigravity support is new** (1.7.1) and may change what it reports.
 
+## OpenCode
+
+- **Reachability requires bellhop's opt-in OpenCode v2 plugin.** Export it with
+  `bellhop integration export opencode --to "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins"`
+  and keep `BELLHOP_RUNTIME_DIR` (if non-default) and `XDG_CONFIG_HOME` aligned between OpenCode
+  and bellhop. Without the plugin, live roots are listed as unreachable (`no_route`, exit 4).
+- **The plugin loads only after an OpenCode directory location boots.** An OpenCode server that has
+  not booted a location has not run `setup(ctx)` and has no socket yet.
+- **hooklinesinker lists a new OpenCode root only after its first native prompt.** A dispatcher
+  launching a root should retain both `session_id` (`ses_...`) and `process_generation` (`pid` and
+  `started_at`) once Hooklinesinker lists it, and address it with `bellhop send --session-only`.
+- **No configured or launched OpenCode agents yet.** `bellhop launch` and `config.toml`
+  `[agents.<name>]` do not accept `harness = "opencode"`; OpenCode delivery targets existing live
+  roots (or sessions bound with `bellhop bind`).
+- **Compaction after a lost `deliver` reply (`outcome unknown`) can prevent confirmation.** When a
+  `deliver` succeeded with a returned `msg_...` ID, confirmation matches that exact message ID even
+  if `after_id` was compacted out; when the reply was lost and `after_id` was also compacted out,
+  confirmation fails closed and the message stays `sent`.
+- **An OpenCode server killed with `SIGKILL` leaves its socket** in the runtime dir.
+  `bellhop doctor` names it and `bellhop doctor --prune` removes it.
+
 ## Launching agents
 
 - **The first message and the agent's `env` values are process arguments.** The prompt is
