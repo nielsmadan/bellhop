@@ -1,7 +1,7 @@
 # Getting started
 
-bellhop delivers a short message into a running Claude Code, Codex or Pi session, and keeps
-messages a session reads later. It learns which sessions are live from
+bellhop delivers a short message into a running Claude Code, Codex, Pi, Antigravity or OpenCode
+session, and keeps messages a session reads later. It learns which sessions are live from
 [hooklinesinker](https://github.com/nielsmadan/hooklinesinker) (hls); it never reads a harness's
 files to find sessions and never types into a terminal.
 
@@ -101,6 +101,25 @@ can also [start and wake](agents.md) an Antigravity agent. For an interactive
 conversation, Bellhop can confirm an exact native input record on the pinned original root and
 process. Without that evidence the message stays `sent`. See [ADR 0009](../decisions/0009-antigravity-route.md).
 
+**OpenCode.** Copy bellhop's opt-in v2 plugin to the directory OpenCode loads plugins from
+(verified on OpenCode 2.2.5 and hooklinesinker 1.8.0):
+
+```sh
+bellhop integration export opencode --to "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/plugins"
+```
+
+OpenCode loads `bellhop.ts` once a directory location boots in the server process and listens on
+`<runtime_dir>/opencode-<pid>.sock` with no credentials or service files. Restart OpenCode after
+exporting or upgrading, and give OpenCode the same runtime directory (`$BELLHOP_RUNTIME_DIR`,
+`config.toml` `runtime_dir`, or `/tmp/bellhop-<uid>`) as bellhop. Install hooklinesinker's OpenCode
+hooks (`hooklinesinker hooks install --agent opencode`); a root conversation appears in
+hooklinesinker after its first native prompt. Multiple concurrent roots may share one OpenCode
+server PID. A dispatcher addressing an existing OpenCode root should retain its native `session_id`
+(`ses_…`), wait until hooklinesinker lists it after the first native prompt, and check
+`target.process_generation` (`pid` and `started_at`) on delivery. Confirmation requires a new
+committed user message in the intended root matching the exact envelope (and returned native
+message ID when available), not inbox queueing. See [ADR 0013](../decisions/0013-opencode-route.md).
+
 ## 4. Check
 
 ```sh
@@ -111,14 +130,14 @@ bellhop sessions
 **Sharing or rolling back a schema-3 store.** Both the schema marker and the `messages` and
 `bindings` columns stay at version 3. There is no migration to undo when switching back to
 0.5.0. Read-only listings can share the live store in either order. The first pinned Antigravity
-claim adds a private receipt table and a trigger in the same transaction as the claim. Listings
+or OpenCode claim adds a private receipt table and a trigger in the same transaction as the claim. Listings
 do not create either. Other harnesses keep their ordinary schema-3 transcript cursors.
 
 Old clients and drainers can still deliver and start agents. They do **not** check the process
 pin: an old drainer can submit a busy retry to a changed process. Its claim atomically discards
 any earlier receipt evidence, and later clients cannot attribute that attempt to the original
 process. To require the pin on every retry, stop old writers and drainers; read-only observers
-need not stop. With only 0.5.0 running, new native Antigravity confirmations are unavailable.
+need not stop. With only 0.5.0 running, new native Antigravity or OpenCode confirmations are unavailable.
 
 **Do not run the superseded schema-4 build alongside schema-3 clients:** it migrates the
 store on writable open. If it already wrote schema 4, this build refuses the store. Do not edit the
@@ -128,8 +147,8 @@ Keep the v4 database and its WAL files intact; copying only the main file is not
 backup. Restoring drops later writes and can replay pending work: reconcile before resuming.
 
 `doctor` checks hooklinesinker, the state and runtime directories, the store, each answering
-relay and extension, each Claude session that accepts peer messages, and each Antigravity
-session. `sessions` lists the live sessions bellhop can see, for example:
+relay and extension, each Claude session that accepts peer messages, and each Antigravity and
+OpenCode session. `sessions` lists the live sessions bellhop can see, for example:
 
 ```
 ID        HARNESS  PHASE    TITLE

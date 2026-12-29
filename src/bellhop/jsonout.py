@@ -65,7 +65,7 @@ def message_object(message: Message) -> dict[str, object]:
                         else None
                     )
                 }
-                if message.harness == "antigravity"
+                if message.harness in ("antigravity", "opencode")
                 else {}
             ),
             "title": message.title,

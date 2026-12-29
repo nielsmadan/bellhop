@@ -147,3 +147,10 @@ def test_an_unlisted_session_variable_is_exit_3_even_when_another_is_listed() ->
     assert (
         str(caught.value) == "CODEX_THREAD_ID=not-listed is not a live session hooklinesinker lists"
     )
+
+
+def test_opencode_session_id_disambiguates_roots_sharing_a_pid() -> None:
+    root_a = make_session("ses_a", harness="opencode", pid=4242)
+    root_b = make_session("ses_b", harness="opencode", pid=4242)
+
+    assert identify({"OPENCODE_SESSION_ID": "ses_b"}, [root_a, root_b], TABLE, 6000) == root_b

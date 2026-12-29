@@ -171,7 +171,7 @@ def wait_for_confirmation(
     if (reader is None and stored.transcript_prefix is None) or stored.transcript_offset is None:
         ctx.warnings.append(
             "cannot confirm: no usable pre-push transcript checkpoint for this session"
-            if stored.harness == "antigravity"
+            if stored.harness in ("antigravity", "opencode")
             else "cannot confirm: no transcript to read for this session"
         )
         return stored
@@ -179,7 +179,7 @@ def wait_for_confirmation(
     current = stored
     while current.state == "sent" and time.monotonic() < deadline:
         observed: Session | None = session
-        if current.harness == "antigravity":
+        if current.harness in ("antigravity", "opencode"):
             try:
                 observed = ctx.fresh_session(session.session_id, deadline - time.monotonic())
             except BellhopError:

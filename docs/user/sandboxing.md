@@ -61,9 +61,9 @@ text under the sender name the row carries:
 
 | Path | Access | Why |
 |---|---|---|
-| `/tmp/bellhop-<uid>` | read-write | the runtime dir (created 0700): the Claude relay's and Pi extension's sockets, links to `bellhop codex` sockets |
+| `/tmp/bellhop-<uid>` | read-write | the runtime dir (created 0700): the Claude relay's, OpenCode plugin's and Pi extension's sockets, links to `bellhop codex` sockets |
 | `~/.local/state/bellhop` | read-write | the store (`bellhop.sqlite`, `-wal`, `-shm`), the drainer's lock, log and status, `trace.jsonl` (and `.1`), `launch/<agent>.lock`, `codex-<agent>.log`, `codex-session-<pid>.log` |
-| `~/.config/bellhop/config.toml` | read | agents, `runtime_dir`, `tmux_socket`; the Pi extension reads it too |
+| `~/.config/bellhop/config.toml` | read | agents, `runtime_dir`, `tmux_socket`; the Pi extension and OpenCode plugin read it too |
 | `~/.local/share/hooklinesinker` | read | the `hooklinesinker` bellhop runs |
 | `~/.local/state/hooklinesinker` | read-write | `hooklinesinker sessions --json` takes a lock in its state directory |
 
@@ -148,5 +148,5 @@ and anything else waiting for `confirmed` does not see them.
 ## Checking
 
 Run `bellhop doctor` inside a sandboxed session: it reports the state and runtime directories,
-hooklinesinker, the store, each reachable relay and extension, and each Antigravity session. A failure that names a path
+hooklinesinker, the store, each reachable relay, extension and plugin, and each Antigravity and OpenCode session. A failure that names a path
 points at the missing grant.

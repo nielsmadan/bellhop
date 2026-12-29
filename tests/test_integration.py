@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -17,6 +18,7 @@ from conftest import check_golden
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTENSION = ROOT / "src" / "bellhop" / "_integrations" / "pi" / "bellhop.ts"
+OPENCODE_PLUGIN = ROOT / "src" / "bellhop" / "_integrations" / "opencode" / "bellhop.ts"
 TYPES = ROOT / ".cache" / "typescript" / "node_modules"
 TSC = TYPES / "typescript" / "bin" / "tsc"
 NODE = shutil.which("node")
@@ -286,6 +288,7 @@ def test_the_wheel_carries_the_skill_and_the_integrations(tmp_path: Path) -> Non
 
     names = zipfile.ZipFile(wheel).namelist()
     assert "bellhop/_integrations/pi/bellhop.ts" in names
+    assert "bellhop/_integrations/opencode/bellhop.ts" in names
     assert "bellhop/_integrations/claude/bellhop-mcp.json" in names
     assert "bellhop/_skills/bellhop/SKILL.md" in names
 
@@ -456,4 +459,300 @@ def test_show_antigravity_says_only_interactive_sessions_are_reachable(
 def test_export_lists_what_it_accepts(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["integration", "export", "codex", "--to", str(tmp_path)]) == 2
 
-    assert "(choose from claude, pi, skill)" in capsys.readouterr().err.replace("'", "")
+    assert "(choose from claude, opencode, pi, skill)" in capsys.readouterr().err.replace("'", "")
+
+
+def test_show_and_export_opencode_plugin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    assert main(["integration", "show", "opencode", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    fields = payload["integration"]
+    assert fields["harness"] == "opencode"
+    assert Path(fields["file"]).read_text() == OPENCODE_PLUGIN.read_text()
+    expected_dir = str(tmp_path / "cfg" / "opencode" / "plugins")
+    assert fields["install_dir"] == expected_dir
+    assert f"install: bellhop integration export opencode --to {expected_dir}" in fields["lines"]
+
+    target = tmp_path / "plugins"
+    assert main(["integration", "export", "opencode", "--to", str(target), "--json"]) == 0
+    exported_payload = json.loads(capsys.readouterr().out)
+    exported = target.resolve() / "bellhop.ts"
+    assert [path.name for path in target.iterdir()] == ["bellhop.ts"]
+    assert exported.read_text() == OPENCODE_PLUGIN.read_text()
+    assert exported_payload["integration"] == {"harness": "opencode", "file": str(exported)}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_opencode_plugin_type_checks_cleanly(tmp_path: Path) -> None:
+    assert TSC.exists(), "run `just typescript`"
+    config = {
+        "compilerOptions": {
+            "strict": True,
+            "noEmit": True,
+            "target": "es2022",
+            "module": "esnext",
+            "moduleResolution": "bundler",
+            "skipLibCheck": True,
+            "types": ["node"],
+            "typeRoots": [str(TYPES / "@types")],
+        },
+        "files": [str(OPENCODE_PLUGIN)],
+    }
+    (tmp_path / "tsconfig.json").write_text(json.dumps(config))
+
+    result = subprocess.run(
+        [str(NODE), str(TSC), "-p", str(tmp_path / "tsconfig.json")],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+@pytest.mark.parametrize(
+    ("config", "env", "expected"),
+    [
+        ('runtime_dir = "/tmp/bh-parity"\n', {}, "/tmp/bh-parity"),
+        ("runtime_dir = '/tmp/bh-parity'  # here\n", {}, "/tmp/bh-parity"),
+        ('runtime_dir = "rel/dir"\n', {}, None),
+        ("", {"BELLHOP_RUNTIME_DIR": "rt"}, None),
+        ("", {}, "default"),
+    ],
+)
+def test_the_opencode_plugin_picks_the_runtime_dir_bellhop_does(
+    tmp_path: Path, config: str, env: dict[str, str], expected: str | None
+) -> None:
+    config_home = tmp_path / "config"
+    (config_home / "bellhop").mkdir(parents=True)
+    (config_home / "bellhop" / "config.toml").write_text(config)
+    script = tmp_path / "parity-oc.mjs"
+    script.write_text(PARITY)
+    base = {k: v for k, v in os.environ.items() if k != "BELLHOP_RUNTIME_DIR"}
+
+    result = subprocess.run(
+        [str(NODE), str(script), str(OPENCODE_PLUGIN)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+        env={**base, "XDG_CONFIG_HOME": str(config_home), **env},
+    )
+    chosen = json.loads(result.stdout)
+    assert chosen == (f"/tmp/bellhop-{os.getuid()}" if expected == "default" else expected)
+
+
+FAKE_OPENCODE = """
+const mod = await import(process.argv[2]);
+const net = await import("node:net");
+const fs = await import("node:fs");
+const dir1 = process.argv[3];
+const dir2 = process.argv[4];
+const sessions = new Map([
+  ["ses_root_a", { id: "ses_root_a", location: { directory: dir1 } }],
+  ["ses_root_b", { id: "ses_root_b", location: { directory: dir1 } }],
+  ["ses_root_c", { id: "ses_root_c", location: { directory: dir2 } }],
+  ["ses_odd_reply", { id: "ses_odd_reply", location: { directory: dir1 } }],
+  ["ses_child_a", { id: "ses_child_a", parentID: "ses_root_a", location: { directory: dir1 } }],
+  ["ses_arch_a", { id: "ses_arch_a", location: { directory: dir1 }, time: { archived: 1 } }],
+  ["ses_unbooted", { id: "ses_unbooted", location: { directory: "/unbooted/dir" } }],
+]);
+const committed = new Map([
+  ["ses_root_a", [{ id: "msg_a0", type: "user", text: "[bellhop bh_dup from s] same" }]],
+  ["ses_root_b", [{ id: "msg_b0", type: "user", text: "init B" }]],
+  ["ses_root_c", [{ id: "msg_c0", type: "user", text: "init C" }]],
+  ["ses_odd_reply", [{ id: "msg_o0", type: "user", text: "init O" }]],
+]);
+const inbox = new Map([["ses_root_a", []], ["ses_root_b", []], ["ses_root_c", []], ["ses_odd_reply", []]]);
+const prompts = [];
+let seq = 0;
+const makeCtx = (dir) => ({
+  location: { directory: dir },
+  session: {
+    get: async ({ sessionID }) => {
+      const found = sessions.get(sessionID);
+      if (!found) throw new Error("Session.NotFoundError");
+      return found;
+    },
+    prompt: async ({ sessionID, text, delivery }) => {
+      const found = sessions.get(sessionID);
+      if (!found) throw new Error("Session.NotFoundError");
+      seq += 1;
+      const id = `msg_${seq}`;
+      prompts.push({ dir, sessionID, text, delivery, id });
+      inbox.get(sessionID).push({ id, type: "user", text });
+      if (sessionID === "ses_odd_reply") return {};
+      return { id, sessionID, delivery };
+    },
+    context: async ({ sessionID }) => committed.get(sessionID) ?? [],
+  },
+});
+const h1 = await mod.default.setup(makeCtx(dir1));
+const h2 = await mod.default.setup(makeCtx(dir2));
+const socket = `${process.env.BELLHOP_RUNTIME_DIR}/opencode-${process.pid}.sock`;
+for (let i = 0; i < 50 && !fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 20));
+const ask = (payload) => new Promise((resolve, reject) => {
+  const c = net.connect(socket, () => c.end(payload));
+  let buf = "";
+  c.on("data", (d) => (buf += d));
+  c.on("end", () => resolve(buf));
+  c.on("error", reject);
+});
+const deliver = (when, sid, body) =>
+  ask(`deliver ${when} ${sid} ${Buffer.byteLength(body)}\\n${body}`);
+const confirm = (sid, obj) => {
+  const raw = JSON.stringify(obj);
+  return ask(`confirm ${sid} ${Buffer.byteLength(raw)}\\n${raw}`);
+};
+
+const out = {};
+out.mode = fs.statSync(socket).mode & 0o777;
+out.signals = {
+  SIGTERM: process.listeners("SIGTERM").length,
+  SIGINT: process.listeners("SIGINT").length,
+  SIGHUP: process.listeners("SIGHUP").length,
+};
+out.ping = await ask("ping\\n");
+out.probeA = await ask("probe ses_root_a\\n");
+out.probeB = await ask("probe ses_root_b\\n");
+out.probeC = await ask("probe ses_root_c\\n");
+out.probeChild = await ask("probe ses_child_a\\n");
+out.probeArch = await ask("probe ses_arch_a\\n");
+out.probeUnbooted = await ask("probe ses_unbooted\\n");
+out.probeStale = await ask("probe ses_missing\\n");
+out.ckptA = await ask("checkpoint ses_root_a\\n");
+out.deliverA = await deliver("boundary", "ses_root_a", "[bellhop bh_dup from s] same");
+out.deliverB = await deliver("interrupt", "ses_root_b", "[bellhop bh_b from s] for B");
+out.deliverC = await deliver("boundary", "ses_root_c", "[bellhop bh_c from s] for C");
+// Held turn: still in inbox, prior identical text must NOT confirm
+out.confirmAHeld = await confirm("ses_root_a", { after_id: "msg_a0", native_id: "msg_1", envelope: "[bellhop bh_dup from s] same" });
+// Commit inbox for A and confirm
+committed.get("ses_root_a").push(...inbox.get("ses_root_a"));
+out.confirmAAbsorbed = await confirm("ses_root_a", { after_id: "msg_a0", native_id: "msg_1", envelope: "[bellhop bh_dup from s] same" });
+// Compaction drops after_id: succeeds with native_id, fails closed without native_id
+committed.set("ses_root_a", [{ id: "msg_1", type: "user", text: "[bellhop bh_dup from s] same" }]);
+out.confirmACompactedWithId = await confirm("ses_root_a", { after_id: "msg_a0", native_id: "msg_1", envelope: "[bellhop bh_dup from s] same" });
+out.confirmACompactedNoId = await confirm("ses_root_a", { after_id: "msg_a0", native_id: null, envelope: "[bellhop bh_dup from s] same" });
+// Post-prompt unexpected reply shape stays ok with null id/session (Python maps to unknown/sent)
+out.deliverOdd = await deliver("boundary", "ses_odd_reply", "[bellhop bh_o from s] odd");
+// Dispose dir1: socket stays alive for dir2, dir1 roots become inactive_location
+h1.dispose();
+out.afterDispose1Exists = fs.existsSync(socket);
+out.probeAAfterDispose1 = await ask("probe ses_root_a\\n");
+out.probeCAfterDispose1 = await ask("probe ses_root_c\\n");
+// Dispose dir2: socket is removed cleanly
+h2.dispose();
+out.afterDispose2Exists = fs.existsSync(socket);
+out.prompts = prompts;
+console.log(JSON.stringify(out));
+process.exit(0);
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_opencode_plugin_handles_multi_root_held_turn_multi_location_and_signals(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    runtime = short_tmp / "rt"
+    dir1 = tmp_path / "loc1"
+    dir2 = tmp_path / "loc2"
+    dir1.mkdir()
+    dir2.mkdir()
+    script = tmp_path / "fake-opencode.mjs"
+    script.write_text(FAKE_OPENCODE)
+    try:
+        result = subprocess.run(
+            [str(NODE), str(script), str(OPENCODE_PLUGIN), str(dir1), str(dir2)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env={**os.environ, "BELLHOP_RUNTIME_DIR": str(runtime)},
+        )
+        assert result.returncode == 0, result.stderr
+        out = json.loads(result.stdout.strip().splitlines()[-1])
+        assert out["mode"] == 0o600
+        assert out["signals"] == {"SIGTERM": 0, "SIGINT": 0, "SIGHUP": 0}
+        assert '"harness":"opencode"' in out["ping"]
+        assert '"locations":2' in out["ping"]
+        assert out["probeA"].startswith("ok root ")
+        assert out["probeB"].startswith("ok root ")
+        assert out["probeC"].startswith("ok root ")
+        assert out["probeChild"] == "error child_session ses_root_a\n"
+        assert out["probeArch"] == "error archived_session ses_arch_a\n"
+        assert out["probeUnbooted"].startswith("error inactive_location ")
+        assert out["probeStale"] == "error session_not_found ses_missing\n"
+        assert out["ckptA"] == 'ok checkpoint {"count":1,"last_id":"msg_a0"}\n'
+        assert out["deliverA"] == 'ok {"delivery":"queue","id":"msg_1","session":"ses_root_a"}\n'
+        assert out["deliverB"] == 'ok {"delivery":"steer","id":"msg_2","session":"ses_root_b"}\n'
+        assert out["deliverC"] == 'ok {"delivery":"queue","id":"msg_3","session":"ses_root_c"}\n'
+        assert out["confirmAHeld"] == 'ok {"confirmed":false}\n'
+        assert out["confirmAAbsorbed"] == 'ok {"confirmed":true,"id":"msg_1"}\n'
+        assert out["confirmACompactedWithId"] == 'ok {"confirmed":true,"id":"msg_1"}\n'
+        assert out["confirmACompactedNoId"] == 'ok {"confirmed":false}\n'
+        assert out["deliverOdd"] == 'ok {"delivery":"queue","id":null,"session":null}\n'
+        assert out["afterDispose1Exists"] is True
+        assert out["probeAAfterDispose1"].startswith("error inactive_location ")
+        assert out["probeCAfterDispose1"].startswith("ok root ")
+        assert out["afterDispose2Exists"] is False
+        assert [(p["dir"], p["sessionID"], p["delivery"]) for p in out["prompts"]] == [
+            (str(dir1), "ses_root_a", "queue"),
+            (str(dir1), "ses_root_b", "steer"),
+            (str(dir2), "ses_root_c", "queue"),
+            (str(dir1), "ses_odd_reply", "queue"),
+        ]
+    finally:
+        shutil.rmtree(runtime, ignore_errors=True)
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_the_opencode_plugin_does_not_keep_host_alive_or_alter_sigterm(
+    tmp_path: Path, short_tmp: Path
+) -> None:
+    runtime = short_tmp / "rt"
+    loc = tmp_path / "loc"
+    loc.mkdir()
+    # 1. Server is unref'd so a host with no other handles exits on its own and unlinks its socket.
+    unref_script = tmp_path / "unref.mjs"
+    unref_script.write_text(
+        "const mod = await import(process.argv[2]);"
+        "await mod.default.setup({ location: { directory: process.argv[3] }, "
+        "session: { get: async () => ({ id: 'ses_1' }), prompt: async () => ({}), context: async () => [] } });"
+        "await new Promise((r) => setTimeout(r, 150));"
+    )
+    res_unref = subprocess.run(
+        [str(NODE), str(unref_script), str(OPENCODE_PLUGIN), str(loc)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+        env={**os.environ, "BELLHOP_RUNTIME_DIR": str(runtime)},
+    )
+    assert res_unref.returncode == 0, res_unref.stderr
+    assert list(runtime.glob("opencode-*.sock")) == []
+
+    # 2. SIGTERM terminates the host with default signal disposition (never swallowed).
+    sig_script = tmp_path / "sig.mjs"
+    sig_script.write_text(
+        "const mod = await import(process.argv[2]);"
+        "await mod.default.setup({ location: { directory: process.argv[3] }, "
+        "session: { get: async () => ({ id: 'ses_1' }), prompt: async () => ({}), context: async () => [] } });"
+        "console.log('ready');"
+        "setInterval(() => {}, 1000);"
+    )
+    with subprocess.Popen(
+        [str(NODE), str(sig_script), str(OPENCODE_PLUGIN), str(loc)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "BELLHOP_RUNTIME_DIR": str(runtime)},
+    ) as proc:
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == "ready"
+        proc.send_signal(signal.SIGTERM)
+        code = proc.wait(timeout=10)
+    assert code == -signal.SIGTERM
+    shutil.rmtree(runtime, ignore_errors=True)

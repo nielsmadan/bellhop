@@ -1,4 +1,4 @@
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -7,6 +7,7 @@ from bellhop.models import Binding, Session
 from bellhop.transcripts.claude import ClaudeTranscripts
 from bellhop.transcripts.codex import CodexTranscripts
 from bellhop.transcripts.common import Reported, nothing_reported
+from bellhop.transcripts.opencode import CheckpointFn, ConfirmFn, OpenCodeTranscripts
 from bellhop.transcripts.pi import PiTranscripts
 
 
@@ -35,6 +36,8 @@ class ReaderSetup:
     fake: bool = False
     reported: Reported = nothing_reported
     codex_home: Path | None = None
+    opencode_checkpoint: CheckpointFn | None = None
+    opencode_confirm: ConfirmFn | None = None
 
 
 class PlainTranscripts:
@@ -72,9 +75,11 @@ def reader_finder(setup: ReaderSetup) -> ReaderFinder:
     if setup.fake:
         plain = PlainTranscripts()
         return lambda session, binding: plain
-    readers: Mapping[str, TranscriptReader] = {
+    readers: dict[str, TranscriptReader] = {
         "pi": PiTranscripts(setup.pi_agent_dir, setup.reported),
         "codex": CodexTranscripts(setup.codex_home),
         "claude": ClaudeTranscripts(setup.reported),
     }
+    if setup.opencode_checkpoint is not None and setup.opencode_confirm is not None:
+        readers["opencode"] = OpenCodeTranscripts(setup.opencode_checkpoint, setup.opencode_confirm)
     return lambda session, binding: readers.get(session.harness)

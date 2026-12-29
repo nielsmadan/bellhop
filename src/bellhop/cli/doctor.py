@@ -26,6 +26,9 @@ from bellhop.routes.antigravity import UNREACHABLE_KINDS, AntigravityRoute
 from bellhop.routes.claude import SOCKET_ROUTE, ClaudeRoute
 from bellhop.routes.codex import SESSION_SOCKETS
 from bellhop.routes.endpoint import PING_SECONDS, EndpointKind
+from bellhop.routes.opencode import NAME as OPENCODE_ROUTE
+from bellhop.routes.opencode import SETUP_HINT as OPENCODE_SETUP
+from bellhop.routes.opencode import OpenCodeRoute
 from bellhop.routes.unix import SOCKET_PATH_LIMIT, WIRE, Pong, endpoint_path, ping
 from bellhop.runtime import PRIVATE_MODE, resolve_runtime_dir
 from bellhop.store import SCHEMA_VERSION, orphaned, prune, schema_version
@@ -33,7 +36,7 @@ from bellhop.targets import binding_for
 from bellhop.wiring import fake_routes
 
 PRUNE_AGE = timedelta(days=30)
-LONGEST_HARNESS = "claude"
+LONGEST_HARNESS = "opencode"
 LONGEST_PID = 99_999 if sys.platform == "darwin" else 4_194_304
 NEWER_WIRE = "upgrade bellhop to match the integration"
 UNVERSIONED_WIRE = 1
@@ -222,6 +225,34 @@ def _antigravity(ctx: Context) -> Check | None:
     return Check(name, True, detail)
 
 
+def _opencode(ctx: Context) -> Check | None:
+    try:
+        listed = [s for s in ctx.sessions.sessions if s.harness == "opencode"]
+    except BellhopError:
+        return None
+    if not listed:
+        return None
+    name = f"{OPENCODE_ROUTE} sessions"
+    try:
+        routes = [(s, ctx.wiring.untraced(s, None)) for s in listed]
+        found = [
+            (session, route.lookup(session))
+            for session, route in routes
+            if isinstance(route, OpenCodeRoute)
+        ]
+    except BellhopError as error:
+        return Check(name, False, str(error))
+    problems = [f"{s.session_id}: {hit.detail}" for s, hit in found if hit.state == "broken"]
+    if problems:
+        return Check(name, False, "; ".join(problems))
+    reachable = sum(hit.state == "answers" for _, hit in found)
+    detail = f"opencode sessions: {len(found)}, reachable: {reachable}"
+    unpublished = len(found) - reachable
+    if unpublished:
+        detail += f"; {unpublished} have no plugin socket ({OPENCODE_SETUP})"
+    return Check(name, True, detail)
+
+
 def _hls(ctx: Context) -> Check:
     try:
         count = len(ctx.sessions.sessions)
@@ -362,7 +393,8 @@ def run_checks(ctx: Context) -> tuple[list[Check], Path | None]:
         checks += [check for check in found if check is not None]
     peers = _peer_sockets(ctx) if store.ok else None
     antigravity = _antigravity(ctx)
-    extra = (check for check in (peers, antigravity) if check is not None)
+    opencode = _opencode(ctx)
+    extra = (check for check in (peers, antigravity, opencode) if check is not None)
     return [*checks, *extra], runtime_path
 
 

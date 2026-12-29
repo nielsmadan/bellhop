@@ -1,7 +1,7 @@
 # bellhop
 
 Deliver a short message into a running coding-agent session (Claude Code, Codex, Pi,
-Antigravity) through that harness's own in-process route, at one of three urgency levels, and start a stopped agent when
+Antigravity, OpenCode) through that harness's own in-process route, at one of three urgency levels, and start a stopped agent when
 asked.
 
 - **Claude Code** through bellhop's relay, an MCP server you add once, or with no relay when
@@ -12,6 +12,7 @@ asked.
 - **Pi** through bellhop's Pi extension.
 - **Antigravity** (`agy`) through the language server an interactive agy session runs; nothing
   to install. bellhop cannot confirm these messages, so they stay `sent`.
+- **OpenCode** through bellhop's opt-in OpenCode v2 plugin (`bellhop integration show opencode`).
 
 bellhop learns which sessions are live from
 [hooklinesinker](https://github.com/nielsmadan/hooklinesinker), confirms delivery from the
@@ -40,8 +41,8 @@ bellhop whoami [--json]
 bellhop agents [--read-only] [--json]
 bellhop bind <agent> [--json]                       # bind the calling session to a name
 bellhop launch <agent> [--prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
-bellhop integration show <claude|codex|pi|antigravity|skill> [--json]   # what to install, and where
-bellhop integration export <claude|pi|skill> --to DIR   # copy the Pi extension, Claude's MCP config or the skill to DIR
+bellhop integration show <claude|codex|opencode|pi|antigravity|skill> [--json]   # what to install, and where
+bellhop integration export <claude|opencode|pi|skill> --to DIR   # copy the Pi extension, OpenCode plugin, Claude's MCP config or the skill to DIR
 bellhop codex [CODEX ARGUMENTS...]                  # start codex so that bellhop can reach the session
 bellhop doctor [--prune] [--json]
 bellhop log [TEXT...] [-n N] [--errors] [--json]    # what bellhop did lately, from its trace file

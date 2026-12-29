@@ -4,8 +4,8 @@ This file is the canonical coding-agent guidance for bellhop.
 
 ## Project
 
-bellhop is a Python 3.13 CLI that delivers a short text into a running Claude Code, Codex, Pi or
-Antigravity session through that harness's own in-process route. hooklinesinker (hls) is its only source of
+bellhop is a Python 3.13 CLI that delivers a short text into a running Claude Code, Codex, Pi,
+Antigravity or OpenCode session through that harness's own in-process route. hooklinesinker (hls) is its only source of
 live sessions and their state. `README.md` gives the CLI synopsis and `docs/user/` the public
 contract (`docs/user/json.md` for every `--json` object); the accepted foundations are in
 [ADR 0001](docs/decisions/0001-foundations.md). `skills/bellhop/SKILL.md` is the agent-facing
@@ -35,10 +35,10 @@ dependencies and repository hooks; it does not install `bellhop` globally. The p
 `just check-static` and `just coverage` through `curtains run`, so pushing needs `curtains` on
 `PATH` and lets `just release` skip checks the push already passed. `just typescript`
 (run by `test`, `check` and `coverage`) installs TypeScript, Pi's types and `@types/node` into
-`.cache/typescript` for the Pi extension type-check; it needs npm and the network until that cache
-is filled, and the type-check test skips only where node is missing.
+`.cache/typescript` for the Pi and OpenCode TypeScript type-checks; it needs npm and the network until that cache
+is filled, and the type-check tests skip only where node is missing.
 `just package-check` builds the wheel (uv cache in `.cache/uv`) and checks it carries the Pi
-extension and Claude's MCP config. Release tooling (`just release`, `check-dist`, formula checks) is
+extension, OpenCode plugin and Claude's MCP config. Release tooling (`just release`, `check-dist`, formula checks) is
 in [docs/release.md](docs/release.md).
 
 ## Architecture
@@ -75,8 +75,9 @@ in [docs/release.md](docs/release.md).
   and ADRs [0004](docs/decisions/0004-codex-now.md) (Codex `now`),
   [0007](docs/decisions/0007-codex-session-servers.md) (Codex session servers),
   [0008](docs/decisions/0008-claude-socket.md) (Claude socket fallback),
-  [0009](docs/decisions/0009-antigravity-route.md) (Antigravity language server) and
-  [0010](docs/decisions/0010-holding-idle-texts.md) (holding `idle` texts).
+  [0009](docs/decisions/0009-antigravity-route.md) (Antigravity language server),
+  [0010](docs/decisions/0010-holding-idle-texts.md) (holding `idle` texts) and
+  [0013](docs/decisions/0013-opencode-route.md) (OpenCode v2 plugin).
 - `wiring`: turns env and config into route/reader setups (`wire(env, config) -> Wiring`) for
   `cli/context` and `drain`. `homes_env` resolves Codex/Claude homes from a configured agent's
   `env`, else from the session's transcript path (`session_homes`).
@@ -89,8 +90,10 @@ in [docs/release.md](docs/release.md).
   [ADR 0007](docs/decisions/0007-codex-session-servers.md)). `readiness` mirrors `testing/screens`
   and is pinned by a parity test. `store.begin_start`/`finish_start`/`fail_start` update the
   binding and initial `launch` message together.
-- `_integrations/pi/bellhop.ts`: Pi extension shipped in the wheel (`bellhop integration show/export
-  pi`). Its runtime-dir choice mirrors `runtime.runtime_dir` and is pinned by a parity test.
+- `_integrations/pi/bellhop.ts` and `_integrations/opencode/bellhop.ts`: Pi extension and OpenCode
+  v2 plugin shipped in the wheel (`bellhop integration show/export pi|opencode`). Both mirror
+  `runtime.runtime_dir` (pinned by parity tests); OpenCode's plugin runs multi-root over
+  `opencode-<pid>.sock` without signal handlers (`routes/opencode.py`, `transcripts/opencode.py`).
 - `relay`: Claude stdio MCP server (`bellhop _relay`, no tools; [ADR 0005](docs/decisions/0005-claude-relay.md),
   [docs/reference/routes.md](docs/reference/routes.md)). Holds `claude-<pid>.lock`, reads
   `$CLAUDE_CONFIG_DIR/sessions/<pid>.json` per request, refuses mismatched sessions, and cleans up

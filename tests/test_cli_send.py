@@ -49,11 +49,15 @@ from conftest import (
     CLAUDE_SESSION,
     DUP1,
     NOW,
+    OPENCODE_ROOT_A,
+    OPENCODE_ROOT_B,
     Bell,
     FakeHls,
+    FakeOpenCodePlugin,
     append_native_input,
     check_golden,
     make_message,
+    opencode_plugin_server,
     payload_message,
     pong_line,
     pong_server,
@@ -1615,3 +1619,141 @@ def test_codex_pi_and_claude_sandbox_refusals_keep_urgency(
     )
     assert len(payload["warnings"]) == 1
     assert "sandbox refused the route" in payload["warnings"][0]
+
+
+def test_session_only_opencode_delivery_confirms_distinct_roots_and_rejects_stale(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    short_tmp: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid = os.getpid()
+    runtime = short_tmp / "rt"
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                "opencode",
+                OPENCODE_ROOT_A,
+                session={"id": OPENCODE_ROOT_A, "cwd": "/work", "transcriptPath": None},
+                process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"},
+            ),
+            FakeHls.record(
+                "opencode",
+                OPENCODE_ROOT_B,
+                session={"id": OPENCODE_ROOT_B, "cwd": "/work", "transcriptPath": None},
+                process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"},
+            ),
+        ]
+    )
+    fake = FakeOpenCodePlugin(auto_commit=True)
+    fake.add_root(OPENCODE_ROOT_A, initial=[("msg_a0", "init A")])
+    fake.add_root(OPENCODE_ROOT_B, initial=[("msg_b0", "init B")])
+
+    with opencode_plugin_server(runtime, fake):
+        code_a = main(
+            [
+                "send",
+                "--session-only",
+                OPENCODE_ROOT_A,
+                "alpha body",
+                "--from",
+                "tester",
+                "--confirm",
+                "2",
+                "--json",
+            ]
+        )
+        out_a = json.loads(capsys.readouterr().out)
+        code_b = main(
+            [
+                "send",
+                "--session-only",
+                OPENCODE_ROOT_B,
+                "beta body",
+                "--from",
+                "tester",
+                "--confirm",
+                "2",
+                "--json",
+            ]
+        )
+        out_b = json.loads(capsys.readouterr().out)
+        code_stale = main(
+            ["send", "--session-only", "ses_stale_missing", "nope", "--from", "tester", "--json"]
+        )
+        out_stale = json.loads(capsys.readouterr().out)
+
+    msg_a = payload_message(out_a)
+    msg_b = payload_message(out_b)
+    target_a = msg_a["target"]
+    target_b = msg_b["target"]
+    assert isinstance(target_a, dict) and isinstance(target_b, dict)
+    assert (code_a, msg_a["state"], msg_a["route"]) == (0, "confirmed", "opencode-plugin")
+    assert (code_b, msg_b["state"], msg_b["route"]) == (0, "confirmed", "opencode-plugin")
+    assert target_a["process_generation"] == {
+        "pid": pid,
+        "started_at": "2026-11-13T09:00:00Z",
+    }
+    assert target_b["process_generation"] == {
+        "pid": pid,
+        "started_at": "2026-11-13T09:00:00Z",
+    }
+    assert (code_stale, out_stale["error"]["code"]) == (3, "target_not_found")
+    assert "alpha body" in fake.committed[OPENCODE_ROOT_A][-1]["text"]
+    assert "beta body" in fake.committed[OPENCODE_ROOT_B][-1]["text"]
+    assert "beta body" not in fake.committed[OPENCODE_ROOT_A][-1]["text"]
+    assert "alpha body" not in fake.committed[OPENCODE_ROOT_B][-1]["text"]
+
+
+def test_opencode_send_confirm_warns_immediately_when_checkpoint_is_unavailable(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    short_tmp: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid = os.getpid()
+    runtime = short_tmp / "rt"
+    monkeypatch.setenv("BELLHOP_RUNTIME_DIR", str(runtime))
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                "opencode",
+                OPENCODE_ROOT_A,
+                session={"id": OPENCODE_ROOT_A, "cwd": "/work", "transcriptPath": None},
+                process={"pid": pid, "startedAt": "2026-11-13T09:00:00Z"},
+            )
+        ]
+    )
+    fake = FakeOpenCodePlugin(auto_commit=True)
+    fake.add_root(OPENCODE_ROOT_A, initial=[("msg_a0", "init A")])
+    original_answer = fake.answer
+
+    def fail_checkpoint(header: str, body: str) -> bytes | None:
+        if header.startswith("checkpoint "):
+            return b"error context_unavailable\n"
+        return original_answer(header, body)
+
+    monkeypatch.setattr(fake, "answer", fail_checkpoint)
+
+    with opencode_plugin_server(runtime, fake):
+        code = main(
+            [
+                "send",
+                "--session-only",
+                OPENCODE_ROOT_A,
+                "no checkpoint body",
+                "--from",
+                "tester",
+                "--confirm",
+                "5",
+                "--json",
+            ]
+        )
+        out = json.loads(capsys.readouterr().out)
+
+    msg = payload_message(out)
+    assert (code, msg["state"]) == (0, "sent")
+    assert out["warnings"] == [
+        "cannot confirm: no usable pre-push transcript checkpoint for this session"
+    ]

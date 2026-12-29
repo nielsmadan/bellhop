@@ -19,10 +19,12 @@ from bellhop.routes.claude import CONFIG_DIR_ENV as CLAUDE_DIR_ENV
 from bellhop.routes.claude import DEFAULT_CONFIG_DIR as CLAUDE_DEFAULT_DIR
 from bellhop.routes.codex import Probes
 from bellhop.routes.endpoint import EndpointRoute, Pongs
+from bellhop.routes.opencode import OpenCodeProbes, OpenCodeRoute
 from bellhop.runtime import resolve_runtime_dir
 from bellhop.trace import Emit, quiet
 from bellhop.transcripts import ReaderFinder, ReaderSetup, TranscriptReader, reader_finder
 from bellhop.transcripts.common import Reported
+from bellhop.transcripts.opencode import OpenCodeReader
 
 PI_AGENT_DIR_ENV = "PI_CODING_AGENT_DIR"
 CODEX_HOME_ENV = "CODEX_HOME"
@@ -150,6 +152,23 @@ class TracedReader:
             )
         return found
 
+    def checkpoint(self, session: Session) -> tuple[int, str | None] | None:
+        return self.reader.checkpoint(session) if isinstance(self.reader, OpenCodeReader) else None
+
+    def confirm(self, session: Session, cursor: str, envelope: str) -> bool:
+        if not isinstance(self.reader, OpenCodeReader):
+            return False
+        found = self.reader.confirm(session, cursor, envelope)
+        if found:
+            self.emit(
+                "seen",
+                message=message_id(envelope),
+                session=session.session_id,
+                harness=session.harness,
+                transcript="",
+            )
+        return found
+
 
 def traced_routes(routes: RouteFinder, emit: Emit) -> RouteFinder:
     probed: Probed = {}
@@ -251,6 +270,8 @@ def wire(
     fake = fake_routes(env)
     pongs = Pongs(on_refusal=on_refusal)
     endpoints = endpoint_routes(runtime, pongs)
+    opencode_probes = OpenCodeProbes(on_refusal=on_refusal)
+    opencode_route = OpenCodeRoute(runtime, opencode_probes)
     routes = route_finder(
         RouteSetup(
             runtime_dir=runtime,
@@ -266,6 +287,8 @@ def wire(
             ),
             antigravity_daemon_dir=lambda session: antigravity_daemon_dir(env, session),
             antigravity_lookups=Lookups(on_refusal=on_refusal),
+            opencode_probes=opencode_probes,
+            opencode_route=opencode_route,
             on_refusal=on_refusal,
         )
     )
@@ -274,7 +297,14 @@ def wire(
     @cache
     def finder(pi_dir: Path | None, codex: Path | None) -> ReaderFinder:
         return reader_finder(
-            ReaderSetup(pi_dir, fake=bool(fake), reported=reported, codex_home=codex)
+            ReaderSetup(
+                pi_dir,
+                fake=bool(fake),
+                reported=reported,
+                codex_home=codex,
+                opencode_checkpoint=opencode_route.checkpoint,
+                opencode_confirm=opencode_route.confirm,
+            )
         )
 
     def readers(session: Session, binding: Binding | None) -> TranscriptReader | None:

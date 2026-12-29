@@ -65,8 +65,10 @@ from bellhop.models import (
 from bellhop.paths import state_dir
 from bellhop.routes.codex import CodexRoute, Probes
 from bellhop.routes.fake import FakeRoute
+from bellhop.routes.opencode import OpenCodeProbes, OpenCodeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
+    REPLACED_DETAIL,
     Push,
     begin_start,
     claim,
@@ -83,15 +85,21 @@ from bellhop.tmux import Tmux
 from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
 from bellhop.transcripts.codex import CodexTranscripts
+from bellhop.transcripts.opencode import OpenCodeTranscripts
 from conftest import (
     FAKE_HLS,
     NOW,
+    OPENCODE_ROOT_A,
+    OPENCODE_ROOT_B,
     STARTED,
     Bell,
     FakeHls,
+    FakeOpenCodePlugin,
     FakeTmux,
     make_message,
     make_session,
+    opencode_plugin_server,
+    opencode_session,
     payload_message,
     require_detached_signal,
 )
@@ -3221,3 +3229,51 @@ def test_waiter_behaviour_on_release_ready_and_timeout() -> None:
         is False
     )
     assert len(sleeps) == 3
+
+
+def test_drainer_confirms_opencode_roots_and_fails_deleted_root_on_shared_pid(
+    world: World, short_tmp: Path
+) -> None:
+    runtime = short_tmp / "rt"
+    fake = FakeOpenCodePlugin(auto_commit=False)
+    fake.add_root(OPENCODE_ROOT_A, initial=[("msg_a0", "init A")])
+    fake.add_root(OPENCODE_ROOT_B, initial=[("msg_b0", "init B")])
+    root_a = opencode_session(OPENCODE_ROOT_A)
+    root_b = opencode_session(OPENCODE_ROOT_B)
+    route = OpenCodeRoute(lambda: runtime, OpenCodeProbes(clock=lambda: 0.0))
+    reader = OpenCodeTranscripts(route.checkpoint, route.confirm)
+    world.sessions = [root_a, root_b]
+    deps = replace(world.deps, routes=lambda s, b: route, readers=lambda s, b: reader)
+    state = State()
+
+    msg_a = insert_message(
+        world.conn, make_message(1, harness="opencode", target=OPENCODE_ROOT_A, body="for A")
+    )
+    msg_b = insert_message(
+        world.conn, make_message(2, harness="opencode", target=OPENCODE_ROOT_B, body="for B")
+    )
+
+    with opencode_plugin_server(runtime, fake):
+        tick(deps, state)
+        assert get_message(world.conn, msg_a.id).state == "sent"
+        assert get_message(world.conn, msg_b.id).state == "sent"
+
+        fake.commit_inbox(OPENCODE_ROOT_A)
+        tick(deps, state)
+        assert get_message(world.conn, msg_a.id).state == "confirmed"
+        assert get_message(world.conn, msg_b.id).state == "sent"
+
+        fake.commit_inbox(OPENCODE_ROOT_B)
+        tick(deps, state)
+        assert get_message(world.conn, msg_b.id).state == "confirmed"
+
+        fake.roots.pop(OPENCODE_ROOT_A)
+        stale_a = insert_message(
+            world.conn,
+            make_message(3, harness="opencode", target=OPENCODE_ROOT_A, body="after delete"),
+        )
+        fresh_route = OpenCodeRoute(lambda: runtime, OpenCodeProbes(clock=lambda: 10.0))
+        fresh_deps = replace(deps, routes=lambda s, b: fresh_route)
+        tick(fresh_deps, state)
+        failed = get_message(world.conn, stale_a.id)
+        assert (failed.state, failed.detail) == ("failed", REPLACED_DETAIL)

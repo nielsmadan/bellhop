@@ -135,9 +135,11 @@ def _follow_app_server(
         return binding
     listed = next((s for s in sessions if s.session_id == binding.session_id), None)
     if listed is None:
-        detail = "thread no longer listed"
+        detail = (
+            "thread no longer listed" if binding.harness == "codex" else "session no longer listed"
+        )
     elif listed.pid is not None and not alive(listed.pid, listed.process_started_at, table):
-        detail = "app server exited"
+        detail = "app server exited" if binding.harness == "codex" else "server exited"
     else:
         current = replace(
             binding,
@@ -155,7 +157,7 @@ def _follow_app_server(
 def _follow(
     binding: Binding, sessions: Sequence[Session], table: ProcessTable, now: datetime
 ) -> Binding:
-    if binding.harness == "codex":
+    if binding.harness in ("codex", "opencode"):
         return _follow_app_server(binding, sessions, table, now)
     if binding.state == "failed":
         return binding
@@ -175,7 +177,10 @@ def _follow(
 
 
 def follows_processes(bindings: Sequence[Binding]) -> bool:
-    return any(b.state == "live" and (b.pid is not None or b.harness == "codex") for b in bindings)
+    return any(
+        b.state == "live" and (b.pid is not None or b.harness in ("codex", "opencode"))
+        for b in bindings
+    )
 
 
 def refresh_bindings(

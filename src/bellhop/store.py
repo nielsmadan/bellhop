@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sqlite3
@@ -40,6 +41,7 @@ ABANDONED_DETAIL = "start abandoned: the agent's binding changed while it was st
 OPENED_DETAIL = "prompt passed to tmux"
 LAUNCH_ROUTE = "launch"
 SETTLED_DETAIL = "settled before delivery"
+NATIVE_RECEIPT_HARNESSES = frozenset({"antigravity", "opencode"})
 
 V1 = (
     "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -434,7 +436,7 @@ def _message_source(conn: sqlite3.Connection) -> str:
 def _message(row: sqlite3.Row) -> Message:
     columns = row.keys()
     offset, transcript = row["transcript_offset"], row["transcript"]
-    if row["harness"] == "antigravity":
+    if row["harness"] in NATIVE_RECEIPT_HARNESSES:
         offset = row["root_offset"] if "root_offset" in columns else None
         transcript = row["root_path"] if offset is not None else None
     return Message(
@@ -601,7 +603,7 @@ def claim(conn: sqlite3.Connection, message_id: str, push: Push, now: datetime) 
         ):
             return False
         actual_harness = push.harness or prior.harness
-        native = actual_harness == "antigravity"
+        native = actual_harness in NATIVE_RECEIPT_HARNESSES
         conn.execute(
             """UPDATE messages SET state = 'sending', harness = ?, session_id = ?, route = ?,
             transcript_offset = ?, transcript = ?, sent_at = ? WHERE seq = ?""",
@@ -673,12 +675,43 @@ def record_outcome(
                 )
         else:
             finished = iso(now) if state == "failed" else None
-            conn.execute(
+            cursor = conn.execute(
                 """UPDATE messages SET state = ?, detail = ?, sent_at = ?, finished_at = ?
                 WHERE id = ? AND state = 'sending'""",
                 (state, result.detail, iso(now), finished, message_id),
             )
+            if (
+                cursor.rowcount == 1
+                and state == "sent"
+                and result.native_id is not None
+                and _has_receipts(conn)
+            ):
+                _attach_native_id(conn, message_id, result.native_id)
         return get_message(conn, message_id)
+
+
+def _attach_native_id(conn: sqlite3.Connection, message_id: str, native_id: str) -> None:
+    row = conn.execute(
+        """SELECT messages.seq, antigravity_receipts.transcript_prefix
+        FROM messages JOIN antigravity_receipts USING (seq)
+        WHERE messages.id = ? AND messages.harness = 'opencode'""",
+        (message_id,),
+    ).fetchone()
+    if row is None or not isinstance(row["transcript_prefix"], str):
+        return
+    try:
+        parsed = json.loads(row["transcript_prefix"])
+    except json.JSONDecodeError:
+        return
+    if not isinstance(parsed, dict) or "after_id" not in parsed:
+        return
+    updated = json.dumps(
+        {"after_id": parsed.get("after_id"), "native_id": native_id}, separators=(",", ":")
+    )
+    conn.execute(
+        "UPDATE antigravity_receipts SET transcript_prefix = ? WHERE seq = ?",
+        (updated, row["seq"]),
+    )
 
 
 def sweep_sending(conn: sqlite3.Connection, claimed_before: datetime) -> int:
@@ -761,7 +794,7 @@ def expire_sessions(conn: sqlite3.Connection, created_before: datetime, now: dat
 
 
 def _confirmable(source: str) -> str:
-    cursor = "(harness IS NOT 'antigravity' AND transcript_offset IS NOT NULL)"
+    cursor = "(harness IS NOT 'antigravity' AND harness IS NOT 'opencode' AND transcript_offset IS NOT NULL)"
     if source != "messages":
         cursor = f"({cursor} OR root_offset IS NOT NULL)"
     return f"state = 'sent' AND {cursor} AND session_id IS NOT NULL AND sent_at >= ?"
