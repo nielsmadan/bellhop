@@ -22,7 +22,7 @@ from bellhop.delivery import Channel, confirm_if_seen, push
 from bellhop.envelope import render
 from bellhop.errors import BellhopError
 from bellhop.jsonout import message_object
-from bellhop.models import Binding, Message, ProcessGeneration, PushResult
+from bellhop.models import Attempt, Binding, Message, ProcessGeneration, PushResult
 from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
@@ -33,6 +33,7 @@ from bellhop.store import (
     V3,
     Push,
     abandon_starts,
+    add_attempt,
     awaiting_confirmation,
     begin_start,
     bindings,
@@ -56,6 +57,7 @@ from bellhop.store import (
     open_start,
     pending_targets,
     prune,
+    read_attempt,
     read_listing,
     record_launch_server,
     record_outcome,
@@ -1262,3 +1264,124 @@ def test_settling_waits_for_a_claim_in_progress(tmp_path: Path) -> None:
     settler.join(timeout=30)
 
     assert [m.state for m in answers] == ["sending"]
+
+
+def test_read_attempt_reads_wal_store_without_copying_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "bellhop.sqlite")
+    attempt = Attempt(
+        agent="coder",
+        attempt_id="a1",
+        harness="codex",
+        state="starting",
+        session_id=None,
+        marker="[bellhop-start 0011]",
+        app_server_socket=str(tmp_path / "codex-coder-0123abcd.sock"),
+        deadline=NOW + timedelta(seconds=60),
+        announced_at=NOW,
+    )
+    assert add_attempt(conn, attempt, NOW) is None
+
+    def fail_copy(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("read_attempt should not copy the store")
+
+    monkeypatch.setattr(store, "_copy_snapshot", fail_copy)
+
+    assert read_attempt(tmp_path, "coder", "a1") == attempt
+
+
+def test_read_attempt_falls_back_to_snapshot_on_readonly_cantinit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = connect(tmp_path / "bellhop.sqlite")
+    attempt = Attempt(
+        agent="coder",
+        attempt_id="a1",
+        harness="codex",
+        state="starting",
+        session_id=None,
+        marker="[bellhop-start 0011]",
+        app_server_socket=str(tmp_path / "codex-coder-0123abcd.sock"),
+        deadline=NOW + timedelta(seconds=60),
+        announced_at=NOW,
+    )
+    assert add_attempt(conn, attempt, NOW) is None
+
+    def cant_init(*_args: object, **_kwargs: object) -> Attempt | None:
+        error = sqlite3.OperationalError("readonly database")
+        error.sqlite_errorcode = sqlite3.SQLITE_READONLY_CANTINIT
+        raise error
+
+    monkeypatch.setattr(store, "_read_attempt_direct", cant_init)
+
+    assert read_attempt(tmp_path, "coder", "a1") == attempt
+
+
+def test_read_attempt_refuses_planted_wal_symlink(tmp_path: Path) -> None:
+    connect(tmp_path / "bellhop.sqlite").close()
+    target = tmp_path / "keep"
+    target.write_text("mine\n")
+    wal = tmp_path / "bellhop.sqlite-wal"
+    wal.unlink(missing_ok=True)
+    wal.symlink_to(target)
+
+    with pytest.raises(BellhopError) as caught:
+        read_attempt(tmp_path, "coder", "a1")
+
+    assert caught.value.code == "store_error"
+    assert target.read_text() == "mine\n"
+
+
+def test_prune_keeps_live_strict_attempt_provenance(tmp_path: Path) -> None:
+    conn = connect(tmp_path / "bellhop.sqlite")
+    sock = str(tmp_path / "codex-coder-0123abcd.sock")
+    live_attempt = Attempt(
+        agent="coder",
+        attempt_id="live-old",
+        harness="codex",
+        state="starting",
+        session_id=None,
+        marker="[bellhop-start 0011]",
+        app_server_socket=sock,
+        deadline=NOW + timedelta(seconds=60),
+        announced_at=NOW,
+    )
+    old_attempt = Attempt(
+        agent="other",
+        attempt_id="gone-old",
+        harness="codex",
+        state="failed",
+        session_id=None,
+        marker="[bellhop-start 0022]",
+        app_server_socket=str(tmp_path / "codex-other-deadbeef.sock"),
+        deadline=NOW + timedelta(seconds=60),
+        announced_at=NOW,
+    )
+    assert add_attempt(conn, live_attempt, NOW) is None
+    assert add_attempt(conn, old_attempt, NOW) is None
+    binding = Binding(
+        agent="coder",
+        harness="codex",
+        state="live",
+        session_id="t-live",
+        pid=None,
+        process_started_at=NOW,
+        app_server_socket=sock,
+        app_server_pid=123,
+        tmux_target=None,
+        cause="start live-old",
+        detail=None,
+        updated_at=NOW,
+    )
+    done = replace(live_attempt, state="live", session_id="t-live")
+    assert store.complete_attempt(
+        conn, live_attempt, done, held=None, binding=binding, clock=lambda: NOW
+    )
+
+    prune(conn, NOW + timedelta(days=40), NOW + timedelta(days=70))
+
+    found = get_binding(conn, "coder")
+    assert found is not None and found.pinned_socket is True
+    assert store.get_attempt(conn, "coder", "live-old") is not None
+    assert store.get_attempt(conn, "other", "gone-old") is None

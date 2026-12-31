@@ -40,7 +40,53 @@ the agent in the terminal it was called from:
 python3 external_start.py demo /usr/local/bin/start-claude --mcp-config bellhop-mcp.json
 ```
 
-`fail` and the deadline end only the attempt. They never stop a process, and neither does bellhop.
+For Codex, announce first (without `--session`), write **only a short public bootstrap phrase**
+starting with the returned `marker` (for example `<marker> read your instructions; a message
+follows`) to a regular file of at most 8,000 UTF-8 bytes, and run `bellhop codex-start` in your
+terminal. **Never put a queued message, private content or a secret in that file**: bellhop passes
+it to the configured Codex terminal as the final positional argument (`--remote unix://… -- <text>`),
+which is visible in the process list just as in `bellhop launch`. Bellhop keeps the text out of its
+own command line, errors, diagnostics and traces.
+
+```sh
+bellhop codex-start coder --attempt 7f3c --prompt-file ./bootstrap.txt
+```
+
+`bellhop codex-start`:
+
+- Requires an announced, unexpired, `starting` Codex attempt with a marker and an unused reserved
+  socket in the current runtime directory. It never creates an attempt, reuses a socket, falls back
+  to plain `codex`, or retries.
+- Uses the configured `command` and `server_command` (default `codex app-server`) unchanged and
+  refuses conflicting route overrides (`--remote`, `--no-daemon`, `--oss`, `--profile`, `-p`,
+  `--cloud` on `command`; `--listen`, `--stdio` on `server_command`) as well as a standalone `--`.
+- Passes **only the starter's environment** to both the app server and the terminal (it does not
+  merge `env` from `config.toml`).
+- Starts the dedicated app server first, verifies socket ownership, listener process group, and
+  WebSocket `initialize` / `thread/loaded/list` readiness within the shorter of 15 s and the
+  attempt's remaining deadline, re-checks the attempt's deadline and `starting` state, then opens
+  the foreground terminal under a per-reservation lock.
+- Leaves stdout to the foreground terminal (no `--json` flag); setup failures print a fixed
+  `bellhop: …` diagnostic on stderr and exit nonzero (`2` usage or `invalid_config`, `3`
+  `target_not_found` or `attempt_unknown`, `1` `attempt_expired`, `attempt_settled`,
+  `attempt_mismatch`, `start_in_progress`, `runtime_dir_unsafe` or `launch_failed`, `130`
+  interrupted). Use `bellhop start status --json` for machine-readable attempt state.
+- Watches the attempt until it reaches `live` (bound). If the server exits, the terminal exits
+  before binding, the attempt fails, or the deadline passes while the attempt is still `starting`
+  (including when it is only identified), `codex-start` stops only its own terminal and server
+  handles, removes only the exact socket entries it still owns, and exits nonzero. Once `live`, it
+  keeps delivery pinned to the attempt's reserved app server (never discovering another server),
+  forwards `SIGTERM` and `SIGHUP` to the terminal (stopping it if it does not leave), stops the
+  terminal if the owned server exits, stops the owned server when the terminal exits, and returns
+  the terminal's exit status.
+
+[`codex_external_start.py`](../examples/codex_external_start.py) is a standalone example that
+announces a Codex attempt, writes the public bootstrap file, runs `bellhop codex-start`, polls
+`start status`, confirms the session in hooklinesinker, and calls `start complete` (or `start fail`
+on early exit or timeout).
+
+`fail` and the deadline end only the attempt. They never stop a process, and `start` itself never
+does either (only `codex-start` stops the child handles it started).
 
 ## When a report is refused
 
@@ -64,7 +110,7 @@ attempt is still open, so report again or `fail` it; `live` means that your `com
 |---|---|
 | Claude, Pi | You choose the session ID, give it to `announce --session`, and start the harness with it (`--session-id`). An ID that already runs is refused |
 | Antigravity | `announce` returns a `marker`. The first text of the new conversation must begin with it. bellhop looks for it only in Antigravity sessions whose process started after the announcement, that run in the agent's configured `cwd` (when it has one) and that no other agent holds |
-| Codex | `announce` returns a `marker` in the same way, and bellhop looks for it only on an app server that belongs to this one attempt. That server needs a dedicated Codex wrapper, **which bellhop does not have yet**. Until then a Codex attempt can be announced but not completed; use `bellhop launch` for Codex agents |
+| Codex | `announce` returns a `marker` in the same way, and bellhop looks for it only on the app server reserved for this one attempt. Run [`bellhop codex-start`](#the-four-commands) after announcing to start the dedicated app server and configured terminal together (no plain fallback). `start complete` also verifies reachability on that reserved server only |
 
 The marker is evidence, not permission: `complete` also needs the ID of the session you checked, and
 refuses when the marker is in another session (`attempt_mismatch`) or in more than one

@@ -1,6 +1,7 @@
 import argparse
 from collections.abc import Callable, Mapping
 
+from bellhop.cli.codex_start import codex_start
 from bellhop.cli.context import Context
 from bellhop.cli.doctor import doctor
 from bellhop.cli.info import agents, bind, sessions, whoami
@@ -24,6 +25,7 @@ COMMANDS: Mapping[str, Callable[[argparse.Namespace, Context], int]] = {
     "agents": agents,
     "bind": bind,
     "launch": launch,
+    "codex-start": codex_start,
     "start announce": announce,
     "start status": start_status,
     "start complete": complete,
@@ -35,7 +37,7 @@ COMMANDS: Mapping[str, Callable[[argparse.Namespace, Context], int]] = {
 }
 
 
-OWN_DRAINER_CHECK = frozenset({"doctor", "settle"})
+NO_DRAINER_KICK = frozenset({"doctor", "settle", "codex-start"})
 
 
 def run(
@@ -48,7 +50,7 @@ def run(
     read_only = bool(getattr(args, "read_only", False))
     ctx = Context(env, caller_umask=caller_umask, trace=trace, read_only=read_only)
     try:
-        if not read_only and args.command not in OWN_DRAINER_CHECK:
+        if not read_only and args.command not in NO_DRAINER_KICK:
             ctx.kick()
         return command(args, ctx)
     finally:

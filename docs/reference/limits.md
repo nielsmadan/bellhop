@@ -50,8 +50,11 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
 
 ## Starts by another program
 
-- **A Codex start cannot be completed yet.** It needs a dedicated wrapper for its app server; until
-  there is one, use `bellhop launch` ([external starts](../user/external-starts.md#which-session-is-it)).
+- **A `codex-start` bootstrap phrase is visible in Codex's own process arguments.** Put only a
+  short public marker phrase (at most 8,000 UTF-8 bytes) in `--prompt-file`, never a queued message,
+  private content or a secret. `codex-start` passes only the starter's environment to both processes
+  (it does not merge `env` from `config.toml`), rejects conflicting route overrides, and never falls
+  back to plain `codex` ([external starts](../user/external-starts.md#which-session-is-it)).
 - **An older bellhop on the same store does not know start attempts.** Where its
   `launch` and `send --wake` would open a session, they stop with `internal_error` while one is open.
   Its `bind` is not refused; `start complete` then answers `already_running` ([ADR 0014](../decisions/0014-external-starts.md#older-builds-on-the-same-store)).

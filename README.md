@@ -43,6 +43,7 @@ bellhop bind <agent> [--json]                       # bind the calling session t
 bellhop launch <agent> [--prompt TEXT | --start-prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
 bellhop start announce <agent> --attempt ID --deadline TIME [--session ID] [--json]   # your program starts it
 bellhop start status|complete|fail <agent> --attempt ID [--session ID] [--reason TEXT] [--json]
+bellhop codex-start <agent> --attempt ID --prompt-file PATH   # dedicated server + terminal, no fallback
 bellhop integration show <claude|codex|opencode|pi|antigravity|skill> [--json]   # what to install, and where
 bellhop integration export <claude|opencode|pi|skill> --to DIR   # copy the Pi extension, OpenCode plugin, Claude's MCP config or the skill to DIR
 bellhop codex [CODEX ARGUMENTS...]                  # start codex so that bellhop can reach the session

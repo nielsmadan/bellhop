@@ -163,6 +163,8 @@ def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
     own = ("HOME", "PATH", "XDG_", "BELLHOP_", "FAKE_")
     for name in [name for name in os.environ if not name.startswith(own)]:
         monkeypatch.delenv(name)
+    cache_home = agents.tmp / "cache-home"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
     for name, value in CALLER_SECRETS.items():
         monkeypatch.setenv(name, value)
 
@@ -181,11 +183,13 @@ def test_the_launched_agent_gets_none_of_the_callers_session_or_key_variables(
         "XDG_CONFIG_HOME",
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
         "BELLHOP_RUNTIME_DIR",
         "BELLHOP_HOOKLINESINKER",
         "TERM",
         "CLAUDE_CONFIG_DIR",
     }
+    assert f"XDG_CACHE_HOME={cache_home}" in argv
     assert "CLAUDE_CONFIG_DIR=/fleet/cc" in argv
     secrets = set(CALLER_SECRETS) - {"LANG", "LC_CTYPE", "TMPDIR"}
     assert secrets.isdisjoint(fake_tmux.client_env())

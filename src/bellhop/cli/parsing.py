@@ -113,6 +113,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-wait", action="store_true", help="return once it is started, before it is ready"
     )
     _start_commands(commands)
+    codex_start = commands.add_parser(
+        "codex-start",
+        help="start a configured codex agent on its announced attempt's app server",
+        description=(
+            "Start a configured Codex terminal and its reserved app server for an announced "
+            "attempt. Never falls back to plain codex or retries. --prompt-file must hold only "
+            "a short public bootstrap text starting with the attempt's marker — never a queued "
+            "message, private content, or secret — because it is passed as Codex's positional "
+            "argument and is visible in the process list. Stdout belongs to the foreground TUI; "
+            "use `bellhop start status --json` for machine-readable attempt state."
+        ),
+        allow_abbrev=False,
+    )
+    codex_start.add_argument("agent", help="a configured codex agent name")
+    codex_start.add_argument(
+        "--attempt",
+        type=_attempt_id,
+        required=True,
+        metavar="ID",
+        help="the starter's unique id for this announced codex start",
+    )
+    codex_start.add_argument(
+        "--prompt-file",
+        required=True,
+        metavar="PATH",
+        help="file holding a short public bootstrap phrase starting with the attempt's marker",
+    )
     integration = commands.add_parser(
         "integration",
         help="show or export a harness integration",
@@ -247,13 +274,17 @@ def _options(argv: Sequence[str]) -> Sequence[str]:
     return argv[: argv.index("--")] if "--" in argv else argv
 
 
+def _first_command(options: Sequence[str]) -> str | None:
+    return next((arg for arg in options if not arg.startswith("-")), None)
+
+
 def json_requested(argv: Sequence[str]) -> bool:
-    return "--json" in _options(argv)
+    options = _options(argv)
+    return _first_command(options) != "codex-start" and "--json" in options
 
 
 def read_only_requested(argv: Sequence[str]) -> bool:
     options = _options(argv)
-    command = next((arg for arg in options if not arg.startswith("-")), None)
-    return command in {"agents", "sessions"} and any(
+    return _first_command(options) in {"agents", "sessions"} and any(
         arg.partition("=")[0] == READ_ONLY for arg in options
     )

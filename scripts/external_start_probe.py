@@ -34,6 +34,8 @@ from fake_app_server import app_server  # noqa: E402
 FAKES = ROOT / "tests" / "fakes"
 SOURCE = ROOT / "src"
 EXAMPLE = ROOT / "docs" / "examples" / "external_start.py"
+CODEX_EXAMPLE = ROOT / "docs" / "examples" / "codex_external_start.py"
+CODEX_BOOTSTRAP = "read your instructions; a message follows"
 WORK_TABLES = ("messages", "bindings", "start_attempts")
 CHILD_SECONDS = 10.0
 DRAINER_SECONDS = 30.0
@@ -43,6 +45,7 @@ CLAUDE = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 CODEX = "33333333-3333-4333-8333-333333333333"
 AGY = "44444444-4444-4444-8444-444444444444"
+CODEX_STRICT = "55555555-5555-4555-8555-555555555555"
 SESSION_VARIABLE = {
     "claude": "CLAUDE_CODE_SESSION_ID",
     "codex": "CODEX_THREAD_ID",
@@ -88,6 +91,8 @@ def end(child: subprocess.Popen[str]) -> bool:
                 child.wait(timeout=CHILD_SECONDS)
     if child.stdout is not None:
         child.stdout.close()
+    if child.stderr is not None:
+        child.stderr.close()
     return child.poll() is not None
 
 
@@ -156,6 +161,7 @@ class World:
         *argv: str,
         env: Mapping[str, str] | None = None,
         stdout: int | None = subprocess.PIPE,
+        stderr: int | None = None,
         pass_fds: Sequence[int] = (),
     ) -> subprocess.Popen[str]:
         child = subprocess.Popen(
@@ -164,6 +170,7 @@ class World:
             cwd=self.path,
             stdin=subprocess.DEVNULL,
             stdout=stdout,
+            stderr=stderr,
             text=True,
             pass_fds=pass_fds,
         )
@@ -569,6 +576,297 @@ def antigravity_marker(world: World) -> None:
         )
 
 
+def require_message(reply: dict[str, Any], what: str) -> dict[str, Any]:
+    message = reply.get("message")
+    if reply.get("status") != "ok" or not isinstance(message, dict):
+        raise Failed(f"{what} failed: {reply}")
+    return message
+
+
+def _write_codex_strict_fixtures(world: World) -> tuple[Path, Path, Path]:
+    server_script = world.path / "codex-fake-server.py"
+    tui_script = world.path / "codex-fake-tui.py"
+    tui_events = world.path / "codex-tui-events.jsonl"
+    server_script.write_text(
+        f"""import pathlib, sys, time
+sys.path.insert(0, {str(ROOT / "tests")!r})
+from fake_app_server import app_server
+listen = sys.argv[sys.argv.index("--listen") + 1].removeprefix("unix://")
+world = pathlib.Path({str(world.path)!r})
+stop = world / "codex-server-stop"
+marker_file = world / "codex-preview.txt"
+with app_server(pathlib.Path(listen), loaded=[{CODEX_STRICT!r}]) as server:
+    while not stop.exists():
+        if marker_file.exists():
+            server.previews[{CODEX_STRICT!r}] = marker_file.read_text()
+        turns = server.methods().count("turn/start")
+        if turns:
+            (world / "codex-server-turns").write_text(str(turns))
+        time.sleep(0.05)
+"""
+    )
+    tui_script.write_text(
+        f"""import json, pathlib, signal, sys, time
+world = pathlib.Path({str(world.path)!r})
+with pathlib.Path({str(tui_events)!r}).open("a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
+while not (world / "codex-tui-stop").exists():
+    time.sleep(0.05)
+"""
+    )
+    config = world.path / "config" / "bellhop" / "config.toml"
+    config.write_text(
+        config.read_text()
+        + f'\n[agents.coder_strict]\nharness = "codex"\ncwd = "{world.path}"\n'
+        + f"command = [{json.dumps(sys.executable)}, {json.dumps(str(tui_script))}]\n"
+        + f"server_command = [{json.dumps(sys.executable)}, {json.dumps(str(server_script))}]\n"
+    )
+    daemon_dir = world.path / f"codex-daemon-{os.getuid()}"
+    daemon_dir.mkdir(mode=0o700, exist_ok=True)
+    unrelated_target = daemon_dir / "ctrl.sock"
+    unrelated_sock = world.path / "rt" / "codex-unrelated-deadbeef.sock"
+    unrelated_sock.parent.mkdir(mode=0o700, exist_ok=True)
+    unrelated_sock.unlink(missing_ok=True)
+    unrelated_sock.symlink_to(unrelated_target)
+    return tui_events, unrelated_target, unrelated_sock
+
+
+def codex_start_flow(world: World) -> None:
+    real = {"BELLHOP_FAKE_ROUTES": ""}
+    tui_events, unrelated_target, unrelated_sock = _write_codex_strict_fixtures(world)
+    try:
+        with process() as owner, app_server(unrelated_target, loaded=[CODEX_STRICT]) as control:
+            world.check(
+                "unrelated control server is discoverable",
+                Path(os.readlink(unrelated_sock)).parent.name,
+                f"codex-daemon-{os.getuid()}",
+            )
+            world.show()
+            starter = world.own(
+                sys.executable, str(CODEX_EXAMPLE), "coder_strict", env=real, stdout=None
+            )
+            try:
+                world.check(
+                    "codex-start launched the configured tui",
+                    eventually(tui_events.exists, True, 15.0),
+                    True,
+                )
+                with contextlib.closing(sqlite3.connect(world.store)) as conn:
+                    row = conn.execute(
+                        "SELECT attempt_id, marker, app_server_socket FROM start_attempts WHERE agent = 'coder_strict'"
+                    ).fetchone()
+                if row is None:
+                    raise Failed("coder_strict attempt row missing from store")
+                attempt_id, marker, reserved = row
+                args = json.loads(tui_events.read_text().splitlines()[0])
+                world.check(
+                    "codex-start uses --remote <reserved> -- <bootstrap>",
+                    (args[:2], args[-2], args[-1]),
+                    (["--remote", f"unix://{reserved}"], "--", f"{marker} {CODEX_BOOTSTRAP}\n"),
+                )
+                before = world.start("status", "coder_strict", attempt_id, **real)["attempt"]
+                world.check(
+                    "unidentified before marker",
+                    (before["state"], before["session_id"]),
+                    ("starting", None),
+                )
+
+                def attempt_status() -> tuple[object, object]:
+                    attempt = world.start("status", "coder_strict", attempt_id, **real)["attempt"]
+                    return attempt["state"], attempt["session_id"]
+
+                (world.path / "codex-preview.txt").write_text(f"{marker} {CODEX_BOOTSTRAP}")
+                world.check(
+                    "identified before hls listing, not bound",
+                    eventually(attempt_status, ("starting", CODEX_STRICT), 10.0),
+                    ("starting", CODEX_STRICT),
+                )
+                rows = {row["agent"]: row for row in world.run("agents", env=real)["agents"]}
+                world.check(
+                    "identified attempt is not yet bound", rows["coder_strict"]["binding"], None
+                )
+                world.show(record(world, "codex", CODEX_STRICT, owner))
+                world.check(
+                    "complete binds exact codex thread",
+                    eventually(attempt_status, ("live", CODEX_STRICT), 15.0),
+                    ("live", CODEX_STRICT),
+                )
+                world.check(
+                    "reserved server received zero turns before send",
+                    (world.path / "codex-server-turns").exists(),
+                    False,
+                )
+                sent_reply = world.run(
+                    "send", "coder_strict", "strict hello", "--from", "probe", env=real
+                )
+                sent = require_message(sent_reply, "send to coder_strict")
+                world.check(
+                    "delivery uses codex-app-server",
+                    (sent["state"], sent["route"]),
+                    ("sent", "codex-app-server"),
+                )
+                world.check(
+                    "reserved server received one turn",
+                    eventually((world.path / "codex-server-turns").exists, True, 5.0),
+                    True,
+                )
+                world.check(
+                    "reserved server turn count is exactly one",
+                    (world.path / "codex-server-turns").read_text(),
+                    "1",
+                )
+                world.check(
+                    "unrelated control server received zero turns",
+                    control.methods().count("turn/start"),
+                    0,
+                )
+            finally:
+                (world.path / "codex-tui-stop").touch()
+                (world.path / "codex-server-stop").touch()
+                try:
+                    starter.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    starter.terminate()
+                    try:
+                        starter.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        starter.kill()
+                        starter.wait(timeout=5)
+                    if sys.exc_info()[0] is None:
+                        raise
+            world.check("codex example exits with tui", starter.returncode, 0)
+            world.check("reserved socket removed after exit", Path(reserved).exists(), False)
+            world.check("unrelated control server socket untouched", unrelated_sock.exists(), True)
+            lost = world.run(
+                "send", "coder_strict", "after server lost", "--from", "probe", env=real
+            )
+            world.check(
+                "lost reserved server fails closed without routing to control server",
+                (
+                    lost.get("status"),
+                    (lost.get("error") or {}).get("code"),
+                    control.methods().count("turn/start"),
+                ),
+                ("error", "no_route", 0),
+            )
+    finally:
+        unrelated_sock.unlink(missing_ok=True)
+
+
+def codex_start_failures(world: World) -> None:
+    real = {"BELLHOP_FAKE_ROUTES": ""}
+    tui_mark = world.path / "bad-tui-ran"
+    bad_tui = world.path / "bad-tui.py"
+    bad_tui.write_text(f"import pathlib; pathlib.Path({str(tui_mark)!r}).write_text('ran')\n")
+    bad_srv = world.path / "bad-srv.py"
+    bad_srv.write_text("import sys; sys.exit(5)\n")
+    sleep_mark = world.path / "sleep-tui-started"
+    sleep_tui = world.path / "sleep-tui.py"
+    sleep_tui.write_text(
+        f"import pathlib, signal, sys, time; pathlib.Path({str(sleep_mark)!r}).write_text('ran'); "
+        "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0)); time.sleep(30)\n"
+    )
+    ok_srv = world.path / "codex-fake-server.py"
+    config = world.path / "config" / "bellhop" / "config.toml"
+    config.write_text(
+        config.read_text()
+        + f'\n[agents.coder_fail]\nharness = "codex"\ncwd = "{world.path}"\n'
+        + f"command = [{json.dumps(sys.executable)}, {json.dumps(str(bad_tui))}]\n"
+        + f"server_command = [{json.dumps(sys.executable)}, {json.dumps(str(bad_srv))}]\n"
+        + f'\n[agents.coder_exp]\nharness = "codex"\ncwd = "{world.path}"\n'
+        + f"command = [{json.dumps(sys.executable)}, {json.dumps(str(sleep_tui))}]\n"
+        + f"server_command = [{json.dumps(sys.executable)}, {json.dumps(str(ok_srv))}]\n"
+    )
+    announced = world.start("announce", "coder_fail", "cf1", "--deadline", later(30), **real)[
+        "attempt"
+    ]
+    pf = world.path / "cf1.txt"
+    pf.write_text(f"{announced['marker']} {CODEX_BOOTSTRAP}\n")
+    proc = world.own(
+        str(world.path / "bin" / "bellhop"),
+        "codex-start",
+        "coder_fail",
+        "--attempt",
+        "cf1",
+        "--prompt-file",
+        str(pf),
+        env=real,
+    )
+    proc.communicate(timeout=30)
+    world.check(
+        "server failure exits nonzero without fallback",
+        (proc.returncode, tui_mark.exists()),
+        (1, False),
+    )
+    bad_pf = world.path / "cf1-bad.txt"
+    bad_pf.write_text(f"no marker {CODEX_BOOTSTRAP}\n")
+    proc2 = world.own(
+        str(world.path / "bin" / "bellhop"),
+        "codex-start",
+        "coder_fail",
+        "--attempt",
+        "cf1",
+        "--prompt-file",
+        str(bad_pf),
+        env=real,
+    )
+    proc2.communicate(timeout=30)
+    world.check(
+        "missing marker refused without fallback", (proc2.returncode, tui_mark.exists()), (1, False)
+    )
+    with contextlib.closing(sqlite3.connect(world.store)) as conn:
+        sock = Path(
+            conn.execute(
+                "SELECT app_server_socket FROM start_attempts WHERE agent = 'coder_fail' AND attempt_id = 'cf1'"
+            ).fetchone()[0]
+        )
+    sock.write_text("existing")
+    proc3 = world.own(
+        str(world.path / "bin" / "bellhop"),
+        "codex-start",
+        "coder_fail",
+        "--attempt",
+        "cf1",
+        "--prompt-file",
+        str(pf),
+        env=real,
+    )
+    proc3.communicate(timeout=30)
+    world.check(
+        "pre-existing socket untouched and refused",
+        (proc3.returncode, sock.read_text(), tui_mark.exists()),
+        (1, "existing", False),
+    )
+    exp = world.start("announce", "coder_exp", "ce1", "--deadline", later(5), **real)["attempt"]
+    exp_pf = world.path / "ce1.txt"
+    exp_pf.write_text(f"{exp['marker']} {CODEX_BOOTSTRAP}\n")
+    with contextlib.closing(sqlite3.connect(world.store)) as conn:
+        exp_sock = Path(
+            conn.execute(
+                "SELECT app_server_socket FROM start_attempts WHERE agent = 'coder_exp' AND attempt_id = 'ce1'"
+            ).fetchone()[0]
+        )
+    (world.path / "codex-server-stop").unlink(missing_ok=True)
+    proc4 = world.own(
+        str(world.path / "bin" / "bellhop"),
+        "codex-start",
+        "coder_exp",
+        "--attempt",
+        "ce1",
+        "--prompt-file",
+        str(exp_pf),
+        env=real,
+        stderr=subprocess.PIPE,
+    )
+    _, err4 = proc4.communicate(timeout=20)
+    world.check(
+        "uncompleted codex-start stops tui at deadline",
+        (proc4.returncode, sleep_mark.exists(), "deadline passed" in err4, exp_sock.exists()),
+        (1, True, True, False),
+    )
+
+
 def example_starter(world: World) -> None:
     script = world.path / "agent.py"
     script.write_text(FAKE_AGENT)
@@ -640,6 +938,8 @@ def exercise(world: World) -> None:
         ended_attempts,
         concurrent_announcements,
         codex_marker,
+        codex_start_flow,
+        codex_start_failures,
         antigravity_marker,
         example_starter,
         built_in_start,

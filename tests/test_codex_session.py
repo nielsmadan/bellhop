@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from bellhop import codex_session
+from bellhop.codes import STORE_ERROR
 from bellhop.codex_session import (
     parse,
     remove_socket,
@@ -24,6 +25,7 @@ from bellhop.codex_session import (
     stop,
     wait_for_socket,
 )
+from bellhop.errors import BellhopError
 from bellhop.identity import Proc
 from bellhop.models import Binding
 from bellhop.paths import state_dir
@@ -374,3 +376,387 @@ def test_a_tui_killed_by_a_signal_gives_the_shell_s_exit_code(tmp_path: Path) ->
     code = subprocess.run(argv, env=env(tmp_path), timeout=30, check=False).returncode
 
     assert code == 128 + signal.SIGKILL
+
+
+def test_is_reserved_socket_requires_runtime_dir_and_exact_pattern(tmp_path: Path) -> None:
+    rt = tmp_path / "rt"
+    assert codex_session.is_reserved_socket(rt, "coder", rt / "codex-coder-0123abcd.sock") is True
+    assert codex_session.is_reserved_socket(rt, "coder", rt / "codex-other-0123abcd.sock") is False
+    assert (
+        codex_session.is_reserved_socket(rt, "coder", tmp_path / "codex-coder-0123abcd.sock")
+        is False
+    )
+    assert codex_session.is_reserved_socket(rt, "coder", rt / "codex-coder-short.sock") is False
+
+
+def test_remove_strict_socket_noop_when_owned_is_none(tmp_path: Path) -> None:
+    other = tmp_path / "other.sock"
+    other.write_text("keep")
+    link = tmp_path / "codex-coder-0123abcd.sock"
+    link.symlink_to(other)
+
+    codex_session.remove_strict_socket(None, os.getuid())
+
+    assert link.is_symlink() is True
+    assert other.exists() is True
+
+
+def test_remove_strict_socket_retains_replaced_entries_and_removes_unchanged(
+    short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uid = os.getuid()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="") as directory:
+        daemon_root = Path(directory)
+        monkeypatch.setattr(codex_session, "DAEMON_ROOT", daemon_root)
+
+        # Replaced direct socket is retained (replace over live original to avoid inode reuse).
+        direct = short_tmp / "codex-coder-0123abcd.sock"
+        direct_new = short_tmp / "codex-coder-new.sock"
+        with socket.socket(socket.AF_UNIX) as sock1, socket.socket(socket.AF_UNIX) as sock2:
+            sock1.bind(str(direct))
+            owned_direct = codex_session.snapshot_owned_socket(direct, uid)
+            sock2.bind(str(direct_new))
+            os.replace(direct_new, direct)
+            codex_session.remove_strict_socket(owned_direct, uid)
+            assert direct.exists() is True
+
+        # Replaced lock is retained; unchanged daemon symlink and target are removed.
+        link = short_tmp / "codex-coder-deadbeef.sock"
+        expected = hashlib.sha256(str(link.parent.resolve() / link.name).encode()).hexdigest()
+        target = daemon_root / f"codex-daemon-{uid}" / expected
+        target.parent.mkdir()
+        lock = target.with_name(f"{target.name}.lock")
+        lock.write_text("orig-lock")
+        lock_new = target.with_name("r.lock")
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(target))
+            link.symlink_to(target)
+            owned_link = codex_session.snapshot_owned_socket(link, uid)
+            assert owned_link is not None
+            lock_new.write_text("new-lock")
+            os.replace(lock_new, lock)
+            codex_session.remove_strict_socket(owned_link, uid)
+            assert (link.is_symlink(), target.exists(), lock.read_text()) == (
+                False,
+                False,
+                "new-lock",
+            )
+
+        # Replaced daemon target socket is retained; unchanged symlink is removed.
+        target_new = target.with_name("r.sock")
+        with socket.socket(socket.AF_UNIX) as sock, socket.socket(socket.AF_UNIX) as sock2:
+            sock.bind(str(target))
+            link.symlink_to(target)
+            owned_target = codex_session.snapshot_owned_socket(link, uid)
+            sock2.bind(str(target_new))
+            os.replace(target_new, target)
+            codex_session.remove_strict_socket(owned_target, uid)
+            assert (link.is_symlink(), target.exists()) == (False, True)
+        target.unlink()
+
+        # Replaced symlink itself is retained with its new target.
+        other = short_tmp / "replacement.sock"
+        other.write_text("keep")
+        link_new = short_tmp / "codex-coder-repl.sock"
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(target))
+            link.symlink_to(target)
+            owned_old = codex_session.snapshot_owned_socket(link, uid)
+            link_new.symlink_to(other)
+            os.replace(link_new, link)
+            codex_session.remove_strict_socket(owned_old, uid)
+            assert (link.is_symlink(), os.readlink(link), other.exists()) == (
+                True,
+                str(other),
+                True,
+            )
+        link.unlink()
+        target.unlink()
+
+        # Unchanged daemon symlink, target, and lock are all removed.
+        lock.write_text("own-lock")
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(target))
+            link.symlink_to(target)
+            owned_all = codex_session.snapshot_owned_socket(link, uid)
+            codex_session.remove_strict_socket(owned_all, uid)
+            assert (link.is_symlink(), target.exists(), lock.exists()) == (False, False, False)
+
+
+@pytest.mark.parametrize("symlinked_parent", [False, True])
+def test_snapshot_owned_socket_skips_unverified_daemon_target_and_removes_only_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlinked_parent: bool
+) -> None:
+    uid = os.getuid()
+    daemon_root = tmp_path / "daemon-root"
+    daemon_root.mkdir()
+    monkeypatch.setattr(codex_session, "DAEMON_ROOT", daemon_root)
+    link = tmp_path / "codex-coder-0123abcd.sock"
+    expected = hashlib.sha256(str(link.parent.resolve() / link.name).encode()).hexdigest()
+    if symlinked_parent:
+        real_parent = tmp_path / "outside"
+        real_parent.mkdir()
+        link_parent = daemon_root / f"codex-daemon-{uid}"
+        link_parent.symlink_to(real_parent)
+        target = link_parent / expected
+        real_target = real_parent / expected
+    else:
+        parent = tmp_path / "elsewhere" / f"codex-daemon-{uid}"
+        parent.mkdir(parents=True)
+        target = parent / expected
+        real_target = target
+    real_target.write_text("keep")
+    lock = real_target.with_name(f"{real_target.name}.lock")
+    lock.write_text("keep")
+    link.symlink_to(target)
+
+    owned = codex_session.snapshot_owned_socket(link, uid)
+    codex_session.remove_strict_socket(owned, uid)
+
+    assert (link.is_symlink(), real_target.exists(), lock.exists()) == (False, True, True)
+
+
+def test_wait_for_ready_server_detects_foreign_listener_without_claiming_it(
+    short_tmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock_path = short_tmp / "rt" / "codex-coder-0123abcd.sock"
+    sock_path.parent.mkdir(mode=0o700)
+    server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(str(sock_path))
+            listener.listen(1)
+            monkeypatch.setattr(codex_session, "listener_belongs_to", lambda path, pid: False)
+            result = codex_session.wait_for_ready_server(sock_path, server, 2.0)
+    finally:
+        server.kill()
+        server.wait(5)
+
+    assert (result.status, result.ours) == ("foreign", False)
+
+
+def test_probe_ready_socket_fails_closed_when_owner_cannot_be_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sock_path = tmp_path / "codex-coder-0123abcd.sock"
+    server = Mock(pid=4321)
+    monkeypatch.setattr(codex_session, "_probe_socket_file", lambda path: None)
+    monkeypatch.setattr(codex_session, "listener_belongs_to", lambda path, pid: None)
+
+    result, owned = codex_session._probe_ready_socket(sock_path, server, 1.0)
+
+    assert isinstance(result, codex_session.ReadyResult)
+    assert (result.status, result.ours, owned) == ("failed", False, None)
+
+
+@pytest.mark.parametrize(
+    ("pid", "pgid", "expected"),
+    [
+        (None, None, None),
+        (55, 42, True),
+        (55, 99, False),
+        (55, ProcessLookupError(), False),
+    ],
+)
+def test_listener_belongs_to_checks_process_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pid: int | None,
+    pgid: int | ProcessLookupError | None,
+    expected: bool | None,
+) -> None:
+    monkeypatch.setattr(codex_session, "listener_pid", lambda path: pid)
+
+    def fake_getpgid(_pid: int) -> int:
+        if isinstance(pgid, Exception):
+            raise pgid
+        assert pgid is not None
+        return pgid
+
+    monkeypatch.setattr(os, "getpgid", fake_getpgid)
+
+    assert codex_session.listener_belongs_to(tmp_path / "sock", 42) is expected
+
+
+def test_run_strict_preserves_log_on_sigterm_during_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = tmp_path / "codex-coder.log"
+    log.write_text("startup stderr")
+    plan = codex_session.Plan(tmp_path / "codex-coder-0123abcd.sock", ["srv"], ["tui"])
+    monkeypatch.setattr(codex_session, "start_server", lambda p, lf, env=None: Mock(pid=999))
+    monkeypatch.setattr(codex_session, "stop", lambda server: None)
+
+    def interrupt(
+        socket_path: Path, server: object, timeout: float, **kwargs: object
+    ) -> codex_session.ReadyResult:
+        raise SystemExit(128 + signal.SIGTERM)
+
+    monkeypatch.setattr(codex_session, "wait_for_ready_server", interrupt)
+
+    with pytest.raises(SystemExit) as info:
+        codex_session.run_strict(
+            plan, log, {}, codex_session.AttemptWatch(deadline=10.0, state=lambda: "starting")
+        )
+
+    assert info.value.code == 128 + signal.SIGTERM
+    assert log.exists() is True
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_failure"),
+    [
+        ("expired-before-tui", "deadline passed before the terminal started"),
+        ("failed-before-tui", "already failed before the terminal started"),
+        ("live-before-tui", "already live before the terminal started"),
+        ("missing-before-tui", "disappeared before the terminal started"),
+        ("server-dead-before-tui", "app server exited with status 3 before the terminal started"),
+    ],
+)
+def test_run_strict_refuses_to_start_tui_when_attempt_or_server_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected_failure: str
+) -> None:
+    log = tmp_path / "codex-coder.log"
+    log.write_text("startup stderr")
+    plan = codex_session.Plan(tmp_path / "codex-coder-0123abcd.sock", ["srv"], ["tui"])
+    server = Mock(pid=999, returncode=3 if case == "server-dead-before-tui" else None)
+    server.poll = lambda: 3 if case == "server-dead-before-tui" else None
+    started_tui: list[str] = []
+    monkeypatch.setattr(codex_session, "start_server", lambda p, lf, env=None: server)
+    monkeypatch.setattr(codex_session, "stop", lambda srv: None)
+    monkeypatch.setattr(
+        codex_session,
+        "wait_for_ready_server",
+        lambda *a, **kw: codex_session.ReadyResult("ready", "", ours=True),
+    )
+    monkeypatch.setattr(
+        codex_session.Attended,
+        "start",
+        lambda self, argv, env=None: started_tui.append("ran"),
+    )
+    states = {
+        "failed-before-tui": "failed",
+        "live-before-tui": "live",
+        "missing-before-tui": None,
+    }
+    watch = codex_session.AttemptWatch(
+        deadline=0.0 if case == "expired-before-tui" else 10.0,
+        state=lambda: states.get(case, "starting"),
+        clock=lambda: 1.0,
+    )
+
+    with pytest.raises(BellhopError, match=expected_failure):
+        codex_session.run_strict(plan, log, {}, watch)
+
+    assert started_tui == []
+    assert log.exists() is True
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_code", "expected_failure"),
+    [
+        ("server-exits", 1, "app server exited before the start attempt bound"),
+        ("server-exits-after-live", 1, "app server exited while the terminal was running"),
+        ("attempt-fails", 1, "attempt failed"),
+        ("deadline-passes", 1, "deadline passed"),
+        ("read-error-at-deadline", 1, "cannot verify start attempt state at deadline"),
+        ("early-exit-zero-starting", 1, "exited with status 0 before the start attempt bound"),
+        ("early-exit-zero-live", 0, None),
+        ("early-exit-seven-live", 7, None),
+        ("early-exit-read-error", 1, "before binding could be verified"),
+        ("bound-continues", 0, None),
+        ("signalled-skips-server-error", 128 + signal.SIGTERM, None),
+        ("signalled-ignored-escalates", 128 + signal.SIGTERM, None),
+    ],
+)
+def test_monitor_attempt_enforces_readiness_and_preserves_live_session(
+    case: str, expected_code: int, expected_failure: str | None
+) -> None:
+    now = [0.0]
+    child = Mock(returncode=None)
+    child_exited = [False]
+    killed = [False]
+    polls = [0]
+
+    def child_poll() -> int | None:
+        polls[0] += 1
+        if child_exited[0]:
+            return 7 if case == "early-exit-seven-live" else 0
+        if case in ("early-exit-zero-starting", "early-exit-zero-live", "early-exit-read-error"):
+            child_exited[0] = True
+            return 0
+        if case == "early-exit-seven-live":
+            child_exited[0] = True
+            return 7
+        if case in ("bound-continues", "signalled-skips-server-error") and polls[0] >= 3:
+            child_exited[0] = True
+            return 0
+        return None
+
+    def kill_child() -> None:
+        killed[0] = True
+        child_exited[0] = True
+
+    child.poll = child_poll
+    child.terminate = lambda: (
+        None if case == "signalled-ignored-escalates" else child_exited.__setitem__(0, True)
+    )
+    child.kill = kill_child
+    child.wait = lambda: 0
+
+    def server_poll() -> int | None:
+        if case in ("server-exits", "signalled-skips-server-error"):
+            return 1
+        if case == "server-exits-after-live" and now[0] >= 1.0:
+            return 1
+        return None
+
+    server = Mock(poll=server_poll)
+    attended = codex_session.Attended(
+        child=child,
+        signalled=(
+            signal.SIGTERM
+            if case in ("signalled-skips-server-error", "signalled-ignored-escalates")
+            else None
+        ),
+    )
+
+    def read_state() -> str | None:
+        if case in {"read-error-at-deadline", "early-exit-read-error"}:
+            raise BellhopError("snapshot unavailable", code=STORE_ERROR)
+        if case == "attempt-fails":
+            return "failed"
+        if case in (
+            "bound-continues",
+            "server-exits-after-live",
+            "early-exit-zero-live",
+            "early-exit-seven-live",
+        ):
+            return "live"
+        return "starting"
+
+    def advance(_seconds: float) -> None:
+        now[0] += 1.0
+
+    code, failure = codex_session.monitor_attempt(
+        attended,
+        child,
+        server,
+        codex_session.AttemptWatch(
+            deadline=0.5 if case in ("deadline-passes", "read-error-at-deadline") else 1.5,
+            state=read_state,
+            clock=lambda: now[0],
+            sleep=advance,
+        ),
+    )
+    assert code == expected_code
+    if expected_failure is None:
+        assert failure is None
+        if case == "bound-continues":
+            assert now[0] >= 2.0
+        if case == "signalled-ignored-escalates":
+            assert killed[0] is True
+    else:
+        assert failure is not None and expected_failure in failure
+        if case == "server-exits-after-live":
+            assert child_exited[0] is True

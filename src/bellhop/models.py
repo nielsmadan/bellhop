@@ -118,6 +118,7 @@ class Binding:
     cause: str | None
     detail: str | None
     updated_at: datetime
+    pinned_socket: bool = False
 
 
 @dataclass(frozen=True)
