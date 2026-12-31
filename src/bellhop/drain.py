@@ -2,9 +2,11 @@ import contextlib
 import fcntl
 import json
 import os
+import queue
 import socket
 import sqlite3
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
@@ -30,7 +32,7 @@ from bellhop.build import (
     own_modules_only,
     successor_of,
 )
-from bellhop.config import Config, watched_config
+from bellhop.config import AgentConfig, Config, watched_config
 from bellhop.delivery import (
     Channel,
     confirm_if_seen,
@@ -45,7 +47,7 @@ from bellhop.files import drop_planted, open_private, read_private, write_privat
 from bellhop.hls import find_binary, list_sessions
 from bellhop.identity import SESSION_VARS, ProcessTable, alive, process_table
 from bellhop.launch import STARTUP, Progress, StartCheck, expired, failure, start_checker
-from bellhop.models import Binding, Message, ProcessGeneration, Session, TargetKind
+from bellhop.models import Binding, Message, ProcessGeneration, Session, TargetKind, WakeRequest
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
 from bellhop.runtime import resolve_runtime_dir
@@ -54,21 +56,33 @@ from bellhop.store import (
     REPLACED_DETAIL,
     SETTLED_DETAIL,
     abandon_starts,
+    active_wakes,
     awaiting_confirmation,
     bindings,
+    claim_wake,
+    defer_wake_running,
     expire_sessions,
     expire_waits,
+    fail_active_wake,
     fail_pending,
     fail_replaced_retry,
     fail_start,
     finish_start,
+    finish_wake_deferred,
+    finish_wake_failed,
+    finish_wake_running,
+    finish_wake_started,
+    has_pending_wake,
     has_work,
+    iso,
     oldest_pending,
     open_store,
     pending_idle,
     pending_targets,
     save_binding_unless,
+    settle_wake_done,
     sweep_sending,
+    sync_wake_attempt,
     update_bindings,
 )
 from bellhop.targets import (
@@ -83,7 +97,18 @@ from bellhop.tmux import start_server
 from bellhop.trace import Emit, quiet, tracer
 from bellhop.transcripts import ReaderFinder
 from bellhop.transcripts.antigravity import root_path
-from bellhop.wiring import wire
+from bellhop.wake import (
+    WakeAlreadyRunning,
+    WakeDeferred,
+    WakeFailed,
+    WakeReply,
+    WakeStarted,
+    new_request_id,
+    run_wake_until,
+    wake_deadline,
+    wake_detail,
+)
+from bellhop.wiring import why_not, wire
 
 TICK_SECONDS = 1.0
 PACE = timedelta(seconds=3)
@@ -94,6 +119,8 @@ STALE_CLAIM = timedelta(seconds=30)
 BACKOFF_MAX_SECONDS = 10.0
 BACKOFF_STEPS = 4
 HLS_FAILURES_LIMIT = 10
+MAX_WAKE_THREADS = 8
+HOME_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR")
 STDERR_FD = 2
 LOCK_NAME = "drain.lock"
 WAIT_SECONDS = 1.5
@@ -176,6 +203,9 @@ def no_ready() -> None:
     return None
 
 
+type WakeInvoker = Callable[[AgentConfig, str, datetime], WakeReply]
+
+
 @dataclass(frozen=True)
 class Deps:
     conn: sqlite3.Connection
@@ -192,6 +222,8 @@ class Deps:
     refused: Sequence[str] = ()
     on_refused: Callable[[Sequence[str]], None] = no_refused
     on_ready: Callable[[], None] = no_ready
+    config: Callable[[], Config] | None = None
+    wakes: WakeInvoker | None = None
 
 
 class Pushed(NamedTuple):
@@ -210,6 +242,10 @@ class State:
     watch_until: datetime | None = None
     released: dict[str, int] = field(default_factory=dict)
     handover_error: str | None = None
+    wake_threads: dict[str, threading.Thread] = field(default_factory=dict)
+    wake_results: queue.SimpleQueue[tuple[str, str, WakeReply]] = field(
+        default_factory=queue.SimpleQueue
+    )
 
 
 @dataclass(frozen=True)
@@ -440,25 +476,377 @@ def starting_bindings(current: Sequence[Binding]) -> list[Binding]:
     return [binding for binding in current if binding.state == "starting"]
 
 
+def _apply_wake_running(
+    deps: Deps,
+    agent: str,
+    request_id: str,
+    session_id: str,
+    now: datetime,
+) -> tuple[str | None, Sequence[Session] | None]:
+    configured = deps.config().agents.get(agent) if deps.config is not None else None
+    if configured is None or not configured.wake_command:
+        detail = wake_detail(
+            "config_changed", f"wake_command is no longer configured for '{agent}'"
+        )
+        finish_wake_failed(deps.conn, agent, request_id, "config_changed", detail, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="failed",
+            reason="config_changed",
+            error=detail,
+        )
+        return None, None
+    try:
+        fresh = deps.sessions()
+    except HlsUnavailable as error:
+        detail = wake_detail("hls_unavailable", f"already_running session {session_id}: {error}")
+        finish_wake_failed(deps.conn, agent, request_id, "hls_unavailable", detail, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="failed",
+            reason="hls_unavailable",
+            error=detail,
+        )
+        return None, None
+    session = next((item for item in fresh if item.session_id == session_id), None)
+    if session is None:
+        detail = wake_detail(
+            "session_not_found",
+            f"already_running session {session_id} is not listed by hooklinesinker",
+        )
+        finish_wake_failed(deps.conn, agent, request_id, "session_not_found", detail, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="failed",
+            reason="session_not_found",
+            error=detail,
+        )
+        return None, fresh
+    if session.harness != configured.harness:
+        detail = wake_detail(
+            "harness_mismatch",
+            f"already_running session {session_id} is {session.harness}, not {configured.harness}",
+        )
+        finish_wake_failed(deps.conn, agent, request_id, "harness_mismatch", detail, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="failed",
+            reason="harness_mismatch",
+            error=detail,
+        )
+        return None, fresh
+    current = bindings(deps.conn)
+    probe_binding = binding_for(session, current)
+    if probe_binding is None and any(name in configured.env for name in HOME_ENV_VARS):
+        probe_binding = Binding(
+            agent=agent,
+            harness=session.harness,
+            state="live",
+            session_id=session.session_id,
+            pid=session.pid,
+            process_started_at=session.process_started_at,
+            app_server_socket=None,
+            app_server_pid=None,
+            tmux_target=None,
+            cause=None,
+            detail=None,
+            updated_at=now,
+        )
+    route = deps.routes(session, probe_binding)
+    if route is None:
+        detail = wake_detail(
+            "no_route",
+            f"already_running session {session_id} has no route for {session.harness}",
+        )
+        finish_wake_failed(deps.conn, agent, request_id, "no_route", detail, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="failed",
+            reason="no_route",
+            error=detail,
+        )
+        return None, fresh
+    refused_before = len(deps.refused)
+    why: str | None = None
+    try:
+        reachable = route.reachable(session)
+    except BellhopError as error:
+        reachable = False
+        why = str(error)
+    if not reachable and len(deps.refused) > refused_before:
+        defer_wake_running(deps.conn, agent, request_id, session.session_id, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="refused",
+            session_id=session.session_id,
+        )
+        return None, fresh
+    if not reachable:
+        problem = why or why_not(route, session)
+        detail = wake_detail(
+            "not_reachable",
+            f"already_running session {session_id} is not reachable: {problem}",
+        )
+        finish_wake_failed(deps.conn, agent, request_id, "not_reachable", detail, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="failed",
+            reason="not_reachable",
+            error=detail,
+        )
+        return None, fresh
+    finish_wake_running(deps.conn, agent, request_id, session.session_id, now)
+    deps.trace(
+        "wake",
+        agent=agent,
+        request_id=request_id,
+        outcome="already_running",
+        session_id=session.session_id,
+    )
+    return session.session_id, fresh
+
+
+def _apply_wake_result(
+    deps: Deps,
+    agent: str,
+    request_id: str,
+    reply: WakeReply,
+    now: datetime,
+) -> tuple[str | None, Sequence[Session] | None]:
+    if isinstance(reply, WakeStarted):
+        done = finish_wake_started(
+            deps.conn, agent, request_id, reply.attempt_id, reply.deadline, now
+        )
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="started",
+            attempt_id=reply.attempt_id,
+            deadline=iso(reply.deadline),
+            state=done.state if done else None,
+        )
+        return None, None
+    if isinstance(reply, WakeDeferred):
+        done = finish_wake_deferred(deps.conn, agent, request_id, reply.retry_at, now)
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="deferred",
+            retry_at=iso(reply.retry_at),
+            state=done.state if done else None,
+        )
+        return None, None
+    if isinstance(reply, WakeAlreadyRunning):
+        return _apply_wake_running(deps, agent, request_id, reply.session_id, now)
+    agent_binding = next((b for b in bindings(deps.conn) if b.agent == agent), None)
+    if agent_binding is not None and agent_binding.state == "live":
+        try:
+            listed = deps.sessions()
+        except HlsUnavailable:
+            listed = ()
+        if live_session(agent_binding, listed) is not None:
+            settle_wake_done(deps.conn, agent, request_id, now)
+            deps.trace(
+                "wake",
+                agent=agent,
+                request_id=request_id,
+                outcome="superseded",
+                reason=reply.reason,
+            )
+            return None, None
+    detail = wake_detail(reply.reason, reply.message)
+    done = finish_wake_failed(deps.conn, agent, request_id, reply.reason, detail, now)
+    if done is not None and done.state in ("started", "done") and done.attempt_id is not None:
+        deps.trace(
+            "wake",
+            agent=agent,
+            request_id=request_id,
+            outcome="parked",
+            attempt_id=done.attempt_id,
+            state=done.state,
+        )
+        return None, None
+    deps.trace(
+        "wake",
+        agent=agent,
+        request_id=request_id,
+        outcome="failed",
+        reason=reply.reason,
+        error=detail,
+    )
+    return None, None
+
+
+def _collect_wake_results(
+    deps: Deps, state: State, now: datetime
+) -> tuple[bool, dict[str, Session] | None]:
+    state.wake_threads = {
+        agent: thread for agent, thread in state.wake_threads.items() if thread.is_alive()
+    }
+    changed = False
+    refreshed: dict[str, Session] | None = None
+    while True:
+        try:
+            agent, request_id, reply = state.wake_results.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            session_id, fresh = _apply_wake_result(deps, agent, request_id, reply, now)
+            if fresh is not None:
+                refreshed = {session.session_id: session for session in fresh}
+            if session_id is not None:
+                changed = True
+        except Exception as error:  # noqa: BLE001
+            _report(state, ("agent", agent), error, deps.trace)
+    return changed, refreshed
+
+
+def _codex_server_alive(binding: Binding | None, table: ProcessTable | None) -> bool:
+    return (
+        binding is not None
+        and binding.harness == "codex"
+        and binding.app_server_pid is not None
+        and table is not None
+        and alive(binding.app_server_pid, binding.process_started_at, table)
+    )
+
+
+def _spawn_wake(
+    invoke: WakeInvoker, state: State, configured: AgentConfig, request_id: str, now: datetime
+) -> None:
+    agent = configured.name
+
+    def worker() -> None:
+        try:
+            reply = invoke(configured, request_id, now)
+        except Exception as error:  # noqa: BLE001
+            reply = WakeFailed("internal_error", f"{type(error).__name__}: {error}")
+        state.wake_results.put((agent, request_id, reply))
+
+    thread = threading.Thread(target=worker, name=f"bellhop-wake-{agent}", daemon=True)
+    state.wake_threads[agent] = thread
+    thread.start()
+
+
+def _start_one_wake(deps: Deps, state: State, view: View, cfg: Config, wake: WakeRequest) -> None:
+    if (
+        deps.wakes is None
+        or wake.agent in state.wake_threads
+        or wake.state not in ("queued", "deferred")
+        or len(state.wake_threads) >= MAX_WAKE_THREADS
+    ):
+        return
+    agent_binding = next((b for b in view.bindings if b.agent == wake.agent), None)
+    if live_session(agent_binding, view.present.values()) is not None:
+        if not has_pending_wake(deps.conn, wake.agent):
+            settle_wake_done(deps.conn, wake.agent, wake.request_id, view.now)
+        return
+    if sync_wake_attempt(deps.conn, wake.agent, view.now):
+        return
+    if agent_binding is not None and (
+        agent_binding.state == "starting" or _codex_server_alive(agent_binding, view.table)
+    ):
+        return
+    if not has_pending_wake(deps.conn, wake.agent):
+        settle_wake_done(deps.conn, wake.agent, wake.request_id, view.now)
+        return
+    configured = cfg.agents.get(wake.agent)
+    if configured is None or not configured.wake_command:
+        detail = wake_detail(
+            "config_changed", f"wake_command is no longer configured for '{wake.agent}'"
+        )
+        fail_active_wake(deps.conn, wake.agent, wake.request_id, "config_changed", detail, view.now)
+        deps.trace(
+            "wake",
+            agent=wake.agent,
+            request_id=wake.request_id,
+            outcome="failed",
+            reason="config_changed",
+            error=detail,
+        )
+        return
+    if wake.state == "deferred" and wake.retry_at is not None and view.now < wake.retry_at:
+        return
+    if wake.state == "queued" and wake.reason == "already_running" and wake.detail:
+        if not deps.refused:
+            _apply_wake_running(deps, wake.agent, wake.request_id, wake.detail, view.now)
+    else:
+        invoked_at = deps.now()
+        deadline = wake_deadline(invoked_at)
+        claimed = claim_wake(deps.conn, wake.agent, new_request_id(), deadline, invoked_at)
+        if claimed is None:
+            return
+        if state.failures == 0 and not deps.refused:
+            deps.on_ready()
+        deps.trace(
+            "wake",
+            agent=wake.agent,
+            request_id=claimed.request_id,
+            outcome="invoking",
+            deadline=iso(deadline),
+        )
+        _spawn_wake(deps.wakes, state, configured, claimed.request_id, invoked_at)
+
+
+def _start_wakes(deps: Deps, state: State, view: View) -> None:
+    if deps.wakes is None or deps.config is None:
+        return
+    wakes = active_wakes(deps.conn)
+    if not wakes:
+        return
+    cfg = deps.config()
+    for wake in wakes:
+        try:
+            _start_one_wake(deps, state, view, cfg, wake)
+        except Exception as error:  # noqa: BLE001
+            _report(state, ("agent", wake.agent), error, deps.trace)
+
+
 def tick(deps: Deps, state: State) -> None:
     now = deps.now()
     sweep_sending(deps.conn, now - STALE_CLAIM)
     expire_sessions(deps.conn, now - EXPIRY, now)
+    readdressed, refreshed = _collect_wake_results(deps, state, now)
     expire_waits(deps.conn, now)
     observed = bindings(deps.conn)
-    try:
-        sessions = deps.sessions()
-    except HlsUnavailable:
-        _complete_starts(deps, state, starting_bindings(bindings(deps.conn)), [], now)
-        raise
-    present = {session.session_id: session for session in sessions}
+    wakes = active_wakes(deps.conn)
+    if refreshed is not None:
+        present = refreshed
+    else:
+        try:
+            sessions = deps.sessions()
+        except HlsUnavailable:
+            _complete_starts(deps, state, starting_bindings(bindings(deps.conn)), [], now)
+            raise
+        present = {session.session_id: session for session in sessions}
     targets = pending_targets(deps.conn)
     state.absent = absences(targets, present, state)
-    table = deps.table() if needs_table(observed, state.absent) else None
-    current = follow_bindings(deps.conn, observed, sessions, table, now)
+    wake_agents = {wake.agent for wake in wakes}
+    wake_needs_table = any(
+        b.harness == "codex" and b.app_server_pid is not None and b.agent in wake_agents
+        for b in observed
+    )
+    table = deps.table() if needs_table(observed, state.absent) or wake_needs_table else None
+    current = follow_bindings(deps.conn, observed, list(present.values()), table, now)
     starting = starting_bindings(current)
-    _complete_starts(deps, state, starting, sessions, now)
-    if starting:
+    _complete_starts(deps, state, starting, list(present.values()), now)
+    if starting or readdressed:
         current = bindings(deps.conn)
         targets = pending_targets(deps.conn)
     view = View(present, current, table, now)
@@ -468,11 +856,13 @@ def tick(deps: Deps, state: State) -> None:
             _drain_target(deps, state, target, view)
         except Exception as error:  # noqa: BLE001
             _report(state, target, error, deps.trace)
+    _start_wakes(deps, state, view)
     started = {("agent", b.agent) for b in current if b.state == "starting"}
+    waking = {("agent", w.agent) for w in active_wakes(deps.conn)}
     state.errors = {
         target: text
         for target, text in state.errors.items()
-        if target in targets or target in started
+        if target in targets or target in started or target in waking
     }
     state.seen = {name: state.seen[name] for name in state.absent if name in state.seen} | present
     state.pushed = {sid: last for sid, last in state.pushed.items() if now - last.at < PACE}
@@ -481,7 +871,10 @@ def tick(deps: Deps, state: State) -> None:
 
 def work_left(deps: Deps, state: State) -> bool:
     watching = state.watch_until is not None and deps.now() < state.watch_until
-    return drain_work(deps.conn, deps.now()) or watching
+    waking = any(thread.is_alive() for thread in state.wake_threads.values()) or (
+        not state.wake_results.empty()
+    )
+    return drain_work(deps.conn, deps.now()) or watching or waking
 
 
 def backoff(failures: int) -> float:
@@ -494,6 +887,10 @@ def pacing_left(state: State, now: datetime) -> float:
 
 
 def give_way(deps: Deps, state: State) -> None:
+    if any(thread.is_alive() for thread in state.wake_threads.values()) or (
+        not state.wake_results.empty()
+    ):
+        return
     try:
         successor = deps.successor(deps.now())
         if successor is not None:
@@ -912,6 +1309,20 @@ def probe_runtime_socket(env: Mapping[str, str], config: Callable[[], Config]) -
     return can_connect_unix(directory)
 
 
+def drainer_wakes(env: Mapping[str, str]) -> WakeInvoker:
+    def invoke(configured: AgentConfig, request_id: str, now: datetime) -> WakeReply:
+        return run_wake_until(
+            configured,
+            request_id,
+            env=env,
+            now=now,
+            deadline=wake_deadline(now),
+            wall_clock=lambda: datetime.now(UTC),
+        )
+
+    return invoke
+
+
 def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
     if list(arguments) == [DESCRIBE]:
         print(describe(drainer_argv(sys.executable), sys.argv[0]))
@@ -956,6 +1367,8 @@ def main(env: Mapping[str, str], arguments: Sequence[str] = ()) -> int:
         refused=refusals,
         on_refused=lambda reasons: status.update(refused="; ".join(reasons)),
         on_ready=lambda: status.update(ready=True),
+        config=config,
+        wakes=drainer_wakes(env),
     )
     trace("start", build=status.current.build, handover=came.lock is not None or None)
     try:

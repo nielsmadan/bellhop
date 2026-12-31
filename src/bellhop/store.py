@@ -25,6 +25,7 @@ from bellhop.models import (
     PushResult,
     TargetKind,
     Urgency,
+    WakeRequest,
 )
 
 SCHEMA_VERSION = 3
@@ -114,6 +115,23 @@ HANDOFFS = """CREATE TABLE start_handoffs (
     seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
     handed_from TEXT NOT NULL
 )"""
+WAKE_REQUESTS = """CREATE TABLE wake_requests (
+    agent TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('queued', 'invoking', 'deferred', 'started', 'done', 'failed')),
+    attempt_id TEXT,
+    deadline TEXT,
+    retry_at TEXT,
+    reason TEXT,
+    detail TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (agent, request_id)
+)"""
+WAKE_REQUESTS_ACTIVE = """CREATE UNIQUE INDEX wake_requests_active
+    ON wake_requests (agent)
+    WHERE state IN ('queued', 'invoking', 'deferred', 'started')"""
+ACTIVE_WAKE_STATES = "('queued', 'invoking', 'deferred', 'started')"
+WAKE_TIMEOUT_REASON = "invocation timed out or drainer exited before reply"
 PARKED_TARGET = "agent || '/' || attempt_id"
 ENDED_WAITS = f"""SELECT seq, 'start failed: attempt ' || attempt_id || ': '
     || CASE start_attempts.state WHEN 'failed' THEN reason ELSE ? END AS detail
@@ -929,17 +947,27 @@ def has_work_sql(conn: sqlite3.Connection) -> str:
 
 def has_work(conn: sqlite3.Connection, confirm_after: datetime) -> bool:
     row = conn.execute(has_work_sql(conn), (iso(confirm_after),)).fetchone()
-    return row is not None or _awaits_attempt(conn)
+    return row is not None or _awaits_attempt(conn) or _awaits_wake(conn)
 
 
 def orphaned(conn: sqlite3.Connection) -> int:
-    row = conn.execute(f"SELECT count(*) AS n FROM messages WHERE {DELIVERABLE}").fetchone()
+    extra = ""
+    if _has_table(conn, "wake_requests"):
+        extra = """ OR (state = 'pending' AND urgency != 'hold' AND target_kind = 'agent' AND (
+            (wake = 1 AND EXISTS (SELECT 1 FROM wake_requests w WHERE w.agent = messages.target
+                AND w.state IN ('queued', 'invoking', 'deferred')))
+            OR EXISTS (SELECT 1 FROM wake_requests w WHERE w.state = 'started'
+                AND w.attempt_id IS NOT NULL
+                AND messages.target = w.agent || '/' || w.attempt_id)
+        ))"""
+    row = conn.execute(f"SELECT count(*) AS n FROM messages WHERE {DELIVERABLE}{extra}").fetchone()
     return int(row["n"])
 
 
 def prune(conn: sqlite3.Connection, before: datetime, now: datetime) -> int:
     with write(conn):
         _fail_waits(conn, now)
+        _settle_ended_wakes(conn, now)
         cursor = conn.execute(
             """DELETE FROM messages WHERE (state IN ('confirmed', 'read', 'failed')
             AND coalesce(finished_at, created_at) < ?)
@@ -956,6 +984,11 @@ def prune(conn: sqlite3.Connection, before: datetime, now: datetime) -> int:
                           AND bindings.app_server_socket = start_attempts.app_server_socket
                     )
                 )""",
+                (iso(before),),
+            )
+        if _has_table(conn, "wake_requests"):
+            conn.execute(
+                "DELETE FROM wake_requests WHERE state IN ('done', 'failed') AND updated_at < ?",
                 (iso(before),),
             )
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1383,7 +1416,7 @@ def add_attempt(conn: sqlite3.Connection, attempt: Attempt, now: datetime) -> At
     with write(conn):
         if not _has_table(conn, "start_attempts"):
             conn.execute(ATTEMPTS)
-            conn.execute(HANDOFFS)
+            _ensure_handoffs(conn)
             conn.execute(LAUNCH_FENCE)
         rival = next(
             (
@@ -1445,10 +1478,10 @@ def _fail_waits(conn: sqlite3.Connection, now: datetime) -> int:
 
 
 def expire_waits(conn: sqlite3.Connection, now: datetime) -> int:
-    if not _ended_waits(conn, now):
+    if not _ended_waits(conn, now) and not _has_ended_wakes(conn, now):
         return 0
     with write(conn):
-        return _fail_waits(conn, now)
+        return _fail_waits(conn, now) + _settle_ended_wakes(conn, now)
 
 
 def _awaits_attempt(conn: sqlite3.Connection) -> bool:
@@ -1477,6 +1510,33 @@ def fail_attempt(
     return settled
 
 
+def _fail_expired_started_wake(
+    conn: sqlite3.Connection, agent: str, attempt_id: str, now: datetime
+) -> None:
+    if not _has_table(conn, "wake_requests"):
+        return
+    stamp = iso(now)
+    rows = conn.execute(
+        """SELECT request_id FROM wake_requests
+        WHERE agent = ? AND state = 'started' AND attempt_id = ?
+        AND deadline IS NOT NULL AND deadline <= ?""",
+        (agent, attempt_id, stamp),
+    ).fetchall()
+    if not rows:
+        return
+    detail = f"start failed: attempt {attempt_id}: {ATTEMPT_EXPIRED_REASON}"
+    conn.execute(
+        """UPDATE messages SET state = 'failed', detail = ?, finished_at = ?
+        WHERE target_kind = 'agent' AND target = ? AND state = 'pending'""",
+        (detail, stamp, f"{agent}/{attempt_id}"),
+    )
+    conn.executemany(
+        """UPDATE wake_requests SET state = 'failed', reason = 'attempt_expired',
+        detail = ?, updated_at = ? WHERE agent = ? AND request_id = ?""",
+        [(ATTEMPT_EXPIRED_REASON, stamp, agent, row["request_id"]) for row in rows],
+    )
+
+
 def complete_attempt(
     conn: sqlite3.Connection,
     before: Attempt,
@@ -1487,10 +1547,12 @@ def complete_attempt(
     clock: Callable[[], datetime],
 ) -> bool:
     with write(conn):
-        if clock() >= before.deadline or get_binding(conn, before.agent) != held:
+        now = clock()
+        if now >= before.deadline or get_binding(conn, before.agent) != held:
             return False
         if not _settle_attempt(conn, before, after):
             return False
+        _fail_expired_started_wake(conn, before.agent, before.attempt_id, now)
         put_binding(conn, binding)
         waiting = "target_kind = 'agent' AND target = ? AND state = 'pending'"
         conn.execute(
@@ -1502,3 +1564,467 @@ def complete_attempt(
             (after.session_id, parked(before)),
         )
     return True
+
+
+def _ensure_handoffs(conn: sqlite3.Connection) -> None:
+    if not _has_table(conn, "start_handoffs"):
+        conn.execute(HANDOFFS)
+
+
+def _ensure_wake_tables(conn: sqlite3.Connection) -> None:
+    if not _has_table(conn, "wake_requests"):
+        conn.execute(WAKE_REQUESTS)
+        conn.execute(WAKE_REQUESTS_ACTIVE)
+
+
+def _wake_request(row: sqlite3.Row) -> WakeRequest:
+    return WakeRequest(
+        agent=row["agent"],
+        request_id=row["request_id"],
+        state=row["state"],
+        attempt_id=row["attempt_id"],
+        deadline=parse_iso(row["deadline"]),
+        retry_at=parse_iso(row["retry_at"]),
+        reason=row["reason"],
+        detail=row["detail"],
+        updated_at=parse_iso(row["updated_at"]) or datetime.min.replace(tzinfo=UTC),
+    )
+
+
+def active_wake(conn: sqlite3.Connection, agent: str) -> WakeRequest | None:
+    if not _has_table(conn, "wake_requests"):
+        return None
+    row = conn.execute(
+        f"SELECT * FROM wake_requests WHERE agent = ? AND state IN {ACTIVE_WAKE_STATES}",
+        (agent,),
+    ).fetchone()
+    return _wake_request(row) if row else None
+
+
+def active_wakes(conn: sqlite3.Connection) -> list[WakeRequest]:
+    if not _has_table(conn, "wake_requests"):
+        return []
+    rows = conn.execute(
+        f"SELECT * FROM wake_requests WHERE state IN {ACTIVE_WAKE_STATES} "
+        "ORDER BY updated_at, agent"
+    )
+    return [_wake_request(row) for row in rows]
+
+
+def _get_wake(conn: sqlite3.Connection, agent: str, request_id: str) -> WakeRequest | None:
+    if not _has_table(conn, "wake_requests"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM wake_requests WHERE agent = ? AND request_id = ?",
+        (agent, request_id),
+    ).fetchone()
+    return _wake_request(row) if row else None
+
+
+def has_pending_wake(conn: sqlite3.Connection, agent: str) -> bool:
+    row = conn.execute(
+        """SELECT 1 FROM messages WHERE target_kind = 'agent' AND target = ?
+        AND state = 'pending' AND wake = 1 AND urgency != 'hold' LIMIT 1""",
+        (agent,),
+    ).fetchone()
+    return row is not None
+
+
+def _has_parked_pending(conn: sqlite3.Connection, agent: str, attempt_id: str) -> bool:
+    row = conn.execute(
+        """SELECT 1 FROM messages WHERE target_kind = 'agent' AND target = ?
+        AND state = 'pending' LIMIT 1""",
+        (f"{agent}/{attempt_id}",),
+    ).fetchone()
+    return row is not None
+
+
+def _awaits_wake(conn: sqlite3.Connection) -> bool:
+    if not _has_table(conn, "wake_requests"):
+        return False
+    row = conn.execute(
+        """SELECT 1 FROM wake_requests w WHERE
+        (w.state IN ('queued', 'invoking', 'deferred') AND EXISTS (
+            SELECT 1 FROM messages m WHERE m.target_kind = 'agent' AND m.target = w.agent
+            AND m.state = 'pending' AND m.wake = 1 AND m.urgency != 'hold'
+        ))
+        OR (w.state = 'started' AND w.attempt_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM messages m WHERE m.target_kind = 'agent'
+            AND m.target = w.agent || '/' || w.attempt_id AND m.state = 'pending'
+        ))
+        LIMIT 1"""
+    ).fetchone()
+    return row is not None
+
+
+def _park_pending_wakes(conn: sqlite3.Connection, agent: str, attempt_id: str) -> int:
+    cursor = conn.execute(
+        """UPDATE messages SET target = ?
+        WHERE target_kind = 'agent' AND target = ? AND state = 'pending'
+        AND wake = 1 AND urgency != 'hold'""",
+        (f"{agent}/{attempt_id}", agent),
+    )
+    return cursor.rowcount
+
+
+def _readdress_pending_wakes(conn: sqlite3.Connection, agent: str, session_id: str) -> int:
+    _ensure_handoffs(conn)
+    waiting = (
+        "target_kind = 'agent' AND target = ? AND state = 'pending' "
+        "AND wake = 1 AND urgency != 'hold'"
+    )
+    conn.execute(
+        f"INSERT INTO start_handoffs SELECT seq, ? FROM messages WHERE {waiting}",
+        (agent, agent),
+    )
+    cursor = conn.execute(
+        f"UPDATE messages SET target_kind = 'session', target = ? WHERE {waiting}",
+        (session_id, agent),
+    )
+    return cursor.rowcount
+
+
+def _fail_pending_wakes(conn: sqlite3.Connection, agent: str, detail: str, now: datetime) -> int:
+    cursor = conn.execute(
+        """UPDATE messages SET state = 'failed', detail = ?, finished_at = ?
+        WHERE target_kind = 'agent' AND target = ? AND state = 'pending'
+        AND wake = 1 AND urgency != 'hold'""",
+        (detail, iso(now), agent),
+    )
+    return cursor.rowcount
+
+
+def _ended_wakes(conn: sqlite3.Connection, now: datetime) -> list[WakeRequest]:
+    if not _has_table(conn, "wake_requests"):
+        return []
+    stamp = iso(now)
+    invoking = conn.execute(
+        "SELECT * FROM wake_requests WHERE state = 'invoking' AND deadline <= ?",
+        (stamp,),
+    ).fetchall()
+    ended = [_wake_request(row) for row in invoking]
+    started = conn.execute("SELECT * FROM wake_requests WHERE state = 'started'").fetchall()
+    for row in started:
+        wake = _wake_request(row)
+        attempt = get_attempt(conn, wake.agent, wake.attempt_id) if wake.attempt_id else None
+        wake_expired = wake.deadline is not None and wake.deadline <= now
+        if attempt is not None:
+            if attempt.state != "starting" or attempt.deadline <= now or wake_expired:
+                ended.append(wake)
+        elif wake_expired:
+            ended.append(wake)
+    return ended
+
+
+def _has_ended_wakes(conn: sqlite3.Connection, now: datetime) -> bool:
+    return bool(_ended_wakes(conn, now))
+
+
+def _park_onto_open_attempt(
+    conn: sqlite3.Connection, agent: str, request_id: str, now: datetime
+) -> WakeRequest | None:
+    attempt = open_attempt(conn, agent, now)
+    if attempt is None:
+        return None
+    count = _park_pending_wakes(conn, agent, attempt.attempt_id)
+    new_state = (
+        "started" if count or _has_parked_pending(conn, agent, attempt.attempt_id) else "done"
+    )
+    conn.execute(
+        """UPDATE wake_requests SET state = ?, attempt_id = ?, deadline = ?, retry_at = NULL,
+        updated_at = ? WHERE agent = ? AND request_id = ?""",
+        (new_state, attempt.attempt_id, iso(attempt.deadline), iso(now), agent, request_id),
+    )
+    return _get_wake(conn, agent, request_id)
+
+
+def _settle_ended_wakes(conn: sqlite3.Connection, now: datetime) -> int:
+    ended = _ended_wakes(conn, now)
+    stamp = iso(now)
+    for wake in ended:
+        if wake.state == "invoking":
+            if _park_onto_open_attempt(conn, wake.agent, wake.request_id, now) is not None:
+                continue
+            detail = f"wake failed: timeout: request {wake.request_id}: {WAKE_TIMEOUT_REASON}"
+            _fail_pending_wakes(conn, wake.agent, detail, now)
+            conn.execute(
+                """UPDATE wake_requests SET state = 'failed', reason = 'timeout',
+                detail = ?, updated_at = ? WHERE agent = ? AND request_id = ?""",
+                (detail, stamp, wake.agent, wake.request_id),
+            )
+            continue
+        attempt = get_attempt(conn, wake.agent, wake.attempt_id) if wake.attempt_id else None
+        if attempt is not None and attempt.state == "live":
+            conn.execute(
+                """UPDATE wake_requests SET state = 'done', updated_at = ?
+                WHERE agent = ? AND request_id = ?""",
+                (stamp, wake.agent, wake.request_id),
+            )
+        elif attempt is not None and attempt.state == "failed":
+            conn.execute(
+                """UPDATE wake_requests SET state = 'failed', reason = 'attempt_failed',
+                detail = ?, updated_at = ? WHERE agent = ? AND request_id = ?""",
+                (attempt.reason, stamp, wake.agent, wake.request_id),
+            )
+        elif wake.attempt_id is not None:
+            detail = f"start failed: attempt {wake.attempt_id}: {ATTEMPT_EXPIRED_REASON}"
+            conn.execute(
+                """UPDATE messages SET state = 'failed', detail = ?, finished_at = ?
+                WHERE target_kind = 'agent' AND target = ? AND state = 'pending'""",
+                (detail, stamp, f"{wake.agent}/{wake.attempt_id}"),
+            )
+            conn.execute(
+                """UPDATE wake_requests SET state = 'failed', reason = 'attempt_expired',
+                detail = ?, updated_at = ? WHERE agent = ? AND request_id = ?""",
+                (ATTEMPT_EXPIRED_REASON, stamp, wake.agent, wake.request_id),
+            )
+    return len(ended)
+
+
+def enqueue_wake(
+    conn: sqlite3.Connection, agent: str, message: Message, request_id: str, now: datetime
+) -> tuple[Message, str | None, bool]:
+    with write(conn):
+        if message.key is not None:
+            existing = find_by_key(conn, message.key)
+            if existing is not None:
+                return existing, None, False
+        _ensure_wake_tables(conn)
+        _fail_waits(conn, now)
+        _settle_ended_wakes(conn, now)
+        attempt = open_attempt(conn, agent, now)
+        if attempt is not None:
+            put_message(conn, replace(message, target=parked(attempt)))
+            return get_message(conn, message.id), attempt.attempt_id, False
+        active = active_wake(conn, agent)
+        if active is not None and active.state == "started" and active.attempt_id is not None:
+            put_message(conn, replace(message, target=f"{agent}/{active.attempt_id}"))
+            return get_message(conn, message.id), active.attempt_id, False
+        put_message(conn, message)
+        if active is not None:
+            return get_message(conn, message.id), None, False
+        conn.execute(
+            """INSERT INTO wake_requests (agent, request_id, state, updated_at)
+            VALUES (?, ?, 'queued', ?)""",
+            (agent, request_id, iso(now)),
+        )
+        return get_message(conn, message.id), None, True
+
+
+def sync_wake_attempt(conn: sqlite3.Connection, agent: str, now: datetime) -> bool:
+    if not _has_table(conn, "wake_requests"):
+        return False
+    with write(conn):
+        _fail_waits(conn, now)
+        _settle_ended_wakes(conn, now)
+        active = active_wake(conn, agent)
+        if active is None or active.state not in ("queued", "deferred"):
+            return False
+        return _park_onto_open_attempt(conn, agent, active.request_id, now) is not None
+
+
+def claim_wake(
+    conn: sqlite3.Connection, agent: str, new_request_id: str, deadline: datetime, now: datetime
+) -> WakeRequest | None:
+    if not _has_table(conn, "wake_requests"):
+        return None
+    with write(conn):
+        _fail_waits(conn, now)
+        _settle_ended_wakes(conn, now)
+        active = active_wake(conn, agent)
+        if active is None or active.state not in ("queued", "deferred"):
+            return None
+        if active.state == "deferred" and active.retry_at is not None and now < active.retry_at:
+            return None
+        stamp = iso(now)
+        if not has_pending_wake(conn, agent):
+            conn.execute(
+                """UPDATE wake_requests SET state = 'done', updated_at = ?
+                WHERE agent = ? AND request_id = ?""",
+                (stamp, agent, active.request_id),
+            )
+            return None
+        if _park_onto_open_attempt(conn, agent, active.request_id, now) is not None:
+            return None
+        if active.state == "queued":
+            conn.execute(
+                """UPDATE wake_requests SET state = 'invoking', deadline = ?, updated_at = ?
+                WHERE agent = ? AND request_id = ?""",
+                (iso(deadline), stamp, agent, active.request_id),
+            )
+            return _get_wake(conn, agent, active.request_id)
+        conn.execute(
+            """UPDATE wake_requests SET state = 'done', updated_at = ?
+            WHERE agent = ? AND request_id = ?""",
+            (stamp, agent, active.request_id),
+        )
+        conn.execute(
+            """INSERT INTO wake_requests (agent, request_id, state, deadline, updated_at)
+            VALUES (?, ?, 'invoking', ?, ?)""",
+            (agent, new_request_id, iso(deadline), stamp),
+        )
+        return _get_wake(conn, agent, new_request_id)
+
+
+def finish_wake_started(
+    conn: sqlite3.Connection,
+    agent: str,
+    request_id: str,
+    attempt_id: str,
+    reply_deadline: datetime,
+    now: datetime,
+) -> WakeRequest | None:
+    with write(conn):
+        current = _get_wake(conn, agent, request_id)
+        if current is None or current.state != "invoking":
+            return current
+        stamp = iso(now)
+        attempt = get_attempt(conn, agent, attempt_id)
+        if attempt is not None and attempt.state == "live" and attempt.session_id is not None:
+            _readdress_pending_wakes(conn, agent, attempt.session_id)
+            conn.execute(
+                """UPDATE wake_requests SET state = 'done', attempt_id = ?, deadline = ?,
+                updated_at = ? WHERE agent = ? AND request_id = ?""",
+                (attempt_id, iso(attempt.deadline), stamp, agent, request_id),
+            )
+        elif attempt is not None and attempt.state == "failed":
+            detail = f"start failed: attempt {attempt_id}: {attempt.reason}"
+            _fail_pending_wakes(conn, agent, detail, now)
+            conn.execute(
+                """UPDATE wake_requests SET state = 'failed', attempt_id = ?,
+                reason = 'attempt_failed', detail = ?, updated_at = ?
+                WHERE agent = ? AND request_id = ?""",
+                (attempt_id, attempt.reason, stamp, agent, request_id),
+            )
+        else:
+            effective = (
+                min(attempt.deadline, reply_deadline) if attempt is not None else reply_deadline
+            )
+            if now >= effective:
+                detail = f"start failed: attempt {attempt_id}: {ATTEMPT_EXPIRED_REASON}"
+                _fail_pending_wakes(conn, agent, detail, now)
+                conn.execute(
+                    """UPDATE wake_requests SET state = 'failed', attempt_id = ?,
+                    reason = 'attempt_expired', detail = ?, updated_at = ?
+                    WHERE agent = ? AND request_id = ?""",
+                    (attempt_id, ATTEMPT_EXPIRED_REASON, stamp, agent, request_id),
+                )
+            else:
+                count = _park_pending_wakes(conn, agent, attempt_id)
+                still_waiting = count > 0 or _has_parked_pending(conn, agent, attempt_id)
+                new_state = "started" if still_waiting else "done"
+                conn.execute(
+                    """UPDATE wake_requests SET state = ?, attempt_id = ?, deadline = ?,
+                    updated_at = ? WHERE agent = ? AND request_id = ?""",
+                    (new_state, attempt_id, iso(effective), stamp, agent, request_id),
+                )
+        return _get_wake(conn, agent, request_id)
+
+
+def _awaiting_running(wake: WakeRequest) -> bool:
+    return wake.state == "invoking" or (wake.state == "queued" and wake.reason == "already_running")
+
+
+def defer_wake_running(
+    conn: sqlite3.Connection, agent: str, request_id: str, session_id: str, now: datetime
+) -> WakeRequest | None:
+    with write(conn):
+        current = _get_wake(conn, agent, request_id)
+        if current is None or not _awaiting_running(current):
+            return current
+        conn.execute(
+            """UPDATE wake_requests SET state = 'queued', reason = 'already_running',
+            detail = ?, deadline = NULL, updated_at = ? WHERE agent = ? AND request_id = ?""",
+            (session_id, iso(now), agent, request_id),
+        )
+        return _get_wake(conn, agent, request_id)
+
+
+def finish_wake_running(
+    conn: sqlite3.Connection, agent: str, request_id: str, session_id: str, now: datetime
+) -> WakeRequest | None:
+    with write(conn):
+        current = _get_wake(conn, agent, request_id)
+        if current is None or not _awaiting_running(current):
+            return current
+        _readdress_pending_wakes(conn, agent, session_id)
+        conn.execute(
+            """UPDATE wake_requests SET state = 'done', reason = NULL, detail = ?, updated_at = ?
+            WHERE agent = ? AND request_id = ?""",
+            (f"already_running {session_id}", iso(now), agent, request_id),
+        )
+        return _get_wake(conn, agent, request_id)
+
+
+def finish_wake_deferred(
+    conn: sqlite3.Connection, agent: str, request_id: str, retry_at: datetime, now: datetime
+) -> WakeRequest | None:
+    with write(conn):
+        current = _get_wake(conn, agent, request_id)
+        if current is None or current.state != "invoking":
+            return current
+        state = "deferred" if has_pending_wake(conn, agent) else "done"
+        conn.execute(
+            """UPDATE wake_requests SET state = ?, retry_at = ?, deadline = NULL, updated_at = ?
+            WHERE agent = ? AND request_id = ?""",
+            (state, iso(retry_at), iso(now), agent, request_id),
+        )
+        return _get_wake(conn, agent, request_id)
+
+
+def finish_wake_failed(
+    conn: sqlite3.Connection,
+    agent: str,
+    request_id: str,
+    reason_code: str,
+    detail: str,
+    now: datetime,
+) -> WakeRequest | None:
+    with write(conn):
+        current = _get_wake(conn, agent, request_id)
+        if current is None or not _awaiting_running(current):
+            return current
+        parked_wake = _park_onto_open_attempt(conn, agent, request_id, now)
+        if parked_wake is not None:
+            return parked_wake
+        _fail_pending_wakes(conn, agent, detail, now)
+        conn.execute(
+            """UPDATE wake_requests SET state = 'failed', reason = ?, detail = ?, updated_at = ?
+            WHERE agent = ? AND request_id = ?""",
+            (reason_code, detail, iso(now), agent, request_id),
+        )
+        return _get_wake(conn, agent, request_id)
+
+
+def settle_wake_done(conn: sqlite3.Connection, agent: str, request_id: str, now: datetime) -> None:
+    if not _has_table(conn, "wake_requests"):
+        return
+    with write(conn):
+        conn.execute(
+            """UPDATE wake_requests SET state = 'done', updated_at = ?
+            WHERE agent = ? AND request_id = ? AND state IN ('queued', 'invoking', 'deferred')""",
+            (iso(now), agent, request_id),
+        )
+
+
+def fail_active_wake(
+    conn: sqlite3.Connection,
+    agent: str,
+    request_id: str,
+    reason_code: str,
+    detail: str,
+    now: datetime,
+) -> WakeRequest | None:
+    if not _has_table(conn, "wake_requests"):
+        return None
+    with write(conn):
+        current = _get_wake(conn, agent, request_id)
+        if current is None or current.state not in ("queued", "deferred"):
+            return current
+        _fail_pending_wakes(conn, agent, detail, now)
+        conn.execute(
+            """UPDATE wake_requests SET state = 'failed', reason = ?, detail = ?, updated_at = ?
+            WHERE agent = ? AND request_id = ?""",
+            (reason_code, detail, iso(now), agent, request_id),
+        )
+        return _get_wake(conn, agent, request_id)

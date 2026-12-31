@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "status": "error",
+  "exit_code": 1,
+  "error": {
+    "code": "wake_command_configured",
+    "message": "cannot launch 'wrapped': configured with wake_command /bin/wake"
+  }
+}

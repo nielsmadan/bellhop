@@ -18,7 +18,7 @@ from bellhop.cli.messages import (
 )
 from bellhop.cli.presentation import escape_controls, print_json, print_lines, print_warnings
 from bellhop.cli.waking import WakeMode, key_reused, wake_locked
-from bellhop.codes import INVALID_CONFIG, LAUNCH_FAILED, TARGET_NOT_FOUND
+from bellhop.codes import INVALID_CONFIG, LAUNCH_FAILED, TARGET_NOT_FOUND, WAKE_COMMAND_CONFIGURED
 from bellhop.delivery import new_id
 from bellhop.envelope import check_body, check_controls, clean_sender
 from bellhop.errors import BellhopError
@@ -85,6 +85,12 @@ def launch(args: argparse.Namespace, ctx: Context) -> int:
             f"no agent '{name}' in {ctx.config.path}",
             code=TARGET_NOT_FOUND,
             candidates=get_close_matches(name, sorted(ctx.config.agents), n=5, cutoff=0.6),
+        )
+    if agent.wake_command:
+        raise BellhopError(
+            f"cannot launch '{name}': configured with wake_command "
+            f"{escape_controls(agent.wake_command[0])}",
+            code=WAKE_COMMAND_CONFIGURED,
         )
     if not agent.command:
         raise BellhopError(

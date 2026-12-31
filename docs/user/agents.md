@@ -44,8 +44,9 @@ reports the failure.
 |---|---|
 | `harness` | `claude`, `codex`, `pi` or `antigravity`; required (`antigravity` requires bellhop 0.6.0 or newer; older versions refuse a config with an unknown harness, and then the whole config) |
 | `cwd` | the directory the agent starts in; `~` is expanded; default `$HOME` |
-| `command` | the argv that starts the agent, never a shell string; usually a wrapper script. Its first element is a program, not `NAME=value`. An agent without `command` can be bound but not started |
-| `unavailable` | optional single-line text shown when `command` is absent and a sender tries to wake or launch the agent (bellhop 0.6.0 or newer; older versions refuse the unknown key). Must be non-empty and free of line breaks and control characters. Ignored when `command` is set (`bellhop doctor` reports the contradiction) |
+| `command` | the argv that starts the agent, never a shell string; usually a wrapper script. Its first element is a program, not `NAME=value`. An agent without `command` can be bound or woken with `wake_command`, not started by built-in `launch` |
+| `wake_command` | optional non-empty argv that replaces built-in start for `send --wake`, never a shell string; its first element is a non-empty program, not `NAME=value`. It receives a bounded JSON request on stdin (never queued message text) and answers with one JSON line on stdout ([details](external-starts.md#waking-through-your-own-command)). When set, explicit `bellhop launch <agent>` refuses with `wake_command_configured` and names only the program, never its arguments |
+| `unavailable` | optional single-line text shown when `command` is absent (and `wake_command` is absent) and a sender tries to wake or launch the agent (bellhop 0.6.0 or newer; older versions refuse the unknown key). Must be non-empty and free of line breaks and control characters. Ignored when `command` or `wake_command` is set (`bellhop doctor` reports the contradiction) |
 | `env` | variables added to the agent's environment; `~` is expanded. The agent's homes (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`) belong here: bellhop finds the agent's sockets, rollouts and session files from them, whatever the sender's own environment says |
 | `server_command` | Codex only: the argv that starts its app server; default `codex app-server`. Like `command`, a wrapper here should `exec` the server; bellhop runs it in a process group of its own and stops that whole group when the TUI exits, so a wrapper that does not `exec` is stopped with its server |
 
@@ -111,7 +112,10 @@ server by that message.
 
 `bellhop launch <agent> [--prompt TEXT | --start-prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait]`
 and `bellhop send <agent> TEXT --wake`, under one lock per agent (`--prompt` and `--start-prompt`
-are mutually exclusive):
+are mutually exclusive). For an agent configured with `wake_command`, `launch` refuses with
+`wake_command_configured` (naming only `wake_command[0]`), and `send --wake` stores the message once
+and delegates starting to the wrapper via the drainer without falling back to the built-in launch
+([external starts](external-starts.md#waking-through-your-own-command)). Otherwise:
 
 - The agent's binding is `live`: nothing is started. `launch --prompt` sends the prompt as an
   `idle` message; `launch --start-prompt` skips the prompt without storing, holding or sending

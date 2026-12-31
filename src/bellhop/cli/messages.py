@@ -37,6 +37,7 @@ from bellhop.store import (
     GONE_DETAIL,
     REPLACED_DETAIL,
     SETTLED_DETAIL,
+    active_wake,
     find_by_key,
     get_binding,
     get_message,
@@ -54,6 +55,7 @@ from bellhop.targets import (
     live_session,
     session_addresses,
 )
+from bellhop.wake import WAKE_FAILED
 
 CONFIRM_POLL_SECONDS = 0.2
 NEVER_PUSHED = frozenset({EXPIRED_DETAIL, GONE_DETAIL, REPLACED_DETAIL})
@@ -221,7 +223,7 @@ def emit_message(stored: Message, args: argparse.Namespace, ctx: Context) -> int
 
 
 def failed_start_detail(detail: str | None) -> bool:
-    return (detail or "").startswith((START_FAILED, ABANDONED_DETAIL))
+    return (detail or "").startswith((START_FAILED, ABANDONED_DETAIL, WAKE_FAILED))
 
 
 def message_line(message: Message) -> str:
@@ -295,6 +297,16 @@ def unrouted(urgency: Urgency) -> Delivery:
     return Delivery(None, None, urgency, None)
 
 
+def _has_started_wake(ctx: Context, agent: str) -> bool:
+    prior = active_wake(ctx.conn, agent)
+    return (
+        prior is not None
+        and prior.state == "started"
+        and prior.attempt_id is not None
+        and (prior.deadline is None or prior.deadline > ctx.now())
+    )
+
+
 def send(args: argparse.Namespace, ctx: Context) -> int:
     body = read_body(args)
     explicit = explicit_sender(args)
@@ -311,7 +323,9 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
         draft = Draft(body, sender, args.key, bool(args.wake))
         woken = None
         attempt = ctx.open_attempt(target.name) if waking and target.kind == "agent" else None
-        if attempt is not None:
+        if attempt is not None or (
+            waking and target.kind == "agent" and _has_started_wake(ctx, target.name)
+        ):
             target = replace(target, session=None)
         if waking and target.kind == "agent" and target.session is None:
             unsent = build(target, unrouted(args.urgency), draft, new_id(), ctx.now())
@@ -326,7 +340,7 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
     if woken is not None and woken.outcome != "send" and woken.message is not None:
         if args.confirm and woken.outcome in ("start", "queue"):
             ctx.warnings.append("--confirm does not wait for a message that starts its agent")
-        warn_of_attempt(target, woken.message, ctx)
+        warn_of_attempt(target, woken.message, ctx, attempt_id=woken.attempt_id)
         ctx.kick(again=woken.outcome == "start")
         return emit_message(woken.message, args, ctx)
     sent = send_message(
@@ -349,13 +363,16 @@ def now_waits(target: Target, sent: Message) -> bool:
     )
 
 
-def warn_of_attempt(target: Target, sent: Message, ctx: Context) -> None:
+def warn_of_attempt(
+    target: Target, sent: Message, ctx: Context, *, attempt_id: str | None = None
+) -> None:
     if target.kind != "agent" or target.session is not None or sent.state != "pending":
         return
     attempt = ctx.open_attempt(target.name)
-    if attempt is not None and sent.urgency != "hold":
+    known = attempt.attempt_id if attempt is not None else attempt_id
+    if known is not None and sent.urgency != "hold":
         ctx.warnings.append(
-            f"'{target.name}' is being started by attempt {attempt.attempt_id}; "
+            f"'{target.name}' is being started by attempt {known}; "
             f"the message waits for it{' and fails with it' if sent.wake else ''}"
         )
 

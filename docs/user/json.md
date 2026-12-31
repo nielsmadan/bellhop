@@ -60,7 +60,7 @@ Returned by `send` (`message`), and in lists by `status`, `settle` and `inbox` (
 | `state` | see below |
 | `degraded_from` | `now` when a `now` message went out as `idle` because the route cannot interrupt (by `send` or later by the drainer); the original urgency when `--or-hold` turned it into a `hold`; else null. Only `urgency: "hold"` means the message was held; a non-null `degraded_from` alone does not |
 | `route` | the route that took the push, or that last answered `busy` (`claude-relay`, `claude-socket`, `codex-app-server`, `opencode-plugin`, `pi-extension`, `antigravity-language-server`, …), `launch` for the first message of a start (passed as the agent's prompt argument), or `none` (the string; `sessions[].route` uses `null` instead) |
-| `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `settled before delivery`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start failed: attempt <id>: …` (a `--wake` message whose [start attempt](#start-attempts) ended without a session), `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
+| `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `settled before delivery`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start failed: attempt <id>: …` (a `--wake` message whose [start attempt](#start-attempts) ended without a session), `wake failed: <reason>: <message>` (a `--wake` message whose configured [`wake_command`](external-starts.md#waking-through-your-own-command) failed, timed out or returned an invalid or unreachable reply), `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
 | `created_at` | when it was stored |
 | `sent_at` | when the push was accepted; null unless `state` is `sent` or `confirmed` |
 | `confirmed_at` | when the receiver's transcript showed it, or null |
@@ -157,6 +157,7 @@ Nothing is stored when one of these is returned (except `interrupted` and `inter
 | `doctor_failed` | 1 | `doctor` found a failed check; the error also carries `checks` and `pruned` |
 | `export_failed` | 1 | `integration export` could not create or write the copy |
 | `launch_failed` | 1 | `launch` stopped before tmux opened a session: no free session name (`<agent>` to `<agent>-9` all exist), or tmux gave no answer or did not run (`send --wake` stores the message `pending` with a warning instead); or `launch` waited for a start that failed without storing a message of its own (bare `launch`, or `launch --start-prompt` joining an already-`starting` agent) |
+| `wake_command_configured` | 1 | explicit `bellhop launch <agent>` for an agent configured with `wake_command`; names only the configured program, never its arguments |
 | `internal_error` | 1 | an unexpected failure |
 | `interrupted` | 130 | Ctrl-C |
 

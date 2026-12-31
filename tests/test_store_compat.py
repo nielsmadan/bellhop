@@ -534,3 +534,29 @@ def test_an_older_drainer_delivers_a_completed_wake_only_to_its_own_session(
     done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
 
     assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("version", [V070, V050, V040], ids=["0.7.0", "0.5.0", "0.4.0"])
+def test_an_older_drainer_handles_wake_command_handoff_without_following_agent(
+    bell: Bell, historical: dict[str, Historical], version: str
+) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('[agents.wrapped]\nharness = "claude"\nwake_command = ["/bin/wake"]\n')
+    path = bell.tmp / "state-home" / "bellhop" / store.FILE_NAME
+    bell.run("send", "wrapped", "for exact", "--wake", "--from", "t")
+    with closing(store.connect(path)) as conn:
+        assert store.schema_version(conn) == 3
+        store.claim_wake(conn, "wrapped", "wk_x", NOW, NOW)
+        active = store.active_wake(conn, "wrapped")
+        assert active is not None
+        store.finish_wake_running(conn, "wrapped", active.request_id, "new", NOW)
+        conn.execute(
+            """INSERT INTO bindings (agent, harness, state, session_id, updated_at)
+            VALUES ('wrapped', 'claude', 'live', 'late', '2026-11-14T09:00:00Z')"""
+        )
+
+    argv = historical[version].argv(OLD_REBOUND, str(path))
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr

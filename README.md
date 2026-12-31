@@ -74,7 +74,7 @@ are dropped ([details](docs/user/agents.md#what-bellhop-runs)).
 | [Getting started](docs/user/getting-started.md) | install, connect each harness, first message |
 | [Sending and reading](docs/user/sending.md) | targets, urgency, the inbox, receipts, exit codes |
 | [Agents](docs/user/agents.md) | naming sessions, configuring agents, `launch` and `--wake` |
-| [Starting an agent with your own program](docs/user/external-starts.md) | report a start that bellhop does not make itself |
+| [Starting an agent with your own program](docs/user/external-starts.md) | report a start that bellhop does not make itself, or configure `wake_command` |
 | [JSON output](docs/user/json.md) | every `--json` object and error code |
 | [Known limits](docs/reference/limits.md) | what bellhop does not do, and what you see |
 | [Sandboxing](docs/user/sandboxing.md) | what to grant a sandboxed agent, and what each grant allows |

@@ -359,15 +359,39 @@ def _agent_configs(ctx: Context) -> list[Check]:
     except BellhopError:
         return []
     both = sorted(
-        name for name, agent in agents.items() if agent.command and agent.unavailable is not None
+        name
+        for name, agent in agents.items()
+        if agent.command and not agent.wake_command and agent.unavailable is not None
     )
-    if not both:
+    wake_both = sorted(
+        name
+        for name, agent in agents.items()
+        if not agent.command and agent.wake_command and agent.unavailable is not None
+    )
+    all_three = sorted(
+        name
+        for name, agent in agents.items()
+        if agent.command and agent.wake_command and agent.unavailable is not None
+    )
+    parts = []
+    if both:
+        parts.append(
+            f"{', '.join(both)}: set both command and unavailable; "
+            "unavailable is ignored while command is set"
+        )
+    if wake_both:
+        parts.append(
+            f"{', '.join(wake_both)}: set both wake_command and unavailable; "
+            "unavailable is ignored while wake_command is set"
+        )
+    if all_three:
+        parts.append(
+            f"{', '.join(all_three)}: set command, wake_command and unavailable; "
+            "unavailable is ignored while command or wake_command is set"
+        )
+    if not parts:
         return []
-    detail = (
-        f"{', '.join(both)}: set both command and unavailable; "
-        "unavailable is ignored while command is set"
-    )
-    return [Check("agent config", False, detail)]
+    return [Check("agent config", False, "; ".join(parts))]
 
 
 def run_checks(ctx: Context) -> tuple[list[Check], Path | None]:

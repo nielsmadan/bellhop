@@ -57,6 +57,7 @@ type MessageState = Literal["pending", "sending", "sent", "confirmed", "read", "
 type PushOutcome = Literal["accepted", "busy", "rejected", "unknown"]
 type TargetKind = Literal["session", "agent"]
 type BindingState = Literal["starting", "live", "failed"]
+type WakeState = Literal["queued", "invoking", "deferred", "started", "done", "failed"]
 
 URGENCIES: Mapping[str, Urgency] = {"now": "now", "idle": "idle", "hold": "hold"}
 FAKE_ROUTES_ENV = "BELLHOP_FAKE_ROUTES"
@@ -133,3 +134,16 @@ class Attempt:
     deadline: datetime
     announced_at: datetime
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class WakeRequest:
+    agent: str
+    request_id: str
+    state: WakeState
+    updated_at: datetime
+    attempt_id: str | None = None
+    deadline: datetime | None = None
+    retry_at: datetime | None = None
+    reason: str | None = None
+    detail: str | None = None

@@ -36,7 +36,7 @@ SOURCE = ROOT / "src"
 EXAMPLE = ROOT / "docs" / "examples" / "external_start.py"
 CODEX_EXAMPLE = ROOT / "docs" / "examples" / "codex_external_start.py"
 CODEX_BOOTSTRAP = "read your instructions; a message follows"
-WORK_TABLES = ("messages", "bindings", "start_attempts")
+WORK_TABLES = ("messages", "bindings", "start_attempts", "wake_requests")
 CHILD_SECONDS = 10.0
 DRAINER_SECONDS = 30.0
 LATE_DRAINER_SECONDS = 2.5
@@ -261,6 +261,7 @@ class World:
 
     def close(self, *, keep: bool = False, seconds: float = DRAINER_SECONDS) -> None:
         (self.path / "example-stop").touch()
+        (self.path / "wake-example-stop").touch()
         stuck = [child.pid for child in self.children if not end(child)]
         problems = [f"processes {stuck} did not end"] if stuck else []
         if self.store.exists():
@@ -929,8 +930,593 @@ def stop(number: int, _frame: FrameType | None) -> None:
     raise Interrupted(number)
 
 
+def prepare_wake(world: World) -> None:
+    config_path = world.path / "config" / "bellhop" / "config.toml"
+    wrapper = world.path / "wake_stub.py"
+    wrapper.write_text(WAKE_STUB)
+    wrapper.chmod(0o755)
+    extra = [
+        ("w_refuse", "claude", [str(wrapper), str(world.path), "--never-print-this-arg"]),
+        ("w_start", "claude", [sys.executable, str(wrapper), str(world.path), "w_start"]),
+        ("w_delay", "claude", [sys.executable, str(wrapper), str(world.path), "w_delay"]),
+        ("w_delay_ok", "claude", [sys.executable, str(wrapper), str(world.path), "w_delay_ok"]),
+        ("w_running", "claude", [sys.executable, str(wrapper), str(world.path), "w_running"]),
+        ("w_missing", "claude", [sys.executable, str(wrapper), str(world.path), "w_missing"]),
+        ("w_defer", "claude", [sys.executable, str(wrapper), str(world.path), "w_defer"]),
+        (
+            "w_defer_early",
+            "claude",
+            [sys.executable, str(wrapper), str(world.path), "w_defer_early"],
+        ),
+        (
+            "w_defer_settle",
+            "claude",
+            [sys.executable, str(wrapper), str(world.path), "w_defer_settle"],
+        ),
+        ("w_fail", "claude", [sys.executable, str(wrapper), str(world.path), "w_fail"]),
+        ("w_bad", "claude", [sys.executable, str(wrapper), str(world.path), "w_bad"]),
+        ("w_nonzero", "claude", [sys.executable, str(wrapper), str(world.path), "w_nonzero"]),
+        ("w_slow", "claude", [sys.executable, str(wrapper), str(world.path), "w_slow"]),
+        ("w_cfg", "claude", [sys.executable, str(wrapper), str(world.path), "w_cfg"]),
+        ("w_example", "claude", [sys.executable, str(world.path / "wake_example_shim.py")]),
+    ]
+    blocks = "".join(
+        f'\n[agents.{name}]\nharness = "{harness}"\ncwd = "{world.path}"\n'
+        f"wake_command = {json.dumps(argv)}\n"
+        for name, harness, argv in extra
+    )
+    config_path.write_text(config_path.read_text() + blocks)
+    if world.installed is None:
+        shim = world.path / "bin" / "bellhop"
+        shim.write_text(
+            f'#!/bin/sh\nPYTHONPATH="{SOURCE}" exec "{sys.executable}" -m bellhop "$@"\n'
+        )
+        shim.chmod(0o755)
+    example_bin = world.path / "example-bin"
+    example_bin.mkdir(exist_ok=True)
+    for tool in ("bellhop", "hooklinesinker"):
+        target = world.path / "bin" / tool
+        wrapper_bin = example_bin / tool
+        wrapper_bin.write_text(
+            f'#!/bin/sh\nFAKE_HLS_OUTPUT="{world.path / "hls.json"}" '
+            f'BELLHOP_FAKE_ROUTES="{world.path / "routes.json"}" '
+            f'PROBE_WORLD="{world.path}" '
+            f'exec "{target}" "$@"\n'
+        )
+        wrapper_bin.chmod(0o755)
+    agent_script = world.path / "wake_agent.py"
+    agent_script.write_text(
+        FAKE_AGENT.replace("example-stop", "wake-example-stop").replace(
+            "example-whoami.json", "wake-example-whoami.json"
+        )
+    )
+    shim_py = world.path / "wake_example_shim.py"
+    shim_py.write_text(
+        "import os, sys\n"
+        f'os.environ["PATH"] = "{example_bin}:" + os.environ.get("PATH", "")\n'
+        f'os.environ["PROBE_WORLD"] = "{world.path}"\n'
+        f'os.environ["FAKE_HLS_OUTPUT"] = "{world.path / "hls.json"}"\n'
+        f'os.environ["BELLHOP_FAKE_ROUTES"] = "{world.path / "routes.json"}"\n'
+        f'os.execv("{sys.executable}", ["{sys.executable}", "{ROOT / "docs" / "examples" / "wake_command.py"}", '
+        f'"--state-dir", "{world.path / "wake-state"}", "{sys.executable}", "{agent_script}"])\n'
+    )
+
+
+WAKE_STUB = """#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys, time
+from datetime import UTC, datetime, timedelta
+
+world = pathlib.Path(sys.argv[1])
+agent = sys.argv[2]
+raw = sys.stdin.readline()
+req = json.loads(raw)
+calls_path = world / f"wake-calls-{agent}.jsonl"
+with calls_path.open("a") as handle:
+    handle.write(json.dumps({"req": req, "env_keys": sorted(os.environ), "at": datetime.now(UTC).isoformat()}) + "\\n")
+plan = json.loads((world / f"wake-plan-{agent}.json").read_text())
+step_index = len(calls_path.read_text().splitlines()) - 1
+step = plan[min(step_index, len(plan) - 1)]
+kind = step["kind"]
+env = {
+    **os.environ,
+    "FAKE_HLS_OUTPUT": str(world / "hls.json"),
+    "BELLHOP_FAKE_ROUTES": str(world / "routes.json"),
+}
+if kind == "started_announce":
+    ends = (datetime.now(UTC) + timedelta(seconds=step.get("ttl", 60))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    attempt = step["attempt"]
+    session = step["session"]
+    r = subprocess.run(
+        [str(world / "bin" / "bellhop"), "start", "announce", agent, "--attempt", attempt, "--session", session, "--deadline", ends, "--json"],
+        env=env, capture_output=True, text=True, timeout=15,
+    )
+    if r.returncode != 0:
+        print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "failed", "reason": "announce_error", "message": r.stdout or r.stderr}))
+    else:
+        print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "started", "attempt_id": attempt, "deadline": ends}))
+elif kind == "started_delayed":
+    ends = (datetime.now(UTC) + timedelta(seconds=step.get("ttl", 10))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "started", "attempt_id": step["attempt"], "deadline": ends}))
+elif kind == "already_running":
+    print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "already_running", "session_id": step["session_id"]}))
+elif kind == "deferred":
+    retry_at = (datetime.now(UTC) + timedelta(seconds=step.get("delay", 8))).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "deferred", "retry_at": retry_at}))
+elif kind == "failed":
+    print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "failed", "reason": step.get("reason", "declined"), "message": step.get("message", "no slot")}))
+elif kind == "bad_json":
+    print("not json at all")
+elif kind == "nonzero":
+    sys.stderr.write("wrapper-secret-stderr\\n")
+    sys.exit(7)
+elif kind == "slow_failed":
+    time.sleep(step.get("sleep", 2.5))
+    print(json.dumps({"schema_version": 1, "request_id": req["request_id"], "outcome": "failed", "reason": "slow_done", "message": "finished late"}))
+"""
+
+
+def wake_calls(world: World, agent: str) -> list[dict[str, Any]]:
+    path = world.path / f"wake-calls-{agent}.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def set_wake_plan(world: World, agent: str, *steps: Mapping[str, object]) -> None:
+    (world.path / f"wake-plan-{agent}.json").write_text(json.dumps(list(steps)))
+
+
+def _message_state_reader(world: World, mid: str) -> Callable[[], str]:
+    def read_state() -> str:
+        return world.message(mid)[0]
+
+    return read_state
+
+
+def wake_row(world: World, agent: str) -> tuple[str, str | None, str | None, str | None]:
+    with contextlib.closing(sqlite3.connect(world.store)) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'wake_requests'"
+        ).fetchone()
+        if exists is None:
+            return ("", None, None, None)
+        row = conn.execute(
+            "SELECT state, attempt_id, deadline, retry_at FROM wake_requests "
+            "WHERE agent = ? ORDER BY updated_at DESC LIMIT 1",
+            (agent,),
+        ).fetchone()
+        if row is None:
+            return ("", None, None, None)
+        return (str(row[0]), row[1], row[2], row[3])
+
+
+def _insertion_bodies(world: World, ids: Sequence[str]) -> list[str]:
+    wanted = set(ids)
+    with contextlib.closing(sqlite3.connect(world.store)) as conn:
+        rows = conn.execute("SELECT id, body FROM messages ORDER BY seq").fetchall()
+        return [str(body) for mid, body in rows if mid in wanted]
+
+
+def wake_launch_refusal(world: World) -> None:
+    world.show()
+    reply = world.run("launch", "w_refuse")
+    world.check(
+        "launch refuses wake_command agent", reply["error"]["code"], "wake_command_configured"
+    )
+    msg = reply["error"]["message"]
+    world.check(
+        "launch refusal names program without arguments",
+        (str(world.path / "wake_stub.py") in msg, "--never-print-this-arg" in msg),
+        (True, False),
+    )
+    world.check("refused launch invokes nothing", wake_calls(world, "w_refuse"), [])
+    plain = world.run("send", "w_refuse", "no-wake-control", "--from", "probe")
+    world.check("ordinary send without --wake stays pending", plain["message"]["state"], "pending")
+    world.check("ordinary send without --wake invokes nothing", wake_calls(world, "w_refuse"), [])
+
+
+def wake_started_and_simultaneous(world: World) -> None:
+    world.show()
+    world.route(reachable=True)
+    (world.path / "pushes.jsonl").unlink(missing_ok=True)
+    set_wake_plan(
+        world, "w_start", {"kind": "started_announce", "attempt": "ws1", "session": CLAUDE}
+    )
+    secret_env = {"OPENAI_API_KEY": "sk-probe-secret", "CLAUDE_CODE_SESSION_ID": "caller-leak"}
+    procs = [
+        world.spawn(
+            "send", "w_start", f"secret-body-{n}", "--wake", "--from", "probe", env=secret_env
+        )
+        for n in range(3)
+    ]
+    replies = [json.loads(proc.communicate(timeout=30)[0]) for proc in procs]
+    ids = [r["message"]["id"] for r in replies]
+    world.check(
+        "simultaneous wakes all store pending",
+        [r["message"]["state"] for r in replies],
+        ["pending"] * 3,
+    )
+    world.check(
+        "wrapper invoked once and announced",
+        eventually(lambda: len(wake_calls(world, "w_start")), 1, 10),
+        1,
+    )
+    call = wake_calls(world, "w_start")[0]
+    world.check(
+        "wrapper receives bounded request without message text or caller secrets",
+        (
+            sorted(call["req"]),
+            "OPENAI_API_KEY" in call["env_keys"],
+            "CLAUDE_CODE_SESSION_ID" in call["env_keys"],
+        ),
+        (["agent", "deadline", "request_id", "schema_version"], False, False),
+    )
+    world.check(
+        "wrapper announced attempt without deadlocking",
+        eventually(
+            lambda: outcome(world.start("status", "w_start", "ws1")), ("starting", CLAUDE), 10
+        ),
+        ("starting", CLAUDE),
+    )
+    with process() as owner:
+        world.show(record(world, "claude", CLAUDE, owner))
+        world.check(
+            "complete binds w_start",
+            outcome(world.start("complete", "w_start", "ws1", "--session", CLAUDE)),
+            ("live", CLAUDE),
+        )
+        expected_pushes = [(CLAUDE, body) for body in _insertion_bodies(world, ids)]
+        world.check(
+            "all three wakes delivered once in insertion order",
+            eventually(
+                lambda: ([world.message(i)[0] for i in ids], world.pushes()),
+                (["confirmed"] * 3, expected_pushes),
+                10,
+            ),
+            (["confirmed"] * 3, expected_pushes),
+        )
+    world.check("still only one wake invocation", len(wake_calls(world, "w_start")), 1)
+
+
+def wake_delayed_and_expiry(world: World) -> None:
+    world.show()
+    world.route(reachable=True)
+    log_path = world.path / "pushes.jsonl"
+    log_path.unlink(missing_ok=True)
+    set_wake_plan(world, "w_delay", {"kind": "started_delayed", "attempt": "wd1", "ttl": 8})
+
+    def msg_state(mid: str) -> str:
+        with contextlib.closing(sqlite3.connect(world.store)) as conn:
+            row = conn.execute("SELECT state FROM messages WHERE id = ?", (mid,)).fetchone()
+            return str(row[0])
+
+    with world.locked() as held:
+        mid = world.run("send", "w_delay", "delayed-expire", "--wake", "--from", "probe")[
+            "message"
+        ]["id"]
+        drainer = world.own_drainer(held)
+        world.check(
+            "delayed started reply persisted",
+            eventually(lambda: wake_row(world, "w_delay")[:2], ("started", "wd1"), 10),
+            ("started", "wd1"),
+        )
+        persisted = wake_row(world, "w_delay")
+        world.check("delayed started deadline persisted", persisted[2] is not None, True)
+        world.check(
+            "delayed wake stays pending before deadline",
+            (drainer.poll(), msg_state(mid)),
+            (None, "pending"),
+        )
+        drainer.terminate()
+        drainer.wait(timeout=CHILD_SECONDS)
+    world.run("agents")
+    world.check(
+        "delayed wake fails after drainer restart at deadline",
+        eventually(lambda: msg_state(mid), "failed", 20),
+        "failed",
+    )
+    world.check(
+        "delayed wake failure names attempt expiry",
+        world.message(mid)[1],
+        "start failed: attempt wd1: the deadline passed before the start completed",
+    )
+    world.check("delayed expiry never repeats wake_command", len(wake_calls(world, "w_delay")), 1)
+
+    set_wake_plan(world, "w_delay_ok", {"kind": "started_delayed", "attempt": "wd2", "ttl": 30})
+    mid_ok = world.run("send", "w_delay_ok", "delayed-ok", "--wake", "--from", "probe")["message"][
+        "id"
+    ]
+    world.check(
+        "delayed ok persisted",
+        eventually(lambda: wake_row(world, "w_delay_ok")[:2], ("started", "wd2"), 10),
+        ("started", "wd2"),
+    )
+    world.start("announce", "w_delay_ok", "wd2", "--session", CLAUDE, "--deadline", later(60))
+    with process() as owner:
+        world.show(record(world, "claude", CLAUDE, owner))
+        world.check(
+            "delayed ok completes",
+            outcome(world.start("complete", "w_delay_ok", "wd2", "--session", CLAUDE)),
+            ("live", CLAUDE),
+        )
+        world.check(
+            "delayed ok delivers once",
+            eventually(
+                lambda: (world.message(mid_ok)[0], world.pushes()),
+                ("confirmed", [(CLAUDE, "delayed-ok")]),
+                10,
+            ),
+            ("confirmed", [(CLAUDE, "delayed-ok")]),
+        )
+
+
+def wake_already_running(world: World) -> None:
+    world.show()
+    world.route(reachable=True)
+    (world.path / "pushes.jsonl").unlink(missing_ok=True)
+    set_wake_plan(world, "w_running", {"kind": "already_running", "session_id": CLAUDE})
+    with process() as owner:
+        world.show(record(world, "claude", CLAUDE, owner))
+        mid = world.run("send", "w_running", "to-live", "--wake", "--from", "probe")["message"][
+            "id"
+        ]
+        world.check(
+            "already_running delivers to exact session",
+            eventually(
+                lambda: (world.message(mid)[0], world.pushes()),
+                ("confirmed", [(CLAUDE, "to-live")]),
+                10,
+            ),
+            ("confirmed", [(CLAUDE, "to-live")]),
+        )
+        rows = {row["agent"]: row for row in world.run("agents")["agents"]}
+        world.check("already_running binds nothing", rows["w_running"]["binding"], None)
+
+    set_wake_plan(world, "w_missing", {"kind": "already_running", "session_id": OTHER})
+    mid_miss = world.run("send", "w_missing", "to-missing", "--wake", "--from", "probe")["message"][
+        "id"
+    ]
+    world.check(
+        "already_running unlisted fails visibly",
+        eventually(lambda: world.message(mid_miss)[0], "failed", 10),
+        "failed",
+    )
+    world.check(
+        "missing reason names session_not_found",
+        "session_not_found" in str(world.message(mid_miss)[1]),
+        True,
+    )
+
+
+def wake_deferred_and_early(world: World) -> None:
+    world.show()
+    world.route(reachable=True)
+    (world.path / "pushes.jsonl").unlink(missing_ok=True)
+    set_wake_plan(
+        world,
+        "w_defer",
+        {"kind": "deferred", "delay": 6},
+        {"kind": "failed", "reason": "after_defer", "message": "retried"},
+    )
+    with world.locked() as held:
+        mid = world.run("send", "w_defer", "wait-defer", "--wake", "--from", "probe")["message"][
+            "id"
+        ]
+        drainer = world.own_drainer(held)
+        world.check(
+            "first deferred state persisted",
+            eventually(lambda: wake_row(world, "w_defer")[0], "deferred", 10),
+            "deferred",
+        )
+        retry_at_str = wake_row(world, "w_defer")[3]
+        world.check("deferred retry_at persisted", retry_at_str is not None, True)
+        drainer.terminate()
+        drainer.wait(timeout=CHILD_SECONDS)
+    retry_at = datetime.fromisoformat(str(retry_at_str))
+    world.run("agents")
+    early_wait = min(1.5, max(0.0, (retry_at - datetime.now(UTC)).total_seconds() - 1.0))
+    if early_wait > 0:
+        time.sleep(early_wait)
+    world.check(
+        "deferred not retried early after drainer restart",
+        (datetime.now(UTC) < retry_at, len(wake_calls(world, "w_defer"))),
+        (True, 1),
+    )
+    world.check(
+        "deferred retry runs after retry_at",
+        eventually(lambda: world.message(mid)[0], "failed", 15),
+        "failed",
+    )
+    calls = wake_calls(world, "w_defer")
+    world.check("deferred retried once", len(calls), 2)
+    world.check(
+        "deferred retry ran at or after retry_at",
+        datetime.fromisoformat(calls[1]["at"]) >= retry_at,
+        True,
+    )
+
+    set_wake_plan(world, "w_defer_early", {"kind": "deferred", "delay": 60})
+    mid_early = world.run("send", "w_defer_early", "early-live", "--wake", "--from", "probe")[
+        "message"
+    ]["id"]
+    world.check(
+        "defer_early state persisted",
+        eventually(lambda: wake_row(world, "w_defer_early")[0], "deferred", 10),
+        "deferred",
+    )
+    world.check(
+        "defer_early retry_at persisted",
+        wake_row(world, "w_defer_early")[3] is not None,
+        True,
+    )
+    with process() as owner:
+        world.show(record(world, "claude", CLAUDE, owner))
+        world.run("bind", "w_defer_early", env={"CLAUDE_CODE_SESSION_ID": CLAUDE})
+        world.check(
+            "deferred wake delivers on early bind",
+            eventually(
+                lambda: (world.message(mid_early)[0], world.pushes()),
+                ("confirmed", [(CLAUDE, "early-live")]),
+                10,
+            ),
+            ("confirmed", [(CLAUDE, "early-live")]),
+        )
+    world.check("defer_early not retried", len(wake_calls(world, "w_defer_early")), 1)
+
+    world.show()
+    set_wake_plan(world, "w_defer_settle", {"kind": "deferred", "delay": 60})
+    mid_settle = world.run("send", "w_defer_settle", "settle-me", "--wake", "--from", "probe")[
+        "message"
+    ]["id"]
+    world.check(
+        "defer_settle state persisted",
+        eventually(lambda: wake_row(world, "w_defer_settle")[0], "deferred", 10),
+        "deferred",
+    )
+    world.check(
+        "defer_settle retry_at persisted",
+        wake_row(world, "w_defer_settle")[3] is not None,
+        True,
+    )
+    world.check(
+        "settled wake marked read", world.run("settle", mid_settle)["messages"][0]["state"], "read"
+    )
+    world.check("defer_settle not retried", len(wake_calls(world, "w_defer_settle")), 1)
+
+
+def wake_failures_and_nonblocking(world: World) -> None:
+    world.show()
+    world.route(reachable=True)
+    (world.path / "pushes.jsonl").unlink(missing_ok=True)
+    for agent, kind, expected in (
+        (
+            "w_fail",
+            {"kind": "failed", "reason": "quota", "message": "full"},
+            "wake failed: quota: full",
+        ),
+        ("w_bad", {"kind": "bad_json"}, "invalid_reply"),
+        ("w_nonzero", {"kind": "nonzero"}, "exit_nonzero"),
+    ):
+        set_wake_plan(world, agent, kind)
+        mid = world.run("send", agent, f"fail-{agent}", "--wake", "--from", "probe")["message"][
+            "id"
+        ]
+        world.check(
+            f"{agent} fails visibly",
+            eventually(_message_state_reader(world, mid), "failed", 10),
+            "failed",
+        )
+        world.check(f"{agent} detail matches", expected in str(world.message(mid)[1]), True)
+        if agent == "w_nonzero":
+            world.check(
+                "w_nonzero omits raw stderr",
+                "wrapper-secret-stderr" in str(world.message(mid)[1]),
+                False,
+            )
+    opened = (
+        sorted(path.name for path in (world.path / "sessions").iterdir())
+        if (world.path / "sessions").exists()
+        else []
+    )
+    world.check("no fallback tmux session created", [n for n in opened if n.startswith("w_")], [])
+
+    set_wake_plan(world, "w_slow", {"kind": "slow_failed", "sleep": 4.0})
+    with process() as owner:
+        working = record(world, "claude", CLAUDE, owner)
+        working["phase"] = "working"
+        world.show(working)
+        fast_mid = world.run("send", CLAUDE, "fast-unrelated", "--from", "probe")["message"]["id"]
+        world.check("unrelated starts pending while working", world.message(fast_mid)[0], "pending")
+        slow_mid = world.run("send", "w_slow", "slow", "--wake", "--from", "probe")["message"]["id"]
+        world.check(
+            "slow wake started", eventually(lambda: len(wake_calls(world, "w_slow")), 1, 10), 1
+        )
+        began = time.monotonic()
+        world.show(record(world, "claude", CLAUDE, owner))
+        unrelated_budget = 3.5
+        world.check(
+            "drainer delivers unrelated message while slow wake runs",
+            (
+                eventually(lambda: world.message(fast_mid)[0], "confirmed", 3.0),
+                time.monotonic() - began < unrelated_budget,
+            ),
+            ("confirmed", True),
+        )
+        world.check(
+            "slow wake still pending until it returns", world.message(slow_mid)[0], "pending"
+        )
+        world.check(
+            "slow wake eventually fails",
+            eventually(lambda: world.message(slow_mid)[0], "failed", 10),
+            "failed",
+        )
+
+    config_path = world.path / "config" / "bellhop" / "config.toml"
+    original = config_path.read_text()
+    set_wake_plan(world, "w_cfg", {"kind": "deferred", "delay": 60})
+    cfg_mid = world.run("send", "w_cfg", "cfg-drop", "--wake", "--from", "probe")["message"]["id"]
+    world.check(
+        "w_cfg deferred once", eventually(lambda: len(wake_calls(world, "w_cfg")), 1, 10), 1
+    )
+    config_path.write_text(
+        original.replace(
+            f"wake_command = {json.dumps([sys.executable, str(world.path / 'wake_stub.py'), str(world.path), 'w_cfg'])}\n",
+            "",
+        )
+    )
+    try:
+        world.check(
+            "removed wake_command fails waiting wake",
+            eventually(lambda: world.message(cfg_mid)[0], "failed", 10),
+            "failed",
+        )
+        world.check(
+            "removed wake_command reports config_changed",
+            "config_changed" in str(world.message(cfg_mid)[1]),
+            True,
+        )
+    finally:
+        config_path.write_text(original)
+
+
+def wake_example_wrapper(world: World) -> None:
+    world.show()
+    world.route(reachable=True)
+    (world.path / "pushes.jsonl").unlink(missing_ok=True)
+    (world.path / "wake-example-whoami.json").unlink(missing_ok=True)
+    (world.path / "wake-example-stop").unlink(missing_ok=True)
+    try:
+        mid = world.run("send", "w_example", "hello example", "--wake", "--from", "probe")[
+            "message"
+        ]["id"]
+
+        def bound() -> object:
+            rows = {row["agent"]: row for row in world.run("agents")["agents"]}
+            return (rows["w_example"]["binding"] or {}).get("state")
+
+        world.check("example wake_command binds agent", eventually(bound, "live", 15), "live")
+        world.check(
+            "example wake_command delivers message",
+            eventually(lambda: world.message(mid)[0], "confirmed", 15),
+            "confirmed",
+        )
+        who = json.loads((world.path / "wake-example-whoami.json").read_text())
+        world.check(
+            "example wake_command agent knows its name", who["session"]["agent"], "w_example"
+        )
+        world.check(
+            "example wake_command pushes exact message",
+            world.pushes(),
+            [(who["session"]["session_id"], "hello example")],
+        )
+    finally:
+        (world.path / "wake-example-stop").touch()
+        time.sleep(0.3)
+
+
 def exercise(world: World) -> None:
     prepare(world)
+    prepare_wake(world)
     build = identify(world)
     world.route(reachable=True)
     for part in (
@@ -943,6 +1529,20 @@ def exercise(world: World) -> None:
         antigravity_marker,
         example_starter,
         built_in_start,
+    ):
+        print(f"-- {part.__name__.replace('_', ' ')}", flush=True)
+        part(world)
+    # codex_marker starts a drainer without BELLHOP_FAKE_ROUTES; restart cleanly for wake checks.
+    world.leave_drainers(DRAINER_SECONDS)
+    world.route(reachable=True)
+    for part in (
+        wake_launch_refusal,
+        wake_started_and_simultaneous,
+        wake_delayed_and_expiry,
+        wake_already_running,
+        wake_deferred_and_early,
+        wake_failures_and_nonblocking,
+        wake_example_wrapper,
     ):
         print(f"-- {part.__name__.replace('_', ' ')}", flush=True)
         part(world)
