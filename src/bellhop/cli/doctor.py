@@ -399,7 +399,7 @@ def run_checks(ctx: Context) -> tuple[list[Check], Path | None]:
 
 
 def prune_all(ctx: Context, runtime: Path | None) -> dict[str, int]:
-    removed = prune(ctx.conn, ctx.now() - PRUNE_AGE)
+    removed = prune(ctx.conn, ctx.now() - PRUNE_AGE, ctx.now())
     dead = dead_sockets(runtime) if runtime is not None else {}
     unlinked = [path for path, inode in dead.items() if remove_if_unchanged(path, inode)]
     return {"messages": removed, "sockets": len(unlinked)}

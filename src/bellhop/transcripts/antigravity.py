@@ -106,6 +106,25 @@ def has_prompt_prefix(session: Session, message_prefix: str) -> bool:
         return False
 
 
+def opens_with(session: Session, marker: str) -> bool:
+    path = root_path(session)
+    if path is None:
+        return False
+    first: list[str] = []
+
+    def is_input(record: Mapping[str, object]) -> bool:
+        content = _explicit_input(record)
+        first.extend([] if content is None else [content])
+        return content is not None
+
+    try:
+        with path.open("rb") as handle:
+            _scan_lines(handle, LIMIT, is_input, require_within_limit=False)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return bool(first) and first[0].startswith(f"<USER_REQUEST>\n{marker}")
+
+
 def root_path(session: Session) -> Path | None:
     path = session.transcript_path
     try:

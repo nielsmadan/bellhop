@@ -8,6 +8,7 @@ The [README](../README.md) is the entry page and the CLI synopsis; the user manu
 | Install bellhop and send a first message | [Getting started](user/getting-started.md) |
 | Send, read the inbox, understand receipts and exit codes | [Sending and reading](user/sending.md) |
 | Configure agents and let bellhop start them | [Agents](user/agents.md), [ADR 0006](decisions/0006-launching-agents.md) |
+| Start agents with my own program | [External starts](user/external-starts.md), [ADR 0014](decisions/0014-external-starts.md) |
 | Parse bellhop's `--json` output | [JSON output](user/json.md) |
 | Run bellhop from a sandboxed agent | [Sandboxing](user/sandboxing.md) |
 | Know what bellhop does not do | [Known limits](reference/limits.md) |
@@ -33,6 +34,7 @@ The [README](../README.md) is the entry page and the CLI synopsis; the user manu
 | [0011](decisions/0011-drainer-handover.md) | The drainer changes to a newly installed build by itself |
 | [0012](decisions/0012-antigravity-agents.md) | Configuring and launching Antigravity agents |
 | [0013](decisions/0013-opencode-route.md) | OpenCode through an opt-in v2 plugin socket |
+| [0014](decisions/0014-external-starts.md) | Starts that another program makes and reports |
 
 ## Maintenance
 

@@ -15,6 +15,7 @@ from bellhop.codes import STORE_ERROR
 from bellhop.errors import BellhopError
 from bellhop.files import drop_planted, open_private
 from bellhop.models import (
+    Attempt,
     Binding,
     Harness,
     Message,
@@ -37,6 +38,7 @@ GONE_DETAIL = "session gone"
 REPLACED_DETAIL = "session replaced in its process"
 STARTED_DETAIL = "started with this prompt"
 UNKNOWN_DETAIL = "outcome unknown"
+ATTEMPT_EXPIRED_REASON = "the deadline passed before the start completed"
 ABANDONED_DETAIL = "start abandoned: the agent's binding changed while it was starting"
 OPENED_DETAIL = "prompt passed to tmux"
 LAUNCH_ROUTE = "launch"
@@ -101,6 +103,29 @@ RECEIPTS = """CREATE TABLE antigravity_receipts (
 CLAIM_FENCE = """CREATE TRIGGER invalidate_receipt_on_claim AFTER UPDATE OF state ON messages
     WHEN NEW.state = 'sending' BEGIN
         DELETE FROM antigravity_receipts WHERE seq = NEW.seq;
+    END"""
+ATTEMPTS = """CREATE TABLE start_attempts (
+    agent TEXT NOT NULL, attempt_id TEXT NOT NULL, harness TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('starting', 'live', 'failed')),
+    session_id TEXT, marker TEXT, app_server_socket TEXT, deadline TEXT NOT NULL,
+    announced_at TEXT NOT NULL, reason TEXT, PRIMARY KEY (agent, attempt_id)
+)"""
+HANDOFFS = """CREATE TABLE start_handoffs (
+    seq INTEGER PRIMARY KEY REFERENCES messages(seq) ON DELETE CASCADE,
+    handed_from TEXT NOT NULL
+)"""
+PARKED_TARGET = "agent || '/' || attempt_id"
+ENDED_WAITS = f"""SELECT seq, 'start failed: attempt ' || attempt_id || ': '
+    || CASE start_attempts.state WHEN 'failed' THEN reason ELSE ? END AS detail
+    FROM start_attempts JOIN messages ON target_kind = 'agent' AND target = {PARKED_TARGET}
+    WHERE messages.state = 'pending' AND (start_attempts.state = 'failed'
+        OR (start_attempts.state = 'starting' AND deadline <= ?))"""
+# Older builds do not know attempts; this stops their launch before it opens a second session.
+LAUNCH_FENCE = """CREATE TRIGGER refuse_launch_during_attempt BEFORE INSERT ON bindings
+    WHEN NEW.state = 'starting' AND EXISTS (SELECT 1 FROM start_attempts
+        WHERE agent = NEW.agent AND state = 'starting'
+        AND deadline > strftime('%Y-%m-%dT%H:%M:%SZ', 'now')) BEGIN
+        SELECT RAISE(ABORT, 'an external start of this agent is in progress');
     END"""
 OPEN = "state IN ('pending', 'sending', 'sent')"
 DELIVERABLE = """((state = 'pending' AND urgency != 'hold' AND (target_kind = 'session'
@@ -293,11 +318,13 @@ def _query_snapshot(
             raise OSError("missing or invalid store schema version")
         current = bindings(conn)
         waiting: dict[tuple[TargetKind, str], int] = {
-            (row["target_kind"], row["target"]): int(row["n"])
+            (row["target_kind"], row["name"]): int(row["n"])
             for row in conn.execute(
-                """SELECT target_kind, target, count(*) AS n FROM messages
+                """SELECT target_kind, CASE WHEN target_kind = 'agent' AND instr(target, '/') > 0
+                THEN substr(target, 1, instr(target, '/') - 1) ELSE target END AS name,
+                count(*) AS n FROM messages
                 WHERE state = 'pending' AND urgency != 'hold'
-                GROUP BY target_kind, target"""
+                GROUP BY target_kind, name"""
             ).fetchall()
         }
         if not session_ids:
@@ -418,19 +445,26 @@ def migrate(conn: sqlite3.Connection, path: Path) -> None:
             )
 
 
-def _has_receipts(conn: sqlite3.Connection) -> bool:
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
     return (
         conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'antigravity_receipts'"
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (name,)
         ).fetchone()
         is not None
     )
 
 
+def _has_receipts(conn: sqlite3.Connection) -> bool:
+    return _has_table(conn, "antigravity_receipts")
+
+
 def _message_source(conn: sqlite3.Connection) -> str:
-    if _has_receipts(conn):
-        return "messages LEFT JOIN antigravity_receipts USING (seq)"
-    return "messages"
+    extras = [name for name in ("antigravity_receipts", "start_handoffs") if _has_table(conn, name)]
+    return " ".join(["messages", *(f"LEFT JOIN {name} USING (seq)" for name in extras)])
+
+
+def _agent_name(target: str) -> str:
+    return target.partition("/")[0]
 
 
 def _message(row: sqlite3.Row) -> Message:
@@ -444,7 +478,7 @@ def _message(row: sqlite3.Row) -> Message:
         id=row["id"],
         key=row["key"],
         target_kind=row["target_kind"],
-        target=row["target"],
+        target=_agent_name(row["target"]) if row["target_kind"] == "agent" else row["target"],
         harness=row["harness"],
         title=row["title"],
         sender=row["sender"],
@@ -468,6 +502,7 @@ def _message(row: sqlite3.Row) -> Message:
             if "target_pid" in columns and row["target_pid"] and row["target_started_at"]
             else None
         ),
+        handed_from=row["handed_from"] if "handed_from" in columns else None,
     )
 
 
@@ -795,7 +830,7 @@ def expire_sessions(conn: sqlite3.Connection, created_before: datetime, now: dat
 
 def _confirmable(source: str) -> str:
     cursor = "(harness IS NOT 'antigravity' AND harness IS NOT 'opencode' AND transcript_offset IS NOT NULL)"
-    if source != "messages":
+    if "antigravity_receipts" in source:
         cursor = f"({cursor} OR root_offset IS NOT NULL)"
     return f"state = 'sent' AND {cursor} AND session_id IS NOT NULL AND sent_at >= ?"
 
@@ -865,21 +900,13 @@ def pending_count(conn: sqlite3.Connection, kind: TargetKind, target: str) -> in
 
 
 def waiting_count(conn: sqlite3.Connection, agent: str, session_id: str | None) -> int:
-    if session_id is None:
-        row = conn.execute(
-            """SELECT count(*) AS n FROM messages
-            WHERE state = 'pending' AND urgency != 'hold'
-            AND target_kind = 'agent' AND target = ?""",
-            (agent,),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            """SELECT count(*) AS n FROM messages
-            WHERE state = 'pending' AND urgency != 'hold'
-            AND ((target_kind = 'agent' AND target = ?)
-            OR (target_kind = 'session' AND target = ?))""",
-            (agent, session_id),
-        ).fetchone()
+    row = conn.execute(
+        """SELECT count(*) AS n FROM messages
+        WHERE state = 'pending' AND urgency != 'hold'
+        AND ((target_kind = 'agent' AND (target = ? OR (target > ? AND target < ?)))
+        OR (target_kind = 'session' AND target = ?))""",
+        (agent, f"{agent}/", f"{agent}0", session_id),
+    ).fetchone()
     return int(row["n"])
 
 
@@ -891,7 +918,7 @@ def has_work_sql(conn: sqlite3.Connection) -> str:
 
 def has_work(conn: sqlite3.Connection, confirm_after: datetime) -> bool:
     row = conn.execute(has_work_sql(conn), (iso(confirm_after),)).fetchone()
-    return row is not None
+    return row is not None or _awaits_attempt(conn)
 
 
 def orphaned(conn: sqlite3.Connection) -> int:
@@ -899,14 +926,17 @@ def orphaned(conn: sqlite3.Connection) -> int:
     return int(row["n"])
 
 
-def prune(conn: sqlite3.Connection, before: datetime) -> int:
+def prune(conn: sqlite3.Connection, before: datetime, now: datetime) -> int:
     with write(conn):
+        _fail_waits(conn, now)
         cursor = conn.execute(
             """DELETE FROM messages WHERE (state IN ('confirmed', 'read', 'failed')
             AND coalesce(finished_at, created_at) < ?)
             OR (state = 'sent' AND coalesce(sent_at, created_at) < ?)""",
             (iso(before), iso(before)),
         )
+        if _has_table(conn, "start_attempts"):
+            conn.execute("DELETE FROM start_attempts WHERE deadline < ?", (iso(before),))
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return cursor.rowcount
 
@@ -1179,3 +1209,167 @@ def set_degraded(conn: sqlite3.Connection, message_id: str, degraded_from: Urgen
             (degraded_from, message_id),
         )
     return get_message(conn, message_id)
+
+
+def _attempt(row: sqlite3.Row) -> Attempt:
+    return Attempt(
+        agent=row["agent"],
+        attempt_id=row["attempt_id"],
+        harness=row["harness"],
+        state=row["state"],
+        session_id=row["session_id"],
+        marker=row["marker"],
+        app_server_socket=row["app_server_socket"],
+        deadline=datetime.fromisoformat(row["deadline"]),
+        announced_at=datetime.fromisoformat(row["announced_at"]),
+        reason=row["reason"],
+    )
+
+
+def get_attempt(conn: sqlite3.Connection, agent: str, attempt_id: str) -> Attempt | None:
+    if not _has_table(conn, "start_attempts"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM start_attempts WHERE agent = ? AND attempt_id = ?", (agent, attempt_id)
+    ).fetchone()
+    return _attempt(row) if row else None
+
+
+def open_attempts(conn: sqlite3.Connection, now: datetime) -> list[Attempt]:
+    if not _has_table(conn, "start_attempts"):
+        return []
+    rows = conn.execute(
+        """SELECT * FROM start_attempts WHERE state = 'starting' AND deadline > ?
+        ORDER BY announced_at, agent""",
+        (iso(now),),
+    )
+    return [_attempt(row) for row in rows]
+
+
+def open_attempt(conn: sqlite3.Connection, agent: str, now: datetime) -> Attempt | None:
+    return next((attempt for attempt in open_attempts(conn, now) if attempt.agent == agent), None)
+
+
+def add_attempt(conn: sqlite3.Connection, attempt: Attempt, now: datetime) -> Attempt | None:
+    with write(conn):
+        if not _has_table(conn, "start_attempts"):
+            conn.execute(ATTEMPTS)
+            conn.execute(HANDOFFS)
+            conn.execute(LAUNCH_FENCE)
+        rival = next(
+            (
+                other
+                for other in open_attempts(conn, now)
+                if other.agent == attempt.agent
+                or (attempt.session_id is not None and other.session_id == attempt.session_id)
+            ),
+            None,
+        )
+        if rival is not None:
+            return rival
+        conn.execute(
+            """INSERT INTO start_attempts (agent, attempt_id, harness, state, session_id, marker,
+            app_server_socket, deadline, announced_at, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                attempt.agent,
+                attempt.attempt_id,
+                attempt.harness,
+                attempt.state,
+                attempt.session_id,
+                attempt.marker,
+                attempt.app_server_socket,
+                iso(attempt.deadline),
+                iso(attempt.announced_at),
+                attempt.reason,
+            ),
+        )
+    return None
+
+
+def _settle_attempt(conn: sqlite3.Connection, before: Attempt, after: Attempt) -> bool:
+    if get_attempt(conn, before.agent, before.attempt_id) != before:
+        return False
+    conn.execute(
+        """UPDATE start_attempts SET state = ?, session_id = ?, reason = ?
+        WHERE agent = ? AND attempt_id = ?""",
+        (after.state, after.session_id, after.reason, before.agent, before.attempt_id),
+    )
+    return True
+
+
+def _ended_waits(conn: sqlite3.Connection, now: datetime) -> list[tuple[str, int]]:
+    if not _has_table(conn, "start_attempts"):
+        return []
+    rows = conn.execute(ENDED_WAITS, (ATTEMPT_EXPIRED_REASON, iso(now)))
+    return [(row["detail"], row["seq"]) for row in rows]
+
+
+def _fail_waits(conn: sqlite3.Connection, now: datetime) -> int:
+    ended = _ended_waits(conn, now)
+    conn.executemany(
+        """UPDATE messages SET state = 'failed', detail = ?, finished_at = ?
+        WHERE seq = ? AND state = 'pending'""",
+        [(detail, iso(now), seq) for detail, seq in ended],
+    )
+    return len(ended)
+
+
+def expire_waits(conn: sqlite3.Connection, now: datetime) -> int:
+    if not _ended_waits(conn, now):
+        return 0
+    with write(conn):
+        return _fail_waits(conn, now)
+
+
+def _awaits_attempt(conn: sqlite3.Connection) -> bool:
+    if not _has_table(conn, "start_attempts"):
+        return False
+    row = conn.execute(
+        f"""SELECT 1 FROM start_attempts
+        JOIN messages ON target_kind = 'agent' AND target = {PARKED_TARGET}
+        WHERE messages.state = 'pending' AND start_attempts.state = 'starting' LIMIT 1"""
+    ).fetchone()
+    return row is not None
+
+
+# No binding can have this name, so no build delivers the message until the attempt completes.
+def parked(attempt: Attempt) -> str:
+    return f"{attempt.agent}/{attempt.attempt_id}"
+
+
+def fail_attempt(
+    conn: sqlite3.Connection, before: Attempt, after: Attempt, clock: Callable[[], datetime]
+) -> bool:
+    with write(conn):
+        now = clock()
+        settled = now < before.deadline and _settle_attempt(conn, before, after)
+        _fail_waits(conn, now)
+    return settled
+
+
+def complete_attempt(
+    conn: sqlite3.Connection,
+    before: Attempt,
+    after: Attempt,
+    *,
+    held: Binding | None,
+    binding: Binding,
+    clock: Callable[[], datetime],
+) -> bool:
+    with write(conn):
+        if clock() >= before.deadline or get_binding(conn, before.agent) != held:
+            return False
+        if not _settle_attempt(conn, before, after):
+            return False
+        put_binding(conn, binding)
+        waiting = "target_kind = 'agent' AND target = ? AND state = 'pending'"
+        conn.execute(
+            f"INSERT INTO start_handoffs SELECT seq, ? FROM messages WHERE {waiting}",
+            (before.agent, parked(before)),
+        )
+        conn.execute(
+            f"UPDATE messages SET target_kind = 'session', target = ? WHERE {waiting}",
+            (after.session_id, parked(before)),
+        )
+    return True

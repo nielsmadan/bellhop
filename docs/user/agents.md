@@ -2,7 +2,8 @@
 
 An agent is a name for one long-lived coding-agent session. A session gets the name with
 `bellhop bind <agent>`, or bellhop starts one with `bellhop launch <agent>` or
-`bellhop send <agent> TEXT --wake`. Agents live in `$XDG_CONFIG_HOME/bellhop/config.toml`. A name
+`bellhop send <agent> TEXT --wake`. A program of yours can also start it and
+[report the start](external-starts.md). Agents live in `$XDG_CONFIG_HOME/bellhop/config.toml`. A name
 uses lowercase letters, digits, `_` and `-`, starts with a letter or digit, and is at most 64
 characters.
 
@@ -154,10 +155,13 @@ it; messages queued behind the start can be [settled](sending.md#settling).
 The wake's own message is the start prompt, so it arrives first; messages to the agent that were
 already pending follow, in their own order, once the session is live. Messages queued behind a
 start that then fails stay `pending` until the agent is launched again or a session binds the
-name; messages to an agent do not expire.
+name; messages to an agent do not expire, except a
+`--wake` message whose [start attempt](external-starts.md#while-an-attempt-is-open) has completed.
 
 `bellhop bind <agent>` takes the same lock and refuses (`binding_conflict`) while the agent is
-`starting`: wait for it to go live, or `launch` it again.
+`starting`: wait for it to go live, or `launch` it again. While a program of yours has an
+[open start attempt](external-starts.md#while-an-attempt-is-open) for the agent, `bind` and `launch`
+refuse, and a `--wake` message waits for that attempt.
 
 After a failed Codex start, `bind` can recover the launch socket even if the failure came
 before bellhop learned the thread ID. The launch wrapper tries to record its app server's PID

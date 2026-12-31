@@ -21,6 +21,10 @@ coverage: typescript
 smoke:
     @uv run --locked pytest -m smoke -q
 
+# Exercise `bellhop start` through the real CLI and drainer in a private world of fakes.
+probe-starts:
+    @timeout 240 uv run --locked python scripts/external_start_probe.py
+
 lint:
     @uv run --locked ruff check
 

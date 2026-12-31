@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "status": "error",
+  "exit_code": 1,
+  "error": {
+    "code": "already_running",
+    "message": "'demo' is bound to reachable session 2e2042a9-937c-4e03-ba25-74b5ba14a58f"
+  },
+  "session_id": "2e2042a9-937c-4e03-ba25-74b5ba14a58f"
+}

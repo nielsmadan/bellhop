@@ -9,7 +9,7 @@ import sys
 import tarfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ import pytest
 from bellhop import store
 from bellhop.delivery import Channel, confirm_if_seen, push
 from bellhop.errors import BellhopError
-from bellhop.models import Message
+from bellhop.models import Binding, Message
 from bellhop.routes.fake import FakeRoute
 from conftest import (
     ALPHA,
@@ -34,6 +34,7 @@ from conftest import (
 REPO = Path(__file__).resolve().parents[1]
 V040 = "0a511706523643f7854092e6c1a3987fb036db02"
 V050 = "c04cd56e82386fe3f088dd07721aeb2a8c142c80"
+V070 = "8f05b701dc89a2f3bfb273618cf6e107ac89d9b5"
 V4_STORE = "7fc83433e99824067455140aaaa29cca2bc73df6"
 
 
@@ -65,7 +66,7 @@ class Historical:
 def historical(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Historical]:
     # Portable regressions in test_store.py run even when CI has only the current commit.
     env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
-    for commit in (V040, V050, V4_STORE):
+    for commit in (V040, V050, V070, V4_STORE):
         probe = subprocess.run(
             ["git", "cat-file", "-e", f"{commit}^{{tree}}"],
             cwd=REPO,
@@ -80,7 +81,7 @@ def historical(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Historical
             )
     root = tmp_path_factory.mktemp("historical")
     versions = {}
-    for commit in (V040, V050, V4_STORE):
+    for commit in (V040, V050, V070, V4_STORE):
         archive = root / f"{commit}.tar"
         subprocess.run(
             ["git", "archive", "-o", str(archive), commit, "src/bellhop"],
@@ -389,3 +390,147 @@ def test_a_busy_antigravity_agent_message_drops_its_pin_for_an_older_writer_whil
             interrupt=False,
         )
         assert (busy_sess.state, busy_sess.generation) == ("pending", session.generation)
+
+
+def announced(bell: Bell, *, deadline: str = "2099-01-01T00:00:00Z") -> Path:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        f'tmux_socket = "test"\n[agents.runner]\nharness = "claude"\ncwd = "{bell.tmp}"\n'
+        'command = ["/fixture/claude"]\n'
+    )
+    identity = ("--attempt", "a1", "--session", "new", "--deadline", deadline)
+    assert bell.run("start", "announce", "runner", *identity)[0] == 0
+    return bell.tmp / "state-home" / "bellhop" / store.FILE_NAME
+
+
+@pytest.mark.parametrize("version", [V070, V050, V040], ids=["0.7.0", "0.5.0", "0.4.0"])
+@pytest.mark.parametrize(
+    "command",
+    [("launch", "runner", "--no-wait"), ("send", "runner", "x", "--wake", "--from", "t")],
+    ids=["launch", "wake"],
+)
+def test_an_older_bellhop_opens_no_second_session_during_an_attempt(
+    bell: Bell,
+    fake_tmux: FakeTmux,
+    historical: dict[str, Historical],
+    version: str,
+    command: tuple[str, ...],
+) -> None:
+    announced(bell)
+
+    with pytest.raises(subprocess.CalledProcessError) as refused:
+        historical[version].cli(*command)
+
+    error = json.loads(refused.value.stdout)["error"]
+    assert "an external start of this agent is in progress" in error["message"]
+    assert (fake_tmux.sessions(), bell.stored()) == ([], [])
+
+
+def test_an_older_bellhop_launches_again_once_the_attempt_failed(
+    bell: Bell, fake_tmux: FakeTmux, historical: dict[str, Historical]
+) -> None:
+    announced(bell)
+    bell.run("start", "fail", "runner", "--attempt", "a1", "--reason", "crashed")
+
+    launched = historical[V050].cli("launch", "runner", "--no-wait")
+
+    assert launched["agent"]["binding"]["state"] == "starting"
+    assert fake_tmux.sessions() == ["runner"]
+
+
+OLD_DRAINER = """
+from datetime import UTC, datetime
+from pathlib import Path
+from bellhop.drain import Deps, State, tick
+from bellhop.models import Session
+from bellhop.routes.fake import FakeRoute
+from bellhop.store import connect
+from bellhop.transcripts import PlainTranscripts
+now = datetime.now(UTC)
+session = Session('late', 'binding', 'claude', 't', None, None, 'idle', now, None, None, None, None)
+with connect(Path(sys.argv[1])) as conn:
+    route, state = FakeRoute(), State()
+    deps = Deps(conn, lambda: [session], lambda *_: route, lambda *_: PlainTranscripts(),
+                lambda: None, lambda: datetime.now(UTC), lambda _: None)
+    tick(deps, state)
+    print('open', flush=True)
+    input()
+    for _ in range(3):
+        tick(deps, state)
+    assert [text.split('] ')[1] for _, text, _ in route.pushes] == ['for anyone'], route.pushes
+"""
+
+
+@pytest.mark.parametrize("version", [V070, V050, V040], ids=["0.7.0", "0.5.0", "0.4.0"])
+def test_an_older_drainer_open_across_expiry_never_hands_a_wake_to_the_replacement(
+    bell: Bell, historical: dict[str, Historical], version: str
+) -> None:
+    path = announced(bell)
+    wake = bell.run("send", "runner", "for a1", "--wake", "--from", "t")[1]["message"]["id"]
+    bell.run("send", "runner", "for anyone", "--from", "t")
+
+    drainer = old_at_barrier(historical[version].argv(OLD_DRAINER, str(path)))
+    with drainer, closing(store.connect(path)) as conn:
+        conn.execute("UPDATE start_attempts SET deadline = '2026-01-01T00:00:00Z'")
+        conn.execute(
+            """INSERT INTO bindings (agent, harness, state, session_id, updated_at)
+            VALUES ('runner', 'claude', 'live', 'late', '2026-11-14T09:00:00Z')"""
+        )
+
+    found = bell.run("status", wake)[1]["messages"][0]
+    assert (found["state"], found["detail"]) == (
+        "failed",
+        "start failed: attempt a1: the deadline passed before the start completed",
+    )
+
+
+OLD_REBOUND = """
+from datetime import UTC, datetime
+from pathlib import Path
+from bellhop.drain import Deps, State, tick
+from bellhop.models import Session
+from bellhop.routes.fake import FakeRoute
+from bellhop.store import connect
+from bellhop.transcripts import PlainTranscripts
+now = datetime.now(UTC)
+def session(name):
+    return Session(name, name, 'claude', name, None, None, 'idle', now, None, None, None, None)
+with connect(Path(sys.argv[1])) as conn:
+    route, present = FakeRoute(), [session('late')]
+    deps = Deps(conn, lambda: present, lambda *_: route, lambda *_: PlainTranscripts(),
+                lambda: None, lambda: datetime.now(UTC), lambda _: None)
+    tick(deps, State())
+    assert route.pushes == [], route.pushes
+    present.append(session('new'))
+    tick(deps, State())
+    assert [name for name, _, _ in route.pushes] == ['new'], route.pushes
+"""
+
+
+@pytest.mark.parametrize("version", [V070, V050, V040], ids=["0.7.0", "0.5.0", "0.4.0"])
+def test_an_older_drainer_delivers_a_completed_wake_only_to_its_own_session(
+    bell: Bell, historical: dict[str, Historical], version: str
+) -> None:
+    path = announced(bell)
+    bell.run("send", "runner", "for a1", "--wake", "--from", "t")
+    with closing(store.connect(path)) as conn:
+        before = store.get_attempt(conn, "runner", "a1")
+        assert before is not None
+        bound = Binding(
+            "runner", "claude", "live", "new", None, None, None, None, None, "start a1", None, NOW
+        )
+        assert store.complete_attempt(
+            conn,
+            before,
+            replace(before, state="live"),
+            held=None,
+            binding=bound,
+            clock=lambda: NOW,
+        )
+        conn.execute("UPDATE bindings SET session_id = 'late'")
+
+    argv = historical[version].argv(OLD_REBOUND, str(path))
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+
+    assert done.returncode == 0, done.stderr

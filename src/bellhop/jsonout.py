@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from bellhop.errors import BellhopError
-from bellhop.models import Binding, Harness, Message, Session
+from bellhop.models import Attempt, Binding, Harness, Message, Session
 
 SCHEMA_VERSION = 1
 
@@ -39,7 +39,9 @@ def iso_utc(moment: datetime | None) -> str | None:
 
 def message_object(message: Message) -> dict[str, object]:
     delivered = message.state in ("sent", "confirmed")
-    is_agent = message.target_kind == "agent"
+    kind, name = message.addressee
+    is_agent = kind == "agent"
+    held_for = message.target if message.target_kind == "session" else message.session_id
     return {
         "id": message.id,
         "key": message.key,
@@ -53,9 +55,9 @@ def message_object(message: Message) -> dict[str, object]:
         "sent_at": iso_utc(message.sent_at) if delivered else None,
         "confirmed_at": iso_utc(message.confirmed_at),
         "target": {
-            "kind": message.target_kind,
-            "agent": message.target if is_agent else None,
-            "session_id": message.session_id if is_agent else message.target,
+            "kind": kind,
+            "agent": name if is_agent else None,
+            "session_id": held_for,
             "harness": message.harness,
             **(
                 {
@@ -130,6 +132,19 @@ def agent_object(
         "configured": configured,
         "binding": binding_object(binding),
         "waiting": waiting,
+    }
+
+
+def attempt_object(attempt: Attempt) -> dict[str, object]:
+    return {
+        "agent": attempt.agent,
+        "attempt_id": attempt.attempt_id,
+        "harness": attempt.harness,
+        "state": attempt.state,
+        "session_id": attempt.session_id,
+        "marker": attempt.marker,
+        "deadline": iso_utc(attempt.deadline),
+        "reason": attempt.reason,
     }
 
 

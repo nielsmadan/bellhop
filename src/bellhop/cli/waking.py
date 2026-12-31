@@ -5,9 +5,10 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 from bellhop.cli.context import Context
-from bellhop.codes import INVALID_CONFIG, LAUNCH_FAILED
+from bellhop.codes import INVALID_CONFIG, LAUNCH_FAILED, START_IN_PROGRESS
 from bellhop.errors import BellhopError
 from bellhop.identity import ProcessTable, alive
+from bellhop.jsonout import attempt_object
 from bellhop.launch import (
     CannotLaunch,
     StartSetup,
@@ -15,9 +16,9 @@ from bellhop.launch import (
     cannot_launch,
     decide,
 )
-from bellhop.models import Binding, Message
+from bellhop.models import Attempt, Binding, Message
 from bellhop.runtime import resolve_runtime_dir
-from bellhop.store import insert_message
+from bellhop.store import insert_message, parked
 from bellhop.tmux import tmux_for
 
 type Outcome = Literal["start", "queue", "send", "skip", "stored"]
@@ -39,11 +40,7 @@ def server_alive(binding: Binding | None, table: ProcessTable | None) -> bool:
 
 
 def replay_warnings(asked: Message, stored: Message) -> list[str]:
-    same = (asked.target_kind, asked.target, asked.body) == (
-        stored.target_kind,
-        stored.target,
-        stored.body,
-    )
+    same = (asked.addressee, asked.body) == (stored.addressee, stored.body)
     return [] if same else [key_reused(asked.key or "", stored)]
 
 
@@ -51,10 +48,11 @@ def key_reused(key: str, stored: Message) -> str:
     return f"key '{key}' is already stored for {stored.id} with another target or text"
 
 
-def store(ctx: Context, message: Message | None) -> Message | None:
+def store(ctx: Context, message: Message | None, attempt: Attempt | None = None) -> Message | None:
     if message is None:
         return None
-    stored = insert_message(ctx.conn, message)
+    addressed = replace(message, target=parked(attempt)) if attempt is not None else message
+    stored = insert_message(ctx.conn, addressed)
     if stored.id != message.id:
         ctx.warnings += replay_warnings(message, stored)
     return stored
@@ -90,12 +88,23 @@ def wake_locked(
     ctx: Context,
     *,
     mode: WakeMode,
+    attempt: Attempt | None = None,
 ) -> Woken:
     retry = mode != "wake"
     configured = ctx.config.agents.get(agent)
     binding = next((b for b in ctx.bindings if b.agent == agent), None)
     server = server_alive(binding, ctx.table)
     decision = decide(binding, retry=retry, server_alive=server, now=ctx.now())
+    ctx.expire_waits()
+    attempt = attempt or ctx.open_attempt(agent)
+    if attempt is not None and retry:
+        raise BellhopError(
+            f"cannot launch '{agent}': attempt {attempt.attempt_id} is starting it",
+            code=START_IN_PROGRESS,
+            fields={"attempt": attempt_object(attempt)},
+        )
+    if attempt is not None:
+        return Woken("queue", store(ctx, _resolve_message(message), attempt), binding)
     if decision == "fail" and binding is not None:
         raise refuse(agent, binding, _resolve_message(message), ctx)
     if decision == "send":

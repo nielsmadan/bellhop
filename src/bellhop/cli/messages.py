@@ -3,7 +3,7 @@ import sys
 import time
 from collections.abc import Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from bellhop.cli.context import Context
@@ -227,7 +227,9 @@ def failed_start_detail(detail: str | None) -> bool:
 def message_line(message: Message) -> str:
     detail = f" ({escape_controls(message.detail)})" if message.detail else ""
     degraded = f" degraded from {message.degraded_from}" if message.degraded_from else ""
-    return f"{message.id} {message.state}{degraded} -> {escape_controls(message.target)}{detail}"
+    return (
+        f"{message.id} {message.state}{degraded} -> {escape_controls(message.addressee[1])}{detail}"
+    )
 
 
 def explicit_sender(args: argparse.Namespace) -> str | None:
@@ -281,10 +283,11 @@ def finish(
 def asked_for(stored: Message, target_text: str, body: str, *, session_only: bool = False) -> bool:
     if stored.body != body:
         return False
+    kind, name = stored.addressee
     if session_only:
-        return stored.target_kind == "session" and stored.target == target_text
-    return target_text in (stored.target, stored.title) or (
-        len(target_text) >= PREFIX_MINIMUM and stored.target.startswith(target_text)
+        return kind == "session" and name == target_text
+    return target_text in (name, stored.title) or (
+        len(target_text) >= PREFIX_MINIMUM and name.startswith(target_text)
     )
 
 
@@ -307,17 +310,29 @@ def send(args: argparse.Namespace, ctx: Context) -> int:
         sender = clean_sender(explicit or default_sender(ctx))
         draft = Draft(body, sender, args.key, bool(args.wake))
         woken = None
+        attempt = ctx.open_attempt(target.name) if waking and target.kind == "agent" else None
+        if attempt is not None:
+            target = replace(target, session=None)
         if waking and target.kind == "agent" and target.session is None:
             unsent = build(target, unrouted(args.urgency), draft, new_id(), ctx.now())
-            woken = wake_locked(target.name, unsent, f"send --wake from {sender}", ctx, mode="wake")
+            woken = wake_locked(
+                target.name,
+                unsent,
+                f"send --wake from {sender}",
+                ctx,
+                mode="wake",
+                attempt=attempt,
+            )
     if woken is not None and woken.outcome != "send" and woken.message is not None:
         if args.confirm and woken.outcome in ("start", "queue"):
             ctx.warnings.append("--confirm does not wait for a message that starts its agent")
+        warn_of_attempt(target, woken.message, ctx)
         ctx.kick(again=woken.outcome == "start")
         return emit_message(woken.message, args, ctx)
     sent = send_message(
         target, draft, args.urgency, ctx, or_hold=args.or_hold, confirm=args.confirm
     )
+    warn_of_attempt(target, sent, ctx)
     if waits_for_agent(target, sent, ctx) and not args.wake:
         ctx.warnings.append(
             f"'{target.agent}' is not running; the message waits (use --wake to start it)"
@@ -334,6 +349,17 @@ def now_waits(target: Target, sent: Message) -> bool:
     )
 
 
+def warn_of_attempt(target: Target, sent: Message, ctx: Context) -> None:
+    if target.kind != "agent" or target.session is not None or sent.state != "pending":
+        return
+    attempt = ctx.open_attempt(target.name)
+    if attempt is not None and sent.urgency != "hold":
+        ctx.warnings.append(
+            f"'{target.name}' is being started by attempt {attempt.attempt_id}; "
+            f"the message waits for it{' and fails with it' if sent.wake else ''}"
+        )
+
+
 def waits_for_agent(target: Target, sent: Message, ctx: Context) -> bool:
     return (
         target.kind == "agent"
@@ -342,6 +368,7 @@ def waits_for_agent(target: Target, sent: Message, ctx: Context) -> bool:
         and not any(b.agent == target.agent and b.state == "starting" for b in ctx.bindings)
         and sent.urgency != "hold"
         and sent.state == "pending"
+        and ctx.open_attempt(target.name) is None
     )
 
 

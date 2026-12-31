@@ -21,7 +21,7 @@ given `--confirm`: this is routine for a wake, and the message is confirmed late
 (`bellhop status <id>`). A wake that cannot start the agent warns
 `cannot launch '<agent>': <cause>; the message waits`. A `send` without `--wake` to a configured
 agent that is not running warns `'<agent>' is not running; the message waits (use --wake to start
-it)`. A `now` to a live session that is stored `pending` without a `degraded_from` warns `the now message waits:
+it)`. A message to an agent with an open start attempt warns `'<agent>' is being started by attempt <id>; the message waits for it`, and ` and fails with it` with `--wake`. A `now` to a live session that is stored `pending` without a `degraded_from` warns `the now message waits:
 <why>` (the route's answer, or `behind an older now message to the same session`). A `send` (or `launch --prompt` to a live agent) whose route probe is refused by the caller's sandbox stores the message `pending` with its requested urgency (with or without `--or-hold`) and warns `sandbox refused the route (<detail>); the message waits for a drainer outside it`; the message waits until a `bellhop` command outside the sandbox runs. A `--key` (of `send`, or of `launch` with `--prompt` or `--start-prompt`) that
 is already stored for another target or text returns the stored message and warns `key '<key>' is
 already stored for <id> with another target or text`. `status` warns `cannot recheck transcripts:
@@ -59,13 +59,13 @@ Returned by `send` (`message`), and in lists by `status`, `settle` and `inbox` (
 | `state` | see below |
 | `degraded_from` | `now` when a `now` message went out as `idle` because the route cannot interrupt (by `send` or later by the drainer); the original urgency when `--or-hold` turned it into a `hold`; else null. Only `urgency: "hold"` means the message was held; a non-null `degraded_from` alone does not |
 | `route` | the route that took the push, or that last answered `busy` (`claude-relay`, `claude-socket`, `codex-app-server`, `opencode-plugin`, `pi-extension`, `antigravity-language-server`, …), `launch` for the first message of a start (passed as the agent's prompt argument), or `none` (the string; `sessions[].route` uses `null` instead) |
-| `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `settled before delivery`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
+| `detail` | the route's reply, `push raised <error>`, `outcome unknown`, `settled before delivery`, `expired`, `session gone`, `session replaced in its process`, `prompt passed to tmux <target>` (a first message while its agent starts), `started with this prompt`, `start failed: …`, `outcome unknown; start failed: …`, `start failed: attempt <id>: …` (a `--wake` message whose [start attempt](#start-attempts) ended without a session), `start abandoned: …`, `outcome unknown; start abandoned: …`, or null |
 | `created_at` | when it was stored |
 | `sent_at` | when the push was accepted; null unless `state` is `sent` or `confirmed` |
 | `confirmed_at` | when the receiver's transcript showed it, or null |
 | `target.kind` | `session` or `agent` |
 | `target.agent` | the agent name for an agent target, else null |
-| `target.session_id` | the session id: the target itself for a session target; for an agent target, the session it was live in when stored, then the session it was pushed to (null while the agent has no live session) |
+| `target.session_id` | the session id: the target itself for a session target; for an agent target, the session it was live in when stored, then the session it was pushed to (null while the agent has no live session); for a `--wake` message whose [start attempt](#start-attempts) completed, that attempt's session |
 | `target.harness` | `claude`, `codex`, `opencode`, `pi` or `antigravity`, or null when unknown |
 | `target.process_generation` | Antigravity and OpenCode targets only: `null` until Bellhop captures the process on a push attempt (or when a start finishes), otherwise `{ "pid": <positive integer>, "started_at": <UTC RFC 3339 string> }`. For a session target, compare both fields with the process independently observed at launch; a different observed generation fails a retry. For an agent target, a retry on a replacement process pins the new generation and checkpoint. Enqueue time is not the pin. A pre-receipt writer claiming the retry clears the pin even if it delivers. Unpinned session attempts are not backfilled. |
 | `target.title` | the session's title when it was stored, or null |
@@ -90,10 +90,11 @@ States:
 | `settle <id>…` | `messages`: as for `status`, the known ids in the order asked, unknown ids in `warnings`, but no transcript is checked and hooklinesinker is not asked. A `pending` message becomes `read`, except the first message of a start (route `launch`), which stays `pending`. A message in any other state is unchanged, and the exit code is 0 either way. A `sending` message can still return to `pending`: settle it again while the answer says `sending` |
 | `inbox` | `messages`: the `hold` items taken (or seen, with `--peek`), each with its text in `body` |
 | `sessions` | `sessions`: `session_id`, `harness`, `title`, `cwd`, `phase` (`idle`, `working`, `permission`, `compacting`, `unknown`), `observed_at`, `agent` (bound name or null), `reachable`, `reachability_checked`, `route` (or null), `reason` (why a checked session is unreachable, otherwise null), `pending` (pending messages for the session and its agent). Checks run after filtering and stop after 5 s. Unchecked rows show `reachability_checked: false` and `reachable: false`. A warning counts rows skipped by the time limit. With `--no-probe`, all rows are unchecked |
-| `whoami` | `session`: `session_id`, `harness`, `title`, `agent` (bound agent name, including a non-expired `starting` agent when its start evidence identifies the calling session, or for Codex before the launch prompt appears when its own app server has exactly one loaded non-ephemeral thread with no parent and an empty preview; otherwise `null`) |
+| `whoami` | `session`: `session_id`, `harness`, `title`, `agent` (bound agent name, including a non-expired `starting` agent or open start attempt when its evidence identifies the calling session, or for Codex before the launch prompt appears when its own app server has exactly one loaded non-ephemeral thread with no parent and an empty preview; otherwise `null`) |
 | `agents` | `agents`: `agent`, `harness`, `configured`, `binding` (`state` `starting`/`live`/`failed`, `session_id`, `cause`, `detail`) or null, `waiting` (number of `pending` non-`hold` messages addressed to the agent's name or its bound session, each message counted once; unlike `pending` in `sessions`, `waiting` excludes `hold` messages and `sent` messages); every configured agent and every bound name. Plain `bellhop agents` shows `<n> waiting` when `waiting` is nonzero. A failed start's `detail` starts with `start failed:` and says how to attach |
 | `bind <agent>` | `agent`: the same shape as one `agents` entry |
 | `launch <agent>` | `agent`: the same shape as one `agents` entry; `message`: the `--prompt` or `--start-prompt` message, or null without one or when `--start-prompt` was skipped because the agent was already `starting`, `live`, or a Codex agent with a running app server (`binding.state: "failed"` while its thread is unlisted). When `launch` started the agent: with `--no-wait` the binding is `starting` and the message `pending` with route `launch`; after a wait the binding is `live` and the message `sent` (detail `started with this prompt`), and it becomes `confirmed` once the drainer finds it in the new session's transcript. When the agent was already live, `--prompt` is an ordinary `idle` message and `--start-prompt` stores and sends no message |
+| `start announce`, `start status`, `start complete`, `start fail` | `attempt`: [below](#start-attempts); `start announce` also has `replayed`: `false` for a new reservation, `true` when this attempt was announced before |
 | `integration show <claude\|codex\|opencode\|pi\|antigravity\|skill>` | `integration`: `harness`, `file` (the packaged Pi extension, OpenCode plugin, Claude MCP config or skill; null for codex and antigravity, which need nothing installed), `install_dir` (where Pi loads extensions or OpenCode loads plugins; null otherwise), `lines` (the text output) |
 | `integration export <claude\|opencode\|pi\|skill> --to DIR` | `integration`: `harness`, `file` (the absolute path of the copy; for `skill` it is `DIR/bellhop/SKILL.md`) |
 | `log [TEXT…] [-n N] [--errors]` | `file`: the trace file; `events`: the last N (default 40) that contain every TEXT, oldest first; with `--errors`, only those that record a failure. Each has `at` (UTC), `src` (`cli`, `drain`, `relay` or `codex`), `pid`, `event` and that event's own fields: `command` (`argv`, `cwd`, `caller`, `exit`, `code`, `error`, `ms`), `probe` (`session`, `harness`, `route`, `reachable`, `reason`), `push` (`message`, `session`, `route`, `interrupt`, `phase`, `outcome`, `detail`, `ms`), `seen` (`message`, `session`, `transcript`), `message` (the message object), `sessions` (`listed`, `reachable`), `start`, `handover` (`build`, `was`), `exit`, `fail`, `error`, `hls` and `hls_leave` from the drainer, `listening` and `note` from the relay, `start`, `listening`, `stop` and `failed` from `bellhop codex`. An empty field is left out. The fields are for people and may grow |
@@ -109,6 +110,23 @@ With `--read-only`, `agents` and `sessions` keep the same schema and fields. The
 check and use refreshed bindings without storing them. Route checks are still controlled by
 `--no-probe`.
 
+### Start attempts
+
+`bellhop start` reports a [start that your own program makes](external-starts.md). `attempt` has:
+
+| Field | Meaning |
+|---|---|
+| `agent`, `attempt_id`, `harness` | what was announced |
+| `state` | `starting`, `live` (completed) or `failed`. An attempt past its deadline is `failed` |
+| `session_id` | the announced session; for a start with a marker, the session found with it, or null while there is none or more than one (a warning names them) |
+| `marker` | Codex and Antigravity: the text that the first message must begin with; null otherwise |
+| `deadline` | in UTC and whole seconds; a fraction in `--deadline` is dropped |
+| `reason` | why it is `failed`, else null |
+
+A refused `start` command, and a `launch` refused with `start_in_progress`, carries `attempt` beside
+`error` where one is concerned (null when bellhop itself is starting the agent), and `already_running`
+carries `session_id`.
+
 ## Error codes
 
 Nothing is stored when one of these is returned (except `interrupted` and `internal_error` after
@@ -116,7 +134,7 @@ Nothing is stored when one of these is returned (except `interrupted` and `inter
 
 | `code` | Exit | When |
 |---|---|---|
-| `usage` | 2 | bad arguments (a TEXT starting with `-` needs `--` before it), an empty body, a body over 8,000 characters (on stdin too), a body, `--from` or `--cause` with a control character other than tab and newline (C1 included), stdin that is not UTF-8, an empty `--key`, an invalid agent name (lowercase letters, digits, `_` and `-`, at most 64 characters), `send --session-only` with `--wake`, `--or-hold` or `--urgency hold`, `launch` with both `--prompt` and `--start-prompt`, a Codex or Antigravity `launch` without `--prompt` or `--start-prompt`, `bind` to a name configured for another harness |
+| `usage` | 2 | bad arguments (a TEXT starting with `-` needs `--` before it), an empty body, a body over 8,000 characters (on stdin too), a body, `--from` or `--cause` with a control character other than tab and newline (C1 included), stdin that is not UTF-8, an empty `--key`, an invalid agent name (lowercase letters, digits, `_` and `-`, at most 64 characters), `send --session-only` with `--wake`, `--or-hold` or `--urgency hold`, `launch` with both `--prompt` and `--start-prompt`, a Codex or Antigravity `launch` without `--prompt` or `--start-prompt`, a malformed `--attempt` or `--deadline`, `start announce` with a deadline in the past, without `--session` for Claude or Pi or with it for Codex or Antigravity, `bind` to a name configured for another harness |
 | `invalid_config` | 2 | `config.toml` cannot be read or has a wrong key or value; `launch` of an agent without `command` (using its `unavailable` text when set), one whose `cwd` is not a directory, with no tmux on `PATH` or at `/opt/homebrew/bin`, `/usr/local/bin` or `/usr/bin`, or with an environment variable name the agent cannot be given |
 | `target_not_found` | 3 | no agent or live session matches (`candidates` holds close names), or no live session has the exact id with `send --session-only` (`candidates` is empty) |
 | `target_ambiguous` | 3 | an id prefix or a title matches more than one live session; `candidates` lists them |
@@ -126,7 +144,15 @@ Nothing is stored when one of these is returned (except `interrupted` and `inter
 | `invalid_environment` | 1 | a relative `XDG_*` or `BELLHOP_RUNTIME_DIR` value |
 | `runtime_dir_unsafe` | 1 | the runtime directory is not a directory owned by the caller with mode 0700 (`send` to an OpenCode or Pi session or to a Claude session that is not reachable over `claude-socket`, and `doctor`; `sessions`, and `send --or-hold`, report it as a warning and carry on with `reachable: false` or a stored `hold`; a `hold` never checks it), or a socket path is too long; `launch` of a Codex agent when the runtime directory is unusable (nothing stored, nothing started) |
 | `store_error` | 1 | the store cannot be opened, or has a newer schema than this bellhop |
-| `binding_conflict` | 1 | `bind` to a name a live process of another session holds, or to an agent that is `starting` |
+| `binding_conflict` | 1 | `bind` to a name a live process of another session holds, or to an agent that is `starting`, also through an open start attempt |
+| `start_in_progress` | 1 | `start announce` or `launch` while another attempt, or bellhop itself, is starting the agent, or `start announce` with a session ID that another open attempt announced |
+| `already_running` | 1 | `start announce` or `start complete` while a reachable session holds the agent's name, or `start announce --session` with the ID of a session that already runs |
+| `attempt_unknown` | 3 | the agent has no attempt with this ID |
+| `attempt_mismatch` | 1 | `start announce` repeated with another deadline or session, or `start complete` with a session that is not the one of the attempt |
+| `attempt_expired` | 1 | `start complete` or `start fail` after the deadline, or `start announce` when it passes during the announcement |
+| `attempt_settled` | 1 | `start complete` or `start fail` that contradicts how the attempt ended |
+| `start_not_ready` | 1 | `start complete` before the session is listed, shows the marker and is reachable; the attempt goes on, so try again |
+| `start_ambiguous` | 1 | `start complete` when more than one session begins with the marker; `candidates` lists them |
 | `doctor_failed` | 1 | `doctor` found a failed check; the error also carries `checks` and `pruned` |
 | `export_failed` | 1 | `integration export` could not create or write the copy |
 | `launch_failed` | 1 | `launch` stopped before tmux opened a session: no free session name (`<agent>` to `<agent>-9` all exist), or tmux gave no answer or did not run (`send --wake` stores the message `pending` with a warning instead); or `launch` waited for a start that failed without storing a message of its own (bare `launch`, or `launch --start-prompt` joining an already-`starting` agent) |
