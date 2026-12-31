@@ -147,6 +147,11 @@ CODEX_LINES = [
         "to it; every argument goes to codex unchanged."
     ),
     (
+        "for an announced external start of a configured codex agent, use "
+        "`bellhop codex-start AGENT --attempt ID --prompt-file PATH` (no fallback; "
+        "see docs/user/external-starts.md)."
+    ),
+    (
         "a plain `codex` is reachable only when it attaches to the shared daemon under "
         "$CODEX_HOME (default ~/.codex); `bellhop launch` starts its own app server for a "
         "configured agent."

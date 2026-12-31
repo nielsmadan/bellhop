@@ -87,7 +87,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "files": frozenset(),
     "tmux": frozenset({"allowlist", "codes", "errors"}),
     "codex_session": frozenset(
-        {"codes", "codex_rpc", "files", "identity", "paths", "store", "trace"}
+        {"codes", "codex_rpc", "errors", "files", "identity", "paths", "store", "trace"}
     ),
     "trace": frozenset({"files", "paths"}),
     "launch": frozenset(
@@ -159,8 +159,10 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "integration": frozenset({"context", "presentation"}),
         "log": frozenset({"context", "presentation"}),
         "codex": frozenset({"presentation"}),
+        "codex_start": frozenset({"context", "starting"}),
         "dispatch": frozenset(
             {
+                "codex_start",
                 "context",
                 "doctor",
                 "info",

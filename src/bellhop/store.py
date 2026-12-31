@@ -303,54 +303,65 @@ def _copy_snapshot(path: Path, directory: Path) -> None:
     raise OSError("the store changed while taking a read-only snapshot; try again")
 
 
-def _query_snapshot(
-    copy: Path, source: Path, *, session_ids: Sequence[str], mode: str = "ro"
-) -> ListingView:
-    with closing(sqlite3.connect(f"{copy.as_uri()}?mode={mode}", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        version = schema_version(conn)
-        _check_schema_version(source, version)
-        if version <= 0:
-            if conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None:
-                return ListingView()
-            raise OSError("missing or invalid store schema version")
-        current = bindings(conn)
-        waiting: dict[tuple[TargetKind, str], int] = {
-            (row["target_kind"], row["name"]): int(row["n"])
-            for row in conn.execute(
-                """SELECT target_kind, CASE WHEN target_kind = 'agent' AND instr(target, '/') > 0
-                THEN substr(target, 1, instr(target, '/') - 1) ELSE target END AS name,
-                count(*) AS n FROM messages
-                WHERE state = 'pending' AND urgency != 'hold'
-                GROUP BY target_kind, name"""
-            ).fetchall()
+def _open_snapshot[T](
+    copy: Path, source: Path, query: Callable[[sqlite3.Connection], T], *, empty: T
+) -> T:
+    for mode in ("ro", "rw"):
+        try:
+            with closing(sqlite3.connect(f"{copy.as_uri()}?mode={mode}", uri=True)) as conn:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA temp_store = MEMORY")
+                version = schema_version(conn)
+                _check_schema_version(source, version)
+                if version <= 0:
+                    if conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None:
+                        return empty
+                    raise OSError("missing or invalid store schema version")
+                return query(conn)
+        except sqlite3.OperationalError as error:
+            if mode == "ro" and error.sqlite_errorcode == sqlite3.SQLITE_READONLY_ROLLBACK:
+                continue
+            raise
+    raise OSError("could not open read-only snapshot")
+
+
+def _query_listing(conn: sqlite3.Connection, *, session_ids: Sequence[str]) -> ListingView:
+    current = bindings(conn)
+    waiting: dict[tuple[TargetKind, str], int] = {
+        (row["target_kind"], row["name"]): int(row["n"])
+        for row in conn.execute(
+            """SELECT target_kind, CASE WHEN target_kind = 'agent' AND instr(target, '/') > 0
+            THEN substr(target, 1, instr(target, '/') - 1) ELSE target END AS name,
+            count(*) AS n FROM messages
+            WHERE state = 'pending' AND urgency != 'hold'
+            GROUP BY target_kind, name"""
+        ).fetchall()
+    }
+    if not session_ids:
+        return ListingView(current, waiting=waiting)
+    pending: dict[tuple[TargetKind, str], int] = {
+        ("session", name): count
+        for name in session_ids
+        if (count := pending_count(conn, "session", name))
+    }
+    pending.update(
+        {
+            ("agent", binding.agent): count
+            for binding in current
+            if (count := pending_count(conn, "agent", binding.agent))
         }
-        if not session_ids:
-            return ListingView(current, waiting=waiting)
-        pending: dict[tuple[TargetKind, str], int] = {
-            ("session", name): count
-            for name in session_ids
-            if (count := pending_count(conn, "session", name))
-        }
-        pending.update(
-            {
-                ("agent", binding.agent): count
-                for binding in current
-                if (count := pending_count(conn, "agent", binding.agent))
-            }
-        )
-        return ListingView(current, pending, waiting)
+    )
+    return ListingView(current, pending, waiting)
 
 
 def _read_snapshot(copy: Path, source: Path, *, session_ids: Sequence[str]) -> ListingView:
-    try:
-        return _query_snapshot(copy, source, session_ids=session_ids)
-    except sqlite3.OperationalError as error:
-        if error.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
-            raise
-    return _query_snapshot(copy, source, session_ids=session_ids, mode="rw")
+    return _open_snapshot(
+        copy,
+        source,
+        lambda conn: _query_listing(conn, session_ids=session_ids),
+        empty=ListingView(),
+    )
 
 
 def _trusted_scratch(directory: Path, uid: int) -> bool:
@@ -936,12 +947,31 @@ def prune(conn: sqlite3.Connection, before: datetime, now: datetime) -> int:
             (iso(before), iso(before)),
         )
         if _has_table(conn, "start_attempts"):
-            conn.execute("DELETE FROM start_attempts WHERE deadline < ?", (iso(before),))
+            conn.execute(
+                """DELETE FROM start_attempts WHERE deadline < ? AND NOT (
+                    start_attempts.state = 'live' AND EXISTS (
+                        SELECT 1 FROM bindings
+                        WHERE bindings.agent = start_attempts.agent
+                          AND bindings.session_id = start_attempts.session_id
+                          AND bindings.app_server_socket = start_attempts.app_server_socket
+                    )
+                )""",
+                (iso(before),),
+            )
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     return cursor.rowcount
 
 
-def _binding(row: sqlite3.Row) -> Binding:
+PINNED_SOCKET_SQL = """SELECT EXISTS (
+    SELECT 1 FROM start_attempts
+    WHERE start_attempts.agent = bindings.agent
+      AND start_attempts.session_id = bindings.session_id
+      AND start_attempts.app_server_socket = bindings.app_server_socket
+      AND start_attempts.state = 'live'
+)"""
+
+
+def _binding(row: sqlite3.Row, *, pinned_socket: bool = False) -> Binding:
     return Binding(
         agent=row["agent"],
         harness=row["harness"],
@@ -955,14 +985,30 @@ def _binding(row: sqlite3.Row) -> Binding:
         cause=row["cause"],
         detail=row["detail"],
         updated_at=parse_iso(row["updated_at"]) or datetime.min.replace(tzinfo=UTC),
+        pinned_socket=pinned_socket,
     )
 
 
 def bindings(conn: sqlite3.Connection) -> list[Binding]:
+    if _has_table(conn, "start_attempts"):
+        query = (
+            f"SELECT bindings.*, ({PINNED_SOCKET_SQL}) AS pinned_socket "
+            "FROM bindings ORDER BY agent"
+        )
+        return [
+            _binding(row, pinned_socket=bool(row["pinned_socket"])) for row in conn.execute(query)
+        ]
     return [_binding(row) for row in conn.execute("SELECT * FROM bindings ORDER BY agent")]
 
 
 def get_binding(conn: sqlite3.Connection, agent: str) -> Binding | None:
+    if _has_table(conn, "start_attempts"):
+        query = (
+            f"SELECT bindings.*, ({PINNED_SOCKET_SQL}) AS pinned_socket "
+            "FROM bindings WHERE agent = ?"
+        )
+        row = conn.execute(query, (agent,)).fetchone()
+        return _binding(row, pinned_socket=bool(row["pinned_socket"])) if row else None
     row = conn.execute("SELECT * FROM bindings WHERE agent = ?", (agent,)).fetchone()
     return _binding(row) if row else None
 
@@ -1224,6 +1270,89 @@ def _attempt(row: sqlite3.Row) -> Attempt:
         announced_at=datetime.fromisoformat(row["announced_at"]),
         reason=row["reason"],
     )
+
+
+ATTEMPT_READ_TIMEOUT_SECONDS = 0.5
+SNAPSHOT_FALLBACK_CODES = frozenset(
+    {
+        sqlite3.SQLITE_READONLY_RECOVERY,
+        sqlite3.SQLITE_READONLY_CANTINIT,
+        sqlite3.SQLITE_READONLY_ROLLBACK,
+        sqlite3.SQLITE_READONLY_DBMOVED,
+        sqlite3.SQLITE_READONLY_DIRECTORY,
+    }
+)
+
+
+def _check_regular_private(path: Path) -> bool:
+    try:
+        descriptor = open_private(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    os.close(descriptor)
+    return True
+
+
+def _read_attempt_direct(path: Path, agent: str, attempt_id: str) -> Attempt | None:
+    if not _check_regular_private(path):
+        return None
+    for suffix in ("-wal", "-shm", "-journal"):
+        _check_regular_private(path.with_name(path.name + suffix))
+    with closing(
+        sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=ATTEMPT_READ_TIMEOUT_SECONDS)
+    ) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("PRAGMA temp_store = MEMORY")
+        conn.execute(f"PRAGMA busy_timeout = {int(ATTEMPT_READ_TIMEOUT_SECONDS * 1000)}")
+        version = schema_version(conn)
+        _check_schema_version(path, version)
+        if version <= 0:
+            if conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None:
+                return None
+            raise OSError("missing or invalid store schema version")
+        return get_attempt(conn, agent, attempt_id)
+
+
+def _read_attempt_snapshot(
+    state_dir: Path,
+    path: Path,
+    agent: str,
+    attempt_id: str,
+    *,
+    temp_dir: str | None,
+    protected: Sequence[Path],
+) -> Attempt | None:
+    stamps = map(_file_stamp, _snapshot_sources(path))
+    needed = sum(stamp.size for stamp in stamps if stamp is not None)
+    with _snapshot_dir((state_dir, *protected), temp_dir, needed) as temporary:
+        copy = Path(temporary) / FILE_NAME
+        _copy_snapshot(path, copy.parent)
+        return _open_snapshot(
+            copy, path, lambda conn: get_attempt(conn, agent, attempt_id), empty=None
+        )
+
+
+def read_attempt(
+    state_dir: Path,
+    agent: str,
+    attempt_id: str,
+    *,
+    temp_dir: str | None = None,
+    protected: Sequence[Path] = (),
+) -> Attempt | None:
+    path = state_dir / FILE_NAME
+    try:
+        try:
+            return _read_attempt_direct(path, agent, attempt_id)
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode not in SNAPSHOT_FALLBACK_CODES:
+                raise
+            return _read_attempt_snapshot(
+                state_dir, path, agent, attempt_id, temp_dir=temp_dir, protected=protected
+            )
+    except (OSError, sqlite3.Error) as error:
+        raise _store_error(path, error) from error
 
 
 def get_attempt(conn: sqlite3.Connection, agent: str, attempt_id: str) -> Attempt | None:

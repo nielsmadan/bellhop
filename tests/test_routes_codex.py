@@ -9,9 +9,10 @@ from typing import Any
 import pytest
 
 from bellhop.codex_rpc import Client, Unwritten
-from bellhop.models import PushResult
+from bellhop.models import Binding, PushResult
+from bellhop.routes import RouteSetup, route_finder
 from bellhop.routes.codex import MEMO_SECONDS, PUSH_SECONDS, CodexRoute, Probes
-from conftest import make_session
+from conftest import NOW, make_session
 from fake_app_server import app_server
 
 THREAD = "01a1d000-0000-7000-8000-00000000c0de"
@@ -433,3 +434,71 @@ def test_codex_route_ignores_other_sessions_refused_socket_when_recipient_answer
         )
         assert route.reachable(SESSION) is True
     assert len(refused) == 1
+
+
+def test_route_finder_pins_start_binding_and_fails_closed_when_server_is_lost(
+    short_tmp: Path,
+) -> None:
+    runtime = short_tmp / "rt"
+    runtime.mkdir(mode=0o700)
+    daemon_dir = short_tmp / f"codex-daemon-{os.getuid()}"
+    daemon_dir.mkdir(mode=0o700)
+    unrelated_target = daemon_dir / "ctrl.sock"
+    unrelated_link = runtime / "codex-other-deadbeef.sock"
+    unrelated_link.symlink_to(unrelated_target)
+    reserved = runtime / "codex-coder-0123abcd.sock"
+    finder = route_finder(RouteSetup(runtime_dir=lambda: runtime))
+    strict_binding = Binding(
+        agent="coder",
+        harness="codex",
+        state="live",
+        session_id=THREAD,
+        pid=123,
+        process_started_at=NOW,
+        app_server_socket=str(reserved),
+        app_server_pid=None,
+        tmux_target=None,
+        cause="bind",
+        detail=None,
+        updated_at=NOW,
+        pinned_socket=True,
+    )
+    launch_start_cause_binding = Binding(
+        agent="coder",
+        harness="codex",
+        state="live",
+        session_id=THREAD,
+        pid=123,
+        process_started_at=NOW,
+        app_server_socket=str(reserved),
+        app_server_pid=None,
+        tmux_target=None,
+        cause="start work",
+        detail=None,
+        updated_at=NOW,
+        pinned_socket=False,
+    )
+
+    with app_server(unrelated_target, loaded=[THREAD]) as control:
+        with app_server(reserved, loaded=[THREAD]) as strict_server:
+            strict_route = finder(SESSION, strict_binding)
+            assert strict_route is not None
+            assert strict_route.reachable(SESSION) is True
+            pushed = strict_route.push(SESSION, "strict msg", interrupt=False)
+            assert pushed.outcome == "accepted"
+            assert strict_server.methods().count("turn/start") == 1
+            assert control.methods().count("turn/start") == 0
+
+        lost_route = finder(SESSION, strict_binding)
+        assert lost_route is not None
+        assert lost_route.reachable(SESSION) is False
+        lost_push = lost_route.push(SESSION, "after loss", interrupt=False)
+        assert lost_push.outcome == "busy"
+        assert control.methods().count("turn/start") == 0
+
+        nonstrict_route = finder(SESSION, launch_start_cause_binding)
+        assert nonstrict_route is not None
+        assert nonstrict_route.reachable(SESSION) is True
+        fallback_push = nonstrict_route.push(SESSION, "nonstrict msg", interrupt=False)
+        assert fallback_push.outcome == "accepted"
+        assert control.methods().count("turn/start") == 1

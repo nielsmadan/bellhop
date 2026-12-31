@@ -59,5 +59,13 @@ An older `bind` is not stopped. It names a session that somebody chose, and `com
 
 - An attempt with a distant deadline blocks `launch` and `bind` until it ends; whoever finds it in the
   way can `fail` it by the ID that the refusal names.
-- `doctor --prune` removes attempts whose deadline is more than 30 days past.
-- Codex attempts cannot be completed until a wrapper opens an app server on the reserved socket.
+- `doctor --prune` removes attempts whose deadline is more than 30 days past, except `live`
+  attempts whose `(agent, session_id, app_server_socket)` still matches the current binding so
+  strict socket pinning retains its provenance.
+- `bellhop codex-start AGENT --attempt ID --prompt-file PATH` starts the dedicated app server and
+  configured Codex terminal on the attempt's reserved socket without fallback, using the starter's
+  environment only and monitoring the attempt until `live` so a missing, wrong or unreachable thread
+  never leaves a disconnected terminal running. Because interactive Codex accepts an initial prompt
+  only as a positional argument, `--prompt-file` carries only a short public bootstrap phrase
+  beginning with the marker (at most 8,000 UTF-8 bytes), passed via `--remote unix://… -- <text>`.
+  `start complete` checks reachability strictly against the attempt's reserved socket.

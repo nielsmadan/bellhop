@@ -1,7 +1,8 @@
 # JSON output (schema_version 1)
 
-Every command takes `--json` and then prints exactly one JSON object on stdout and nothing on
-stderr. Keys are snake_case, times are ISO-8601 UTC (`2026-11-14T09:12:03Z`). The files in
+Every command takes `--json` (except `codex` and `codex-start`, whose stdout belongs to the
+foreground terminal; use `bellhop start status --json` for machine-readable attempt state) and then
+prints exactly one JSON object on stdout and nothing on stderr. Keys are snake_case, times are ISO-8601 UTC (`2026-11-14T09:12:03Z`). The files in
 [`tests/golden/`](../../tests/golden/) are the contract: the test suite compares the real output
 with them, field for field.
 

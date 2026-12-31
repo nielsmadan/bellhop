@@ -2,6 +2,7 @@ import argparse
 import secrets
 from dataclasses import replace
 from difflib import get_close_matches
+from pathlib import Path
 
 from bellhop.attempts import candidates, expired, same_request, seen_at
 from bellhop.cli.context import Context
@@ -273,10 +274,18 @@ def bind_attempt(attempt: Attempt, session: Session, ctx: Context) -> Attempt:
         socket=attempt.app_server_socket,
         now=ctx.now(),
     )
-    route = ctx.routes(session, binding)
-    reachable, refused = ctx.probe(route, session) if route is not None else (False, None)
+    if attempt.app_server_socket is not None:
+        reachable, refused = ctx.probe_socket(Path(attempt.app_server_socket), session)
+        obstacle = (
+            f"the attempt's app server {attempt.app_server_socket} is unreachable or "
+            "does not have this thread loaded"
+        )
+    else:
+        route = ctx.routes(session, binding)
+        reachable, refused = ctx.probe(route, session) if route is not None else (False, None)
+        obstacle = ctx.obstacle(route, session)
     if not reachable:
-        why = refused or ctx.obstacle(route, session)
+        why = refused or obstacle
         raise refusal(
             f"session {session.session_id} is not ready: {why}", START_NOT_READY, attempt, ctx
         )

@@ -15,6 +15,7 @@ from bellhop.launch import starting_agent
 from bellhop.models import Attempt, Binding, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
+from bellhop.routes.codex import CodexRoute, Probes
 from bellhop.runtime import runtime_dir
 from bellhop.store import (
     FILE_NAME,
@@ -196,6 +197,9 @@ class Context:
     ) -> tuple[bool, str | None]:
         found = self.reachable(route, session, strict=strict)
         return found, (None if found else self._refusals.get(session.session_id))
+
+    def probe_socket(self, socket: Path, session: Session) -> tuple[bool, str | None]:
+        return self.probe(CodexRoute(socket, Probes(on_refusal=self._record_refusal)), session)
 
     def obstacle(self, route: Route | None, session: Session) -> str:
         if route is None:

@@ -96,6 +96,10 @@ def session_sockets(runtime_dir: Callable[[], Path]) -> tuple[Path, ...]:
     return tuple(path for path in found if codex_link(path, uid))
 
 
+def _pinned_codex_socket(binding: Binding | None) -> bool:
+    return binding is not None and binding.pinned_socket and binding.app_server_socket is not None
+
+
 def route_finder(setup: RouteSetup) -> RouteFinder:
     if setup.fake_routes is not None:
         fake = fake_finder(setup.fake_routes)
@@ -117,7 +121,12 @@ def route_finder(setup: RouteSetup) -> RouteFinder:
                 if binding is not None and binding.app_server_socket
                 else daemon_socket(setup.codex_home(session, binding))
             )
-            return CodexRoute(known, setup.codex_probes, lambda: session_sockets(setup.runtime_dir))
+            sessions = (
+                tuple
+                if _pinned_codex_socket(binding)
+                else lambda: session_sockets(setup.runtime_dir)
+            )
+            return CodexRoute(known, setup.codex_probes, sessions)
         if session.harness == "antigravity":
             return AntigravityRoute(
                 setup.antigravity_daemon_dir(session), setup.antigravity_lookups
