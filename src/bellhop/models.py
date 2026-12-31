@@ -95,6 +95,13 @@ class Message:
     generation: ProcessGeneration | None = None
     transcript_prefix: str | None = None
     envelope_waiting: int | None = None
+    handed_from: str | None = None
+
+    @property
+    def addressee(self) -> tuple[TargetKind, str]:
+        if self.handed_from is not None:
+            return "agent", self.handed_from
+        return self.target_kind, self.target
 
 
 @dataclass(frozen=True)
@@ -111,3 +118,17 @@ class Binding:
     cause: str | None
     detail: str | None
     updated_at: datetime
+
+
+@dataclass(frozen=True)
+class Attempt:
+    agent: str
+    attempt_id: str
+    harness: Harness
+    state: BindingState
+    session_id: str | None
+    marker: str | None
+    app_server_socket: str | None
+    deadline: datetime
+    announced_at: datetime
+    reason: str | None = None

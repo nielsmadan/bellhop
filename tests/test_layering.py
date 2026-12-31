@@ -15,7 +15,7 @@ LAYERS: tuple[tuple[str, ...], ...] = (
     ("config", "identity", "hls", "tmux", "trace", "build"),
     ("runtime", "targets", "codex_session"),
     ("delivery", "wiring", "launch"),
-    ("drain", "relay"),
+    ("drain", "relay", "attempts"),
     ("cli", "testing"),
     ("__main__",),
 )
@@ -77,6 +77,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
         }
     ),
     "build": frozenset({"paths", "text"}),
+    "attempts": frozenset({"codex_rpc", "config", "launch", "models", "store", "transcripts"}),
     "relay": frozenset(
         {"config", "errors", "identity", "paths", "routes", "runtime", "trace", "transcripts"}
     ),
@@ -114,6 +115,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
     "codex_names": frozenset({"models"}),
     "cli": frozenset(
         {
+            "attempts",
             "build",
             "codes",
             "codex_session",
@@ -151,13 +153,24 @@ SIBLING_IMPORTS_ALLOWED: Mapping[str, Mapping[str, frozenset[str]]] = {
         "waking": frozenset({"context"}),
         "messages": frozenset({"context", "presentation", "waking"}),
         "launching": frozenset({"context", "messages", "presentation", "waking"}),
+        "starting": frozenset({"context", "presentation", "waking"}),
         "info": frozenset({"context", "presentation"}),
         "doctor": frozenset({"context", "presentation"}),
         "integration": frozenset({"context", "presentation"}),
         "log": frozenset({"context", "presentation"}),
         "codex": frozenset({"presentation"}),
         "dispatch": frozenset(
-            {"context", "doctor", "info", "integration", "launching", "log", "messages", "parsing"}
+            {
+                "context",
+                "doctor",
+                "info",
+                "integration",
+                "launching",
+                "log",
+                "messages",
+                "parsing",
+                "starting",
+            }
         ),
         "command": frozenset({"dispatch", "parsing", "presentation"}),
         "__init__": frozenset({"codex", "command"}),

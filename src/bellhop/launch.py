@@ -353,6 +353,32 @@ def ready_binding(binding: Binding, session: Session, now: datetime) -> Binding:
     )
 
 
+def session_place(session: Session) -> str | None:
+    if session.tmux_socket and session.tmux_session and session.tmux_pane:
+        return tmux_target(Place(session.tmux_socket, session.tmux_session, session.tmux_pane))
+    return None
+
+
+def session_binding(
+    agent: str, session: Session, *, cause: str, socket: str | None, now: datetime
+) -> Binding:
+    shared_process = session.harness in ("codex", "opencode")
+    return Binding(
+        agent=agent,
+        harness=session.harness,
+        state="live",
+        session_id=session.session_id,
+        pid=None if shared_process else session.pid,
+        process_started_at=session.process_started_at,
+        app_server_socket=socket,
+        app_server_pid=session.pid if shared_process else None,
+        tmux_target=session_place(session),
+        cause=cause,
+        detail=None,
+        updated_at=now,
+    )
+
+
 def waiting_reason(
     harness: AgentHarness, session_id: str | None, listed: Session | None, screen: Screen
 ) -> str:
@@ -428,6 +454,12 @@ def find_thread(socket: Path, message_id: str, *, allow_empty_preview: bool = Fa
         return None
 
 
+def started_since(session: Session, moment: datetime) -> bool:
+    if session.process_started_at is not None:
+        return session.process_started_at >= moment - START_TOLERANCE
+    return session.observed_at >= moment
+
+
 def find_antigravity(
     sessions: Sequence[Session],
     place: Place,
@@ -442,11 +474,7 @@ def find_antigravity(
         and s.tmux_pane == place.pane
         and s.tmux_socket is not None
         and Path(s.tmux_socket).resolve() == expected_socket
-        and (
-            s.process_started_at >= started_at - START_TOLERANCE
-            if s.process_started_at is not None
-            else s.observed_at >= started_at
-        )
+        and started_since(s, started_at)
     ]
     if not matches:
         return None

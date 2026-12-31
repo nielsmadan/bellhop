@@ -9,6 +9,7 @@ from bellhop.cli.launching import launch
 from bellhop.cli.log import log
 from bellhop.cli.messages import inbox, send, settle, status
 from bellhop.cli.parsing import MISSING_COMMAND
+from bellhop.cli.starting import announce, complete, fail, start_status
 from bellhop.codes import USAGE
 from bellhop.errors import BellhopError
 from bellhop.trace import Emit, quiet
@@ -23,6 +24,10 @@ COMMANDS: Mapping[str, Callable[[argparse.Namespace, Context], int]] = {
     "agents": agents,
     "bind": bind,
     "launch": launch,
+    "start announce": announce,
+    "start status": start_status,
+    "start complete": complete,
+    "start fail": fail,
     "doctor": doctor,
     "log": log,
     "integration show": show,

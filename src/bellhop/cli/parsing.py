@@ -1,6 +1,7 @@
 import argparse
 import re
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from importlib.metadata import version
 from typing import NoReturn
 
@@ -15,6 +16,7 @@ EXPORTS = ("claude", "opencode", "pi", "skill")
 READ_ONLY = "--read-only"
 
 
+ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 DASHED = re.compile(r"unrecognized arguments: -[^-]")
 
 
@@ -110,6 +112,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument(
         "--no-wait", action="store_true", help="return once it is started, before it is ready"
     )
+    _start_commands(commands)
     integration = commands.add_parser(
         "integration",
         help="show or export a harness integration",
@@ -145,6 +148,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _start_commands(commands: "argparse._SubParsersAction[_Parser]") -> None:
+    summary = "report a start of a configured agent that another program makes"
+    start = commands.add_parser("start", help=summary, description=summary, allow_abbrev=False)
+    actions = start.add_subparsers(
+        dest="action", metavar="ACTION", parser_class=_Parser, required=True
+    )
+    announce = _command(actions, "announce", "reserve a start before opening the agent")
+    status = _command(actions, "status", "show a start and the session it has reached")
+    complete = _command(actions, "complete", "bind the agent to the session of this start")
+    fail = _command(actions, "fail", "end a start that did not work")
+    for command in (announce, status, complete, fail):
+        command.add_argument("agent", help="a configured agent name")
+        command.add_argument(
+            "--attempt",
+            type=_attempt_id,
+            required=True,
+            metavar="ID",
+            help="the starter's unique id for this start",
+        )
+    announce.add_argument(
+        "--deadline",
+        type=_moment,
+        required=True,
+        metavar="TIME",
+        help="when the start counts as failed, RFC 3339 with a zone",
+    )
+    announce.add_argument(
+        "--session", type=_key, metavar="ID", help="the new session's id (Claude and Pi)"
+    )
+    complete.add_argument(
+        "--session", type=_key, required=True, metavar="ID", help="the session you verified"
+    )
+    fail.add_argument("--reason", type=_key, required=True, metavar="TEXT", help="what went wrong")
+
+
 def _command(
     commands: "argparse._SubParsersAction[_Parser]", name: str, summary: str
 ) -> argparse.ArgumentParser:
@@ -161,6 +199,26 @@ def _seconds(text: str) -> float:
     if value < 0:
         raise argparse.ArgumentTypeError(f"'{text}' is negative")
     return value
+
+
+def _attempt_id(text: str) -> str:
+    if not ATTEMPT_ID.fullmatch(text):
+        raise argparse.ArgumentTypeError(
+            "must be 1 to 128 letters, digits, '.', '_', ':' or '-', starting with a letter or digit"
+        )
+    return text
+
+
+def _moment(text: str) -> datetime:
+    try:
+        moment = datetime.fromisoformat(text)
+        if moment.tzinfo is None:
+            raise ValueError
+        return moment.astimezone(UTC).replace(microsecond=0)
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError(
+            f"'{text}' is not an RFC 3339 time with a zone, such as 2026-11-14T09:12:03Z"
+        ) from None
 
 
 def _count(text: str) -> int:

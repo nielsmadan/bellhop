@@ -23,7 +23,9 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   One session can hold several names; `whoami` then reports one of them, and `bellhop inbox` takes
   the held messages for all of them.
 - **Messages queued behind a failed start wait.** They stay `pending` until the agent is launched
-  again or a session binds the name; messages to an agent do not expire.
+  again or a session binds the name; messages to an agent do not expire, except
+  a `--wake` message whose [start attempt](../user/external-starts.md#while-an-attempt-is-open) has
+  completed.
 - **`settle` cannot stop a push already claimed.** A `sending` message that the route answers
   `busy` goes back to `pending` and is pushed later, although it was settled while it was
   `sending`. Settle it again; `settle`'s answer shows `sending` when this can happen.
@@ -45,6 +47,18 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   so its `idle` messages can wait up to the limit.
 - **The limit needs hooklinesinker's listing.** A session that it stops listing, or a
   hooklinesinker that stops answering, leaves the messages `pending`.
+
+## Starts by another program
+
+- **A Codex start cannot be completed yet.** It needs a dedicated wrapper for its app server; until
+  there is one, use `bellhop launch` ([external starts](../user/external-starts.md#which-session-is-it)).
+- **An older bellhop on the same store does not know start attempts.** Where its
+  `launch` and `send --wake` would open a session, they stop with `internal_error` while one is open.
+  Its `bind` is not refused; `start complete` then answers `already_running` ([ADR 0014](../decisions/0014-external-starts.md#older-builds-on-the-same-store)).
+- **The failure of a waiting `--wake` message shows a little late when no drainer runs**: at the next
+  bellhop command after the deadline.
+- **The drainer runs until the deadline while a `--wake` message waits for an attempt.** Deadlines have
+  no upper limit, so choose one that fits the start.
 
 ## The drainer
 

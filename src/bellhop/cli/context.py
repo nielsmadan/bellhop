@@ -5,19 +5,23 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+from bellhop.attempts import Surroundings, external_agent
 from bellhop.config import Config, load_config
 from bellhop.drain import drain_work, follow_bindings, start_drainer
 from bellhop.errors import BellhopError
 from bellhop.hls import SessionList, find_binary, list_sessions
 from bellhop.identity import ProcessTable, process_table
 from bellhop.launch import starting_agent
-from bellhop.models import Binding, Session, TargetKind
+from bellhop.models import Attempt, Binding, Session, TargetKind
 from bellhop.paths import state_dir
 from bellhop.routes import Route, RouteFinder
 from bellhop.runtime import runtime_dir
 from bellhop.store import (
     FILE_NAME,
     ListingView,
+    expire_waits,
+    open_attempt,
+    open_attempts,
     open_store,
     pending_count,
     read_listing,
@@ -127,6 +131,16 @@ class Context:
             )
         return self._bindings
 
+    def expire_waits(self) -> None:
+        expire_waits(self.conn, self.now())
+
+    @property
+    def surroundings(self) -> Surroundings:
+        return Surroundings(self.sessions.sessions, self.bindings, self.config)
+
+    def open_attempt(self, agent: str) -> Attempt | None:
+        return open_attempt(self.conn, agent, self.now())
+
     def resolve_target(self, name: str, *, session_only: bool = False) -> Target:
         current = self.bindings
         return resolve(
@@ -142,6 +156,9 @@ class Context:
             )
         ) is not None:
             return starting
+        attempts = open_attempts(self.conn, self.now())
+        if attempts and (external := external_agent(session, attempts, self.surroundings)):
+            return external
         return agent_of(session, stored_bindings(self.conn))
 
     @property
@@ -214,6 +231,7 @@ class Context:
         try:
             if not (state_dir(self.env) / FILE_NAME).exists():
                 return
+            self.expire_waits()
             if drain_work(self.conn, self.now()):
                 self._kicked = self.starter(self.env) is not None
         except Exception as error:  # noqa: BLE001

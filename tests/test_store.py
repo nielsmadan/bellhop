@@ -483,7 +483,7 @@ def test_prune_goes_by_when_a_message_became_final(tmp_path: Path) -> None:
     read = insert_message(conn, make_message(3, urgency="hold", created_at=month_ago))
     take_inbox(conn, [("session", "s1")], peek=False, now=NOW)
 
-    assert prune(conn, NOW - timedelta(days=30)) == 1
+    assert prune(conn, NOW - timedelta(days=30), NOW) == 1
     kept = get_messages(conn, [long_done.id, just_done.id, read.id])
     assert [m.id for m in kept] == [just_done.id, read.id]
 
@@ -504,7 +504,7 @@ def test_a_version_1_store_gains_finish_times_on_open(tmp_path: Path) -> None:
     conn = connect(path)
 
     assert schema_version(conn) == SCHEMA_VERSION
-    assert prune(conn, NOW - timedelta(days=30)) == 0
+    assert prune(conn, NOW - timedelta(days=30), NOW) == 0
 
 
 def test_read_listing_preserves_a_closed_store_and_counts_only_pending(tmp_path: Path) -> None:
@@ -1046,7 +1046,7 @@ def test_prune_also_drops_old_sent_messages_and_keeps_pending_ones(tmp_path: Pat
         conn, make_message(2, target_kind="agent", target="enki", created_at=month_ago)
     )
 
-    removed = prune(conn, NOW - timedelta(days=30))
+    removed = prune(conn, NOW - timedelta(days=30), NOW)
 
     assert (removed, [m.id for m in get_messages(conn, [sent.id, waiting.id])]) == (1, [waiting.id])
 

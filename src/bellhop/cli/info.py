@@ -19,13 +19,12 @@ from bellhop.errors import BellhopError
 from bellhop.identity import alive, same_start
 from bellhop.identity import whoami as identify_caller
 from bellhop.jsonout import SessionRoute, agent_object, ok_payload, session_object, whoami_object
-from bellhop.launch import agent_lock
+from bellhop.launch import agent_lock, session_binding
 from bellhop.models import Binding, Harness, Session
 from bellhop.routes.codex import CodexRoute, daemon_socket
 from bellhop.runtime import resolve_runtime_dir
 from bellhop.store import get_binding, save_binding_unless
 from bellhop.targets import agent_names, agent_of, binding_for
-from bellhop.tmux import Place, tmux_target
 from bellhop.wiring import codex_home, wire
 
 PROBE_BUDGET_SECONDS = 5.0
@@ -249,12 +248,6 @@ def bound_socket(env: Mapping[str, str]) -> str | None:
     return str(socket) if socket is not None else None
 
 
-def bound_tmux_target(session: Session) -> str | None:
-    if session.tmux_socket and session.tmux_session and session.tmux_pane:
-        return tmux_target(Place(session.tmux_socket, session.tmux_session, session.tmux_pane))
-    return None
-
-
 def bind(args: argparse.Namespace, ctx: Context) -> int:
     name = args.agent
     if not valid_name(name):
@@ -270,23 +263,16 @@ def bind(args: argparse.Namespace, ctx: Context) -> int:
             f"'{name}' is configured as a {configured.harness} agent; this session is {session.harness}",
             code=USAGE,
         )
-    codex = session.harness == "codex"
-    shared_process = session.harness in ("codex", "opencode")
-    binding = Binding(
-        agent=name,
-        harness=session.harness,
-        state="live",
-        session_id=session.session_id,
-        pid=None if shared_process else session.pid,
-        process_started_at=session.process_started_at,
-        app_server_socket=bound_socket(ctx.env) if codex else None,
-        app_server_pid=session.pid if shared_process else None,
-        tmux_target=bound_tmux_target(session),
-        cause="bind",
-        detail=None,
-        updated_at=ctx.now(),
-    )
+    socket = bound_socket(ctx.env) if session.harness == "codex" else None
+    binding = session_binding(name, session, cause="bind", socket=socket, now=ctx.now())
     with agent_lock(ctx.env, name):
+        ctx.expire_waits()
+        attempt = ctx.open_attempt(name)
+        if attempt is not None:
+            raise BellhopError(
+                f"'{name}' is starting; attempt {attempt.attempt_id} must complete or fail first",
+                code=BINDING_CONFLICT,
+            )
         previous = get_binding(ctx.conn, name)
         recovered = verified_launch(previous, session, ctx)
         binding = replace(binding, app_server_socket=kept_socket(previous, binding))

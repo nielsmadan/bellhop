@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "status": "error",
+  "exit_code": 1,
+  "error": {
+    "code": "start_not_ready",
+    "message": "session 9a9a9a9a-0000-4000-8000-000000000009 is not ready: hooklinesinker does not list it"
+  },
+  "attempt": {
+    "agent": "demo",
+    "attempt_id": "a1",
+    "harness": "claude",
+    "state": "starting",
+    "session_id": "9a9a9a9a-0000-4000-8000-000000000009",
+    "marker": null,
+    "deadline": "2026-11-14T09:00:00Z",
+    "reason": null
+  }
+}

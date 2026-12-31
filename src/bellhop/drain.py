@@ -57,6 +57,7 @@ from bellhop.store import (
     awaiting_confirmation,
     bindings,
     expire_sessions,
+    expire_waits,
     fail_pending,
     fail_replaced_retry,
     fail_start,
@@ -443,6 +444,7 @@ def tick(deps: Deps, state: State) -> None:
     now = deps.now()
     sweep_sending(deps.conn, now - STALE_CLAIM)
     expire_sessions(deps.conn, now - EXPIRY, now)
+    expire_waits(deps.conn, now)
     observed = bindings(deps.conn)
     try:
         sessions = deps.sessions()

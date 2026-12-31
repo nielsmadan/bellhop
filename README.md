@@ -41,6 +41,8 @@ bellhop whoami [--json]
 bellhop agents [--read-only] [--json]
 bellhop bind <agent> [--json]                       # bind the calling session to a name
 bellhop launch <agent> [--prompt TEXT | --start-prompt TEXT] [--from NAME] [--key KEY] [--cause TEXT] [--no-wait] [--json]
+bellhop start announce <agent> --attempt ID --deadline TIME [--session ID] [--json]   # your program starts it
+bellhop start status|complete|fail <agent> --attempt ID [--session ID] [--reason TEXT] [--json]
 bellhop integration show <claude|codex|opencode|pi|antigravity|skill> [--json]   # what to install, and where
 bellhop integration export <claude|opencode|pi|skill> --to DIR   # copy the Pi extension, OpenCode plugin, Claude's MCP config or the skill to DIR
 bellhop codex [CODEX ARGUMENTS...]                  # start codex so that bellhop can reach the session
@@ -71,6 +73,7 @@ are dropped ([details](docs/user/agents.md#what-bellhop-runs)).
 | [Getting started](docs/user/getting-started.md) | install, connect each harness, first message |
 | [Sending and reading](docs/user/sending.md) | targets, urgency, the inbox, receipts, exit codes |
 | [Agents](docs/user/agents.md) | naming sessions, configuring agents, `launch` and `--wake` |
+| [Starting an agent with your own program](docs/user/external-starts.md) | report a start that bellhop does not make itself |
 | [JSON output](docs/user/json.md) | every `--json` object and error code |
 | [Known limits](docs/reference/limits.md) | what bellhop does not do, and what you see |
 | [Sandboxing](docs/user/sandboxing.md) | what to grant a sandboxed agent, and what each grant allows |
