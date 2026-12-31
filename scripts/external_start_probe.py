@@ -1,10 +1,14 @@
 """Exercise `bellhop start` through the real CLI and drainer in a private, synthetic world.
 
 Everything lives in a temporary folder: home, XDG folders, runtime folder, store and transcripts.
-hooklinesinker, tmux, the agents and the routes are fakes from tests/.
+hooklinesinker, tmux, the agents and the routes are fakes from tests/. `--bellhop PATH` exercises an
+installed bellhop instead of this checkout; only the fake Codex server still uses the checkout's
+WebSocket framing then.
 """
 
+import argparse
 import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -14,10 +18,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+import traceback
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,7 +32,13 @@ sys.path.insert(0, str(ROOT / "tests"))
 from fake_app_server import app_server  # noqa: E402
 
 FAKES = ROOT / "tests" / "fakes"
+SOURCE = ROOT / "src"
 EXAMPLE = ROOT / "docs" / "examples" / "external_start.py"
+WORK_TABLES = ("messages", "bindings", "start_attempts")
+CHILD_SECONDS = 10.0
+DRAINER_SECONDS = 30.0
+LATE_DRAINER_SECONDS = 2.5
+GONE_SECONDS = 0.5
 CLAUDE = "11111111-1111-4111-8111-111111111111"
 OTHER = "22222222-2222-4222-8222-222222222222"
 CODEX = "33333333-3333-4333-8333-333333333333"
@@ -52,19 +64,73 @@ record = {"protocol": 1, "bindingId": "e", "agent": "claude", "phase": "idle", "
 env = {**os.environ, "CLAUDE_CODE_SESSION_ID": session}
 who = subprocess.run(["bellhop", "whoami", "--json"], env=env, capture_output=True, text=True)
 (world / "example-whoami.json").write_text(who.stdout)
-while not (world / "example-stop").exists():
+while world.exists() and not (world / "example-stop").exists():
     time.sleep(0.05)
 """
+
+
+class Failed(Exception):
+    pass
+
+
+class Interrupted(BaseException):
+    pass
+
+
+def end(child: subprocess.Popen[str]) -> bool:
+    if child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=CHILD_SECONDS)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=CHILD_SECONDS)
+    if child.stdout is not None:
+        child.stdout.close()
+    return child.poll() is not None
+
+
+def try_lock(path: Path) -> int | None:
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def copy_store(store: Path, copy: Path) -> None:
+    with (
+        contextlib.closing(sqlite3.connect(store, timeout=5)) as conn,
+        contextlib.closing(sqlite3.connect(copy)) as kept,
+    ):
+        conn.backup(kept)
+
+
+def forget_work(store: Path) -> None:
+    with contextlib.closing(sqlite3.connect(store, timeout=5)) as conn, conn:
+        query = "SELECT name FROM sqlite_master WHERE type = 'table'"
+        present = {name for (name,) in conn.execute(query)}
+        for table in WORK_TABLES:
+            if table in present:
+                conn.execute(f"DELETE FROM {table}")  # noqa: S608
 
 
 @dataclass
 class World:
     path: Path
-    log: list[str] = field(default_factory=list)
+    installed: Path | None = None
+    children: list[subprocess.Popen[str]] = field(default_factory=list)
+
+    @property
+    def state(self) -> Path:
+        return self.path / "state" / "bellhop"
 
     @property
     def store(self) -> Path:
-        return self.path / "state" / "bellhop" / "bellhop.sqlite"
+        return self.state / "bellhop.sqlite"
 
     @property
     def env(self) -> dict[str, str]:
@@ -78,20 +144,34 @@ class World:
             "FAKE_HLS_OUTPUT": str(self.path / "hls.json"),
             "BELLHOP_FAKE_ROUTES": str(self.path / "routes.json"),
             "PROBE_WORLD": str(self.path),
-            "PYTHONPATH": str(ROOT / "src"),
+            **({"PYTHONPATH": str(SOURCE)} if self.installed is None else {}),
             **{
                 f"XDG_{name}_HOME": str(self.path / name.lower())
                 for name in ("CONFIG", "STATE", "DATA", "CACHE")
             },
         }
 
-    def spawn(self, *argv: str, env: Mapping[str, str] | None = None) -> subprocess.Popen[str]:
-        return subprocess.Popen(
-            [str(self.path / "bin" / "bellhop"), *argv, "--json"],
+    def own(
+        self,
+        *argv: str,
+        env: Mapping[str, str] | None = None,
+        stdout: int | None = subprocess.PIPE,
+        pass_fds: Sequence[int] = (),
+    ) -> subprocess.Popen[str]:
+        child = subprocess.Popen(
+            argv,
             env={**self.env, **(env or {})},
-            stdout=subprocess.PIPE,
+            cwd=self.path,
+            stdin=subprocess.DEVNULL,
+            stdout=stdout,
             text=True,
+            pass_fds=pass_fds,
         )
+        self.children.append(child)
+        return child
+
+    def spawn(self, *argv: str, env: Mapping[str, str] | None = None) -> subprocess.Popen[str]:
+        return self.own(str(self.path / "bin" / "bellhop"), *argv, "--json", env=env)
 
     def run(self, *argv: str, env: Mapping[str, str] | None = None) -> dict[str, Any]:
         out, _ = self.spawn(*argv, env=env).communicate(timeout=30)
@@ -121,15 +201,101 @@ class World:
 
     def check(self, what: str, got: object, wanted: object) -> None:
         if got != wanted:
-            raise SystemExit(f"FAILED {what}\n  wanted {wanted!r}\n  got    {got!r}")
+            raise Failed(f"{what}\n  wanted {wanted!r}\n  got    {got!r}")
         print(f"ok  {what}", flush=True)
 
-    def stop_drainer(self) -> None:
-        lock = self.path / "state" / "bellhop" / "drain.lock"
-        text = lock.read_text().strip() if lock.exists() else ""
-        if text.isdigit():
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(int(text), signal.SIGTERM)
+    def drainer_builds(self) -> list[str]:
+        trace = self.state / "trace.jsonl"
+        rows = [json.loads(line) for line in trace.read_text().splitlines()]
+        return [row["build"] for row in rows if (row["src"], row["event"]) == ("drain", "start")]
+
+    def wait_for_lock(self, seconds: float) -> int:
+        deadline = time.monotonic() + seconds
+        while (held := try_lock(self.state / "drain.lock")) is None:
+            if time.monotonic() >= deadline:
+                raise Failed(f"a drainer still runs after {seconds:g}s in {self.path}")
+            time.sleep(0.1)
+        return held
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[int]:
+        held = self.wait_for_lock(DRAINER_SECONDS)
+        try:
+            yield held
+        finally:
+            os.close(held)
+
+    def own_drainer(self, held: int) -> subprocess.Popen[str]:
+        command = (str(self.path / "bin" / "bellhop"), "_drain", "--lock", str(held))
+        return self.own(*command, stdout=subprocess.DEVNULL, pass_fds=(held,))
+
+    def quiet_drainer(self, seconds: float) -> int:
+        deadline = time.monotonic() + seconds
+        while True:
+            with contextlib.suppress(sqlite3.OperationalError):
+                forget_work(self.store)
+            try:
+                return self.wait_for_lock(1)
+            except Failed:
+                if time.monotonic() >= deadline:
+                    raise
+
+    @property
+    def copy(self) -> Path:
+        return self.path / "failed.sqlite"
+
+    def leave_drainers(self, seconds: float) -> None:
+        held = self.quiet_drainer(seconds)
+        try:
+            # A drainer that a command started just now waits 1.5 s for the lock, then leaves.
+            time.sleep(LATE_DRAINER_SECONDS)
+        finally:
+            os.close(held)
+
+    def close(self, *, keep: bool = False, seconds: float = DRAINER_SECONDS) -> None:
+        (self.path / "example-stop").touch()
+        stuck = [child.pid for child in self.children if not end(child)]
+        problems = [f"processes {stuck} did not end"] if stuck else []
+        if self.store.exists():
+            try:
+                copy_store(self.store, self.copy)
+            except sqlite3.Error as error:
+                problems.append(f"the store was not copied: {error}")
+            try:
+                self.leave_drainers(seconds)
+            except Failed as error:
+                problems.append(str(error))
+        if problems:
+            raise Failed("; ".join(problems))
+        if not keep:
+            shutil.rmtree(self.path)
+            time.sleep(GONE_SECONDS)
+            if self.path.exists():
+                raise Failed(f"a late drainer created {self.path} again")
+
+
+def wrong_build(answer: Mapping[str, Any], *, installed: bool) -> str | None:
+    build = str(answer.get("build"))
+    package = Path(build.rpartition(" ")[0])
+    if not installed:
+        return None if package == SOURCE / "bellhop" else f"{build} is not this checkout"
+    if answer.get("installed") is not True or package.is_relative_to(SOURCE):
+        return f"{build} is not an installed package"
+    return None
+
+
+def identify(world: World) -> str:
+    asked = world.own(str(world.path / "bin" / "bellhop"), "_drain", "--build")
+    out, _ = asked.communicate(timeout=30)
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        raise Failed("this bellhop does not say which build it is") from None
+    problem = wrong_build(answer, installed=world.installed is not None)
+    if problem is not None:
+        raise Failed(problem)
+    print(f"bellhop: {answer['build']}", flush=True)
+    return str(answer["build"])
 
 
 def eventually(look: Callable[[], object], wanted: object, seconds: float = 15.0) -> object:
@@ -272,17 +438,34 @@ def known_session(world: World) -> None:
 
 def ended_attempts(world: World) -> None:
     world.show()
-    world.start("announce", "ends", "e1", "--session", CLAUDE, "--deadline", later(5))
-    wake = world.run("send", "ends", "never", "--wake", "--from", "probe")["message"]["id"]
-    world.stop_drainer()
-    world.run("agents")
 
     def stored() -> object:
         with contextlib.closing(sqlite3.connect(world.store)) as conn:
             query = "SELECT state FROM messages WHERE id = ?"
             return conn.execute(query, (wake,)).fetchone()[0]
 
-    world.check("the drainer fails a wake at the deadline", eventually(stored, "failed"), "failed")
+    def drainers() -> int:
+        return len(world.drainer_builds())
+
+    with world.locked() as held:
+        world.start("announce", "ends", "e1", "--session", CLAUDE, "--deadline", later(12))
+        wake = world.run("send", "ends", "never", "--wake", "--from", "probe")["message"]["id"]
+        before = drainers()
+        drainer = world.own_drainer(held)
+        world.check("a drainer runs", eventually(drainers, before + 1), before + 1)
+        world.check("it runs with the wake waiting", (drainer.poll(), stored()), (None, "pending"))
+        drainer.terminate()
+        interrupted = drainer.wait(timeout=CHILD_SECONDS)
+    world.check(
+        "it is interrupted before the deadline",
+        (interrupted, stored()),
+        (-signal.SIGTERM, "pending"),
+    )
+    world.run("agents")
+    world.check(
+        "the drainer fails a wake at the deadline", eventually(stored, "failed", 25), "failed"
+    )
+    world.check("another drainer did it", drainers() > before + 1, True)
     world.check(
         "the wake says why",
         world.message(wake)[1],
@@ -390,8 +573,8 @@ def example_starter(world: World) -> None:
     script = world.path / "agent.py"
     script.write_text(FAKE_AGENT)
     world.show()
-    starter = subprocess.Popen(
-        [sys.executable, str(EXAMPLE), "sample", sys.executable, str(script)], env=world.env
+    starter = world.own(
+        *(sys.executable, str(EXAMPLE), "sample", sys.executable, str(script)), stdout=None
     )
     try:
 
@@ -422,8 +605,11 @@ def prepare(world: World) -> None:
     (world.path / "bin" / "tmux").symlink_to(FAKES / "launch-tmux")
     (world.path / "bin" / "hooklinesinker").symlink_to(FAKES / "hooklinesinker")
     command = world.path / "bin" / "bellhop"
-    command.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m bellhop "$@"\n')
-    command.chmod(0o755)
+    if world.installed is not None:
+        command.symlink_to(world.installed)
+    else:
+        command.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m bellhop "$@"\n')
+        command.chmod(0o755)
     harnesses = {"coder": "codex", "gravity": "antigravity"}
     names = ("known", "ends", "race", "coder", "gravity", "sample", "legacy")
     (world.path / "config" / "bellhop" / "config.toml").write_text(
@@ -435,27 +621,84 @@ def prepare(world: World) -> None:
     )
 
 
-def main() -> int:
-    world = World(Path(tempfile.mkdtemp(prefix="bh-probe-", dir="/tmp")))
+def on_signals(handler: Callable[[int, FrameType | None], None] | signal.Handlers) -> None:
+    for name in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(name, handler)
+
+
+def stop(number: int, _frame: FrameType | None) -> None:
+    on_signals(signal.SIG_IGN)
+    raise Interrupted(number)
+
+
+def exercise(world: World) -> None:
+    prepare(world)
+    build = identify(world)
+    world.route(reachable=True)
+    for part in (
+        known_session,
+        ended_attempts,
+        concurrent_announcements,
+        codex_marker,
+        antigravity_marker,
+        example_starter,
+        built_in_start,
+    ):
+        print(f"-- {part.__name__.replace('_', ' ')}", flush=True)
+        part(world)
+    world.check("every drainer was this build", set(world.drainer_builds()), {build})
+
+
+def hidden_failure(error: BaseException) -> Exception | None:
+    found = error.__context__
+    while found is not None and not isinstance(found, Exception):
+        found = found.__context__
+    return found
+
+
+def failed(error: Exception) -> int:
+    if not isinstance(error, Failed):
+        traceback.print_exception(error)
+    print(f"FAILED {error}", file=sys.stderr, flush=True)
+    return 1
+
+
+def executable(text: str) -> Path:
+    path = Path(text)
+    if not (path.is_absolute() and path.is_file() and os.access(path, os.X_OK)):
+        raise argparse.ArgumentTypeError(f"{text} is not the absolute path of a program")
+    return path
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Exercise `bellhop start` in a private world.")
+    parser.add_argument(
+        "--bellhop", type=executable, metavar="PATH", help="an installed bellhop to exercise"
+    )
+    installed = parser.parse_args(argv).bellhop
+    world = World(Path(tempfile.mkdtemp(prefix="bh-probe-", dir="/tmp")), installed)
+    code = 0
     try:
-        prepare(world)
-        world.route(reachable=True)
-        for part in (
-            known_session,
-            ended_attempts,
-            concurrent_announcements,
-            codex_marker,
-            antigravity_marker,
-            example_starter,
-            built_in_start,
-        ):
-            print(f"-- {part.__name__.replace('_', ' ')}", flush=True)
-            part(world)
-    finally:
-        world.stop_drainer()
-        shutil.rmtree(world.path, ignore_errors=True)
-    print("all external start checks passed")
-    return 0
+        on_signals(stop)
+        try:
+            exercise(world)
+            on_signals(signal.SIG_IGN)
+        except Exception as error:  # noqa: BLE001
+            on_signals(signal.SIG_IGN)
+            code = failed(error)
+    except Interrupted as interrupted:
+        hidden = hidden_failure(interrupted)
+        code = failed(hidden) if hidden is not None else 128 + int(interrupted.args[0])
+    try:
+        world.close(keep=code == 1)
+    except Exception as error:  # noqa: BLE001
+        code = failed(error)
+    if code == 1:
+        note = "; failed.sqlite is the store before the cleanup" if world.copy.exists() else ""
+        print(f"kept {world.path}{note}", file=sys.stderr)
+    elif code == 0:
+        print("all external start checks passed")
+    return code
 
 
 if __name__ == "__main__":

@@ -93,7 +93,9 @@ in [docs/release.md](docs/release.md).
 - `attempts` and `cli/starting`: starts that another program makes (`bellhop start`,
   [ADR 0014](docs/decisions/0014-external-starts.md)). `store.start_attempts` is created on first use
   without a schema change; a wake for an attempt is parked under the target `<agent>/<attempt>` until
-  `complete_attempt` readdresses it to the completed session. `just probe-starts` runs the real CLI and drainer against fakes.
+  `complete_attempt` readdresses it to the completed session. `just probe-starts` runs the real CLI and
+  drainer against fakes; `just probe-starts --bellhop /absolute/path/to/bellhop` does so with an installed
+  build and refuses a checkout or an editable install. The probe signals only processes it started.
 - `_integrations/pi/bellhop.ts` and `_integrations/opencode/bellhop.ts`: Pi extension and OpenCode
   v2 plugin shipped in the wheel (`bellhop integration show/export pi|opencode`). Both mirror
   `runtime.runtime_dir` (pinned by parity tests); OpenCode's plugin runs multi-root over
