@@ -69,3 +69,26 @@ An older `bind` is not stopped. It names a session that somebody chose, and `com
   only as a positional argument, `--prompt-file` carries only a short public bootstrap phrase
   beginning with the marker (at most 8,000 UTF-8 bytes), passed via `--remote unix://… -- <text>`.
   `start complete` checks reachability strictly against the attempt's reserved socket.
+
+## Configured `wake_command`
+
+Agents may opt in with a per-agent `wake_command` argv in `config.toml` (no shell). Without it,
+`send --wake` and `bellhop launch` keep their built-in behavior. With it:
+
+- `bellhop launch <agent>` refuses with `wake_command_configured` and names only `wake_command[0]`,
+  never its arguments, so an opted-in agent never runs through a second launch path or recurses.
+- `send --wake` stores the message once and records a row in a lazy `wake_requests` table (schema
+  version stays 3) with a partial unique index limiting each agent to one active request.
+- The drainer invokes `wake_command` on a background thread with `allowlist.passed(env)`, outside
+  SQLite write transactions and `agent_lock`, with a 30-second deadline and a single JSON line on
+  stdin containing no queued message text. It never falls back to the built-in launcher.
+- `started` parks waiting `--wake` messages on `<agent>/<attempt_id>` even before `start announce`
+  runs and enforces the earlier of `started.deadline` and the attempt deadline (including atomically
+  inside `complete_attempt`, without cancelling a valid external attempt for other callers);
+  `already_running` verifies the exact listed reachable session without binding and readdresses
+  via `start_handoffs` (persisting `session_id` if a sandboxed drainer's probe is refused);
+  `deferred` persists UTC `retry_at` rounded up across drainer restarts; `failed`, timeout,
+  nonzero exit (without copying raw wrapper stderr), malformed or non-UTF-8-encodable replies, and
+  removed config fail visibly (parking onto an open attempt if one was announced while the wrapper
+  ran).
+- `doctor --prune` removes `done` and `failed` wake requests older than 30 days.

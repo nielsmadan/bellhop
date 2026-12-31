@@ -62,6 +62,11 @@ What bellhop does not do, or does only partly, and what you see when you hit it.
   bellhop command after the deadline.
 - **The drainer runs until the deadline while a `--wake` message waits for an attempt.** Deadlines have
   no upper limit, so choose one that fits the start.
+- **Configured `wake_command` agents refuse `bellhop launch` and never fall back.** If a drainer stops
+  during a `wake_command` invocation or before a `deferred` `retry_at`, the next drainer does not
+  repeat the invocation early (an interrupted invocation fails visibly once its deadline passes).
+  If `config.toml` removes the agent or `wake_command` while a request waits, waiting `--wake`
+  messages fail visibly with `config_changed`.
 
 ## The drainer
 

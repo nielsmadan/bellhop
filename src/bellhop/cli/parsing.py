@@ -8,6 +8,7 @@ from typing import NoReturn
 from bellhop.codes import USAGE
 from bellhop.errors import BellhopError
 from bellhop.models import HARNESSES, URGENCIES
+from bellhop.wake import ATTEMPT_ID
 
 MISSING_COMMAND = "missing command; see 'bellhop --help'"
 HARNESS_NAMES = tuple(HARNESSES)
@@ -16,7 +17,6 @@ EXPORTS = ("claude", "opencode", "pi", "skill")
 READ_ONLY = "--read-only"
 
 
-ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 DASHED = re.compile(r"unrecognized arguments: -[^-]")
 
 
@@ -93,7 +93,11 @@ def build_parser() -> argparse.ArgumentParser:
         )
     bind = _command(commands, "bind", "bind this session to an agent name")
     bind.add_argument("agent", help="lowercase letters, digits, '_' and '-'")
-    launch = _command(commands, "launch", "start a configured agent unless it is running")
+    launch = _command(
+        commands,
+        "launch",
+        "start a configured agent unless it is running or configured with wake_command",
+    )
     launch.add_argument("agent", help="a configured agent name")
     prompts = launch.add_mutually_exclusive_group()
     prompts.add_argument(

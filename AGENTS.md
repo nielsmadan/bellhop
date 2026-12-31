@@ -90,14 +90,18 @@ in [docs/release.md](docs/release.md).
   [ADR 0007](docs/decisions/0007-codex-session-servers.md)). `readiness` mirrors `testing/screens`
   and is pinned by a parity test. `store.begin_start`/`finish_start`/`fail_start` update the
   binding and initial `launch` message together.
-- `attempts`, `cli/starting` and `cli/codex_start`: starts that another program makes
-  (`bellhop start`, `bellhop codex-start`, [ADR 0014](docs/decisions/0014-external-starts.md)).
-  `store.start_attempts` is created on first use without a schema change; a wake for an attempt is
-  parked under the target `<agent>/<attempt>` until `complete_attempt` readdresses it to the
-  completed session. `codex_start` validates the announced Codex attempt, unused reserved socket,
-  route-override-free config and public bootstrap file (8,000-byte cap, marker first), then delegates
-  to `codex_session.run_strict` (starter env only, server readiness check, deadline monitor,
-  owned-only cleanup, no fallback or `--json`). `just probe-starts` runs the real CLI and
+- `attempts`, `wake`, `cli/starting` and `cli/codex_start`: starts that another program makes
+  (`bellhop start`, `bellhop codex-start`, [ADR 0014](docs/decisions/0014-external-starts.md)) and
+  per-agent `wake_command` overrides. `store.start_attempts` and `store.wake_requests` are created
+  on first use without a schema change; a wake for an attempt is parked under the target
+  `<agent>/<attempt>` until `complete_attempt` readdresses it to the completed session.
+  `wake.run_wake` / `run_wake_until` invokes `wake_command` (no shell, `allowlist.passed(env)`,
+  bounded JSON stdin/stdout, never printing `wake_command[1:]`) on a drainer thread outside locks
+  and transactions, with no built-in fallback. `codex_start` validates the announced Codex attempt,
+  unused reserved socket, route-override-free config and public bootstrap file (8,000-byte cap,
+  marker first), then delegates to `codex_session.run_strict` (starter env only, server readiness
+  check, deadline monitor, owned-only cleanup, no fallback or `--json`). `just probe-starts` runs
+  the real CLI and
   drainer against fakes; `just probe-starts --bellhop /absolute/path/to/bellhop` does so with an installed
   build and refuses a checkout or an editable install. The probe signals only processes it started.
 - `_integrations/pi/bellhop.ts` and `_integrations/opencode/bellhop.ts`: Pi extension and OpenCode

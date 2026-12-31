@@ -19,8 +19,9 @@ from typing import Any
 import pytest
 
 from bellhop.build import LOOK_EVERY, Followed, Look, Successor
-from bellhop.config import Config, config_path, watched_config
+from bellhop.config import AgentConfig, Config, config_path, watched_config
 from bellhop.drain import (
+    MAX_WAKE_THREADS,
     PACE,
     Deps,
     DrainLock,
@@ -35,6 +36,7 @@ from bellhop.drain import (
     drainer_ready,
     drainer_running,
     drainer_starts,
+    give_way,
     lock_owner,
     lock_path,
     read_status,
@@ -54,6 +56,7 @@ from bellhop.errors import HlsUnavailable
 from bellhop.identity import Proc
 from bellhop.launch import STARTUP, Progress, StartCheck, expired, failure, start_checker
 from bellhop.models import (
+    Attempt,
     Binding,
     Harness,
     Phase,
@@ -70,12 +73,16 @@ from bellhop.store import (
     ABANDONED_DETAIL,
     REPLACED_DETAIL,
     Push,
+    active_wake,
+    add_attempt,
     begin_start,
     claim,
     connect,
+    enqueue_wake,
     get_binding,
     get_message,
     insert_message,
+    put_binding,
     record_launch_server,
     record_outcome,
     save_binding_unless,
@@ -86,6 +93,7 @@ from bellhop.trace import quiet
 from bellhop.transcripts import PlainTranscripts
 from bellhop.transcripts.codex import CodexTranscripts
 from bellhop.transcripts.opencode import OpenCodeTranscripts
+from bellhop.wake import WakeAlreadyRunning, WakeDeferred, WakeFailed
 from conftest import (
     FAKE_HLS,
     NOW,
@@ -3277,3 +3285,467 @@ def test_drainer_confirms_opencode_roots_and_fails_deleted_root_on_shared_pid(
         tick(fresh_deps, state)
         failed = get_message(world.conn, stale_a.id)
         assert (failed.state, failed.detail) == ("failed", REPLACED_DETAIL)
+
+
+def wait_wake_threads(state: State, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    for thread in list(state.wake_threads.values()):
+        thread.join(max(0.0, deadline - time.monotonic()))
+        assert not thread.is_alive()
+
+
+def test_drainer_slow_wake_does_not_block_unrelated_delivery_or_handover(world: World) -> None:
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={
+            "slow": AgentConfig("slow", "claude", wake_command=("/bin/wake",)),
+        },
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    handovers: list[object] = []
+
+    def invoke(agent: AgentConfig, request_id: str, now: datetime) -> WakeFailed:
+        entered.set()
+        assert release.wait(5.0)
+        return WakeFailed("declined", "later")
+
+    unrelated = make_session("other")
+    world.sessions = [unrelated]
+    route = FakeRoute()
+    deps = replace(
+        world.deps,
+        routes=lambda s, b: route,
+        config=lambda: cfg,
+        wakes=invoke,
+        successor=lambda now: Successor("next", ("/bin/next",)),
+        hand_over=handovers.append,
+    )
+    state = State()
+    slow_msg = make_message(1, target_kind="agent", target="slow", wake=True)
+    enqueue_wake(world.conn, "slow", slow_msg, "wk_1", NOW)
+    fast_msg = insert_message(world.conn, make_message(2, target="other", body="urgent"))
+
+    tick(deps, state)
+    assert entered.wait(5.0)
+    assert work_left(deps, state)
+    give_way(deps, state)
+    assert handovers == []
+    assert get_message(world.conn, fast_msg.id).state == "sent"
+    assert get_message(world.conn, slow_msg.id).state == "pending"
+
+    release.set()
+    wait_wake_threads(state)
+    tick(deps, state)
+    assert get_message(world.conn, slow_msg.id).detail == "wake failed: declined: later"
+    assert active_wake(world.conn, "slow") is None
+    give_way(deps, state)
+    assert len(handovers) == 1
+
+
+def test_drainer_wake_already_running_outcomes(world: World) -> None:
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={
+            "ok": AgentConfig("ok", "claude", wake_command=("/bin/wake",)),
+            "miss": AgentConfig("miss", "claude", wake_command=("/bin/wake",)),
+            "wrong": AgentConfig("wrong", "claude", wake_command=("/bin/wake",)),
+            "unreach": AgentConfig("unreach", "claude", wake_command=("/bin/wake",)),
+            "noroute": AgentConfig("noroute", "claude", wake_command=("/bin/wake",)),
+        },
+    )
+    live_claude = make_session("live-c", harness="claude")
+    live_codex = make_session("live-x", harness="codex")
+    live_unreach = make_session("live-u", harness="claude")
+    live_noroute = make_session("live-n", harness="claude")
+    world.sessions = [live_claude, live_codex, live_unreach, live_noroute]
+    replies = {
+        "ok": WakeAlreadyRunning("live-c"),
+        "miss": WakeAlreadyRunning("nope"),
+        "wrong": WakeAlreadyRunning("live-x"),
+        "unreach": WakeAlreadyRunning("live-u"),
+        "noroute": WakeAlreadyRunning("live-n"),
+    }
+    good_route = FakeRoute()
+    bad_route = FakeRoute(is_reachable=False)
+
+    def find_route(session: Session, binding: Binding | None) -> FakeRoute | None:
+        if session.session_id == "live-n":
+            return None
+        if session.session_id == "live-u":
+            return bad_route
+        return good_route
+
+    deps = replace(
+        world.deps,
+        routes=find_route,
+        config=lambda: cfg,
+        wakes=lambda agent, request_id, now: replies[agent.name],
+    )
+    state = State()
+    messages = {}
+    for index, name in enumerate(replies, start=1):
+        msg = make_message(index, target_kind="agent", target=name, wake=True)
+        enqueue_wake(world.conn, name, msg, f"wk_{name}", NOW)
+        messages[name] = msg.id
+
+    tick(deps, state)
+    wait_wake_threads(state)
+    tick(deps, state)
+
+    assert get_message(world.conn, messages["ok"]).state == "sent"
+    assert get_binding(world.conn, "ok") is None
+    assert "session_not_found" in str(get_message(world.conn, messages["miss"]).detail)
+    assert "harness_mismatch" in str(get_message(world.conn, messages["wrong"]).detail)
+    assert "not_reachable" in str(get_message(world.conn, messages["unreach"]).detail)
+    assert "no_route" in str(get_message(world.conn, messages["noroute"]).detail)
+
+
+def test_drainer_wake_config_removed_and_deferred_early_live_and_codex_skip(world: World) -> None:
+    cfg_holder: list[Config] = [
+        Config(
+            Path("/c/config.toml"),
+            agents={
+                "drop": AgentConfig("drop", "claude", wake_command=("/bin/wake",)),
+                "early": AgentConfig("early", "claude", wake_command=("/bin/wake",)),
+                "codex": AgentConfig("codex", "codex", wake_command=("/bin/wake",)),
+            },
+        )
+    ]
+    calls: list[str] = []
+
+    def invoke(agent: AgentConfig, request_id: str, now: datetime) -> WakeDeferred:
+        calls.append(agent.name)
+        return WakeDeferred(now + timedelta(minutes=5))
+
+    world.sessions = [make_session("s-early")]
+    put_binding(
+        world.conn,
+        Binding(
+            "codex", "codex", "failed", "t1", None, STARTED, "/s.sock", 4242, None, None, None, NOW
+        ),
+    )
+    deps = replace(
+        world.deps,
+        routes=lambda s, b: FakeRoute(),
+        table=lambda: {4242: Proc(4242, 1, STARTED)},
+        config=lambda: cfg_holder[0],
+        wakes=invoke,
+    )
+    state = State()
+    drop_msg = make_message(1, target_kind="agent", target="drop", wake=True)
+    enqueue_wake(world.conn, "drop", drop_msg, "wk_drop", NOW)
+    early_msg = make_message(2, target_kind="agent", target="early", wake=True)
+    enqueue_wake(world.conn, "early", early_msg, "wk_early", NOW)
+    codex_msg = make_message(3, target_kind="agent", target="codex", wake=True)
+    enqueue_wake(world.conn, "codex", codex_msg, "wk_codex", NOW)
+
+    tick(deps, state)
+    wait_wake_threads(state)
+    tick(deps, state)
+    assert sorted(calls) == ["drop", "early"]
+
+    # Remove wake_command for drop while deferred.
+    cfg_holder[0] = Config(Path("/c/config.toml"), agents={})
+    # Bring early live before retry_at.
+    put_binding(
+        world.conn,
+        Binding(
+            "early", "claude", "live", "s-early", 4242, STARTED, None, None, None, "bind", None, NOW
+        ),
+    )
+    tick(deps, state)
+
+    assert "config_changed" in str(get_message(world.conn, drop_msg.id).detail)
+    assert get_message(world.conn, early_msg.id).state == "sent"
+    assert active_wake(world.conn, "early") is None
+    assert get_message(world.conn, codex_msg.id).state == "pending"
+    assert sorted(calls) == ["drop", "early"]
+
+
+def test_drainer_bounds_concurrent_wake_threads(world: World) -> None:
+    total = MAX_WAKE_THREADS + 2
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={
+            f"a{n}": AgentConfig(f"a{n}", "claude", wake_command=("/bin/wake",))
+            for n in range(total)
+        },
+    )
+    started = threading.Event()
+    release = threading.Event()
+    started_count = 0
+    count_lock = threading.Lock()
+
+    def invoke(agent: AgentConfig, request_id: str, now: datetime) -> WakeFailed:
+        nonlocal started_count
+        with count_lock:
+            started_count += 1
+            if started_count == MAX_WAKE_THREADS:
+                started.set()
+        assert release.wait(5.0)
+        return WakeFailed("done", "ok")
+
+    deps = replace(world.deps, config=lambda: cfg, wakes=invoke)
+    state = State()
+    for n in range(total):
+        enqueue_wake(
+            world.conn,
+            f"a{n}",
+            make_message(n + 1, target_kind="agent", target=f"a{n}", wake=True),
+            f"wk_{n}",
+            NOW,
+        )
+
+    tick(deps, state)
+    assert started.wait(5.0)
+    assert len(state.wake_threads) == MAX_WAKE_THREADS
+
+    release.set()
+    wait_wake_threads(state)
+    tick(deps, state)
+    wait_wake_threads(state)
+    assert started_count == total
+
+
+def test_drainer_wake_failure_after_concurrent_bind_keeps_message_for_live_session(
+    world: World,
+) -> None:
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={"race": AgentConfig("race", "claude", wake_command=("/bin/wake",))},
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def invoke(agent: AgentConfig, request_id: str, now: datetime) -> WakeFailed:
+        entered.set()
+        assert release.wait(5.0)
+        return WakeFailed("declined", "raced")
+
+    live = make_session("s-race", phase="working")
+    world.sessions = [live]
+    deps = replace(
+        world.deps,
+        routes=lambda s, b: FakeRoute(),
+        config=lambda: cfg,
+        wakes=invoke,
+    )
+    state = State()
+    msg = make_message(1, target_kind="agent", target="race", wake=True)
+    enqueue_wake(world.conn, "race", msg, "wk_race", NOW)
+
+    tick(deps, state)
+    assert entered.wait(5.0)
+    put_binding(
+        world.conn,
+        Binding(
+            "race", "claude", "live", "s-race", 4242, STARTED, None, None, None, "bind", None, NOW
+        ),
+    )
+    release.set()
+    wait_wake_threads(state)
+    tick(deps, state)
+
+    assert get_message(world.conn, msg.id).state == "pending"
+    assert active_wake(world.conn, "race") is None
+
+
+def test_drainer_wake_failed_parks_onto_open_attempt(world: World) -> None:
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={"open": AgentConfig("open", "claude", wake_command=("/bin/wake",))},
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def invoke(agent: AgentConfig, request_id: str, now: datetime) -> WakeFailed:
+        entered.set()
+        assert release.wait(5.0)
+        return WakeFailed("declined", "after announce")
+
+    deps = replace(world.deps, config=lambda: cfg, wakes=invoke)
+    state = State()
+    msg = make_message(1, target_kind="agent", target="open", wake=True)
+    enqueue_wake(world.conn, "open", msg, "wk_open", NOW)
+
+    tick(deps, state)
+    assert entered.wait(5.0)
+    add_attempt(
+        world.conn,
+        Attempt(
+            "open",
+            "a-race",
+            "claude",
+            "starting",
+            "s-open",
+            None,
+            None,
+            NOW + timedelta(minutes=5),
+            NOW,
+        ),
+        NOW,
+    )
+    release.set()
+    wait_wake_threads(state)
+    tick(deps, state)
+
+    raw_target = world.conn.execute(
+        "SELECT target FROM messages WHERE id = ?", (msg.id,)
+    ).fetchone()[0]
+    stored = get_message(world.conn, msg.id)
+    wake = active_wake(world.conn, "open")
+    assert (stored.state, raw_target) == ("pending", "open/a-race")
+    assert wake is not None and (wake.state, wake.attempt_id) == ("started", "a-race")
+
+
+def test_drainer_wake_already_running_reuses_sessions_respects_refusal_and_passes_env(
+    world: World,
+) -> None:
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={
+            "with-env": AgentConfig(
+                "with-env",
+                "claude",
+                wake_command=("/bin/wake",),
+                env={"CLAUDE_CONFIG_DIR": "/custom/claude"},
+            ),
+            "no-env": AgentConfig("no-env", "claude", wake_command=("/bin/wake",)),
+            "not-home": AgentConfig(
+                "not-home", "claude", wake_command=("/bin/wake",), env={"MY_FLAG": "1"}
+            ),
+            "refused": AgentConfig("refused", "claude", wake_command=("/bin/wake",)),
+            "dead": AgentConfig("dead", "claude", wake_command=("/bin/wake",)),
+        },
+    )
+    sessions = [
+        make_session("s-env"),
+        make_session("s-noenv"),
+        make_session("s-nothome"),
+        make_session("s-ref"),
+        make_session("s-dead"),
+    ]
+    world.sessions = sessions
+    session_calls = 0
+
+    def list_sessions() -> Sequence[Session]:
+        nonlocal session_calls
+        session_calls += 1
+        return sessions
+
+    seen_bindings: dict[str, Binding | None] = {}
+    refusals: list[str] = ["unrelated startup refusal"]
+
+    class RefusingRoute(FakeRoute):
+        def reachable(self, session: Session) -> bool:
+            refusals.append("unix connect: refused")
+            return False
+
+    refusing_route = RefusingRoute()
+    dead_route = FakeRoute(is_reachable=False)
+    good_route = FakeRoute()
+
+    def find_route(session: Session, binding: Binding | None) -> FakeRoute:
+        seen_bindings.setdefault(session.session_id, binding)
+        if session.session_id == "s-ref":
+            return refusing_route
+        if session.session_id == "s-dead":
+            return dead_route
+        return good_route
+
+    replies = {
+        "with-env": WakeAlreadyRunning("s-env"),
+        "no-env": WakeAlreadyRunning("s-noenv"),
+        "not-home": WakeAlreadyRunning("s-nothome"),
+        "refused": WakeAlreadyRunning("s-ref"),
+        "dead": WakeAlreadyRunning("s-dead"),
+    }
+    deps = replace(
+        world.deps,
+        sessions=list_sessions,
+        routes=find_route,
+        config=lambda: cfg,
+        refused=refusals,
+        wakes=lambda agent, request_id, now: replies[agent.name],
+    )
+    state = State()
+    ids = {}
+    for idx, name in enumerate(replies, start=1):
+        msg = make_message(idx, target_kind="agent", target=name, wake=True)
+        enqueue_wake(world.conn, name, msg, f"wk_{name}", NOW)
+        ids[name] = msg.id
+
+    tick(deps, state)
+    wait_wake_threads(state)
+    before = session_calls
+    tick(deps, state)
+
+    assert session_calls == before + 5
+    assert seen_bindings["s-env"] is not None and seen_bindings["s-env"].agent == "with-env"
+    assert seen_bindings["s-noenv"] is None
+    assert seen_bindings["s-nothome"] is None
+    assert get_message(world.conn, ids["with-env"]).state == "sent"
+    assert get_message(world.conn, ids["no-env"]).state == "sent"
+    assert get_message(world.conn, ids["not-home"]).state == "sent"
+    assert "not_reachable" in str(get_message(world.conn, ids["dead"]).detail)
+    assert get_message(world.conn, ids["refused"]).state == "pending"
+    saved = active_wake(world.conn, "refused")
+    assert saved is not None and (saved.state, saved.reason, saved.detail, saved.deadline) == (
+        "queued",
+        "already_running",
+        "s-ref",
+        None,
+    )
+
+    def fail_if_called(agent: AgentConfig, request_id: str, now: datetime) -> WakeFailed:
+        raise AssertionError("unsandboxed drainer must not re-invoke wake_command")
+
+    outside = replace(
+        world.deps,
+        now=lambda: NOW + timedelta(seconds=60),
+        sessions=list_sessions,
+        routes=lambda session, binding: good_route,
+        config=lambda: cfg,
+        refused=[],
+        wakes=fail_if_called,
+    )
+    fresh_state = State()
+    tick(outside, fresh_state)
+    tick(outside, fresh_state)
+
+    assert get_message(world.conn, ids["refused"]).state == "sent"
+    assert active_wake(world.conn, "refused") is None
+
+
+def test_drainer_wake_rereads_clock_and_skips_process_table_for_claude(world: World) -> None:
+    cfg = Config(
+        Path("/c/config.toml"),
+        agents={"clock": AgentConfig("clock", "claude", wake_command=("/bin/wake",))},
+    )
+    ticks = [NOW, NOW + timedelta(seconds=10)]
+    seen_invoked: list[datetime] = []
+    table_calls = 0
+
+    def clock() -> datetime:
+        return ticks.pop(0) if ticks else NOW + timedelta(seconds=10)
+
+    def read_table() -> dict[int, Proc]:
+        nonlocal table_calls
+        table_calls += 1
+        return {}
+
+    def invoke(agent: AgentConfig, request_id: str, now: datetime) -> WakeFailed:
+        seen_invoked.append(now)
+        return WakeFailed("done", "ok")
+
+    deps = replace(world.deps, now=clock, table=read_table, config=lambda: cfg, wakes=invoke)
+    state = State()
+    msg = make_message(1, target_kind="agent", target="clock", wake=True)
+    enqueue_wake(world.conn, "clock", msg, "wk_clock", NOW)
+
+    tick(deps, state)
+    wait_wake_threads(state)
+
+    assert seen_invoked == [NOW + timedelta(seconds=10)]
+    assert table_calls == 0

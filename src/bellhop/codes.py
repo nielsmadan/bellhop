@@ -28,6 +28,7 @@ Code = Literal[
     "target_ambiguous",
     "target_not_found",
     "usage",
+    "wake_command_configured",
 ]
 
 ALREADY_RUNNING: Code = "already_running"
@@ -55,6 +56,7 @@ STORE_ERROR: Code = "store_error"
 TARGET_AMBIGUOUS: Code = "target_ambiguous"
 TARGET_NOT_FOUND: Code = "target_not_found"
 USAGE: Code = "usage"
+WAKE_COMMAND_CONFIGURED: Code = "wake_command_configured"
 
 FAILURE_EXIT = 1
 USAGE_EXIT = 2
@@ -90,6 +92,7 @@ EXIT_CODES: Mapping[Code, int] = MappingProxyType(
         TARGET_AMBIGUOUS: TARGET_EXIT,
         TARGET_NOT_FOUND: TARGET_EXIT,
         USAGE: USAGE_EXIT,
+        WAKE_COMMAND_CONFIGURED: FAILURE_EXIT,
     }
 )
 

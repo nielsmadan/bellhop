@@ -117,6 +117,45 @@ def test_doctor_flags_agent_with_both_command_and_unavailable(bell: Bell) -> Non
     )
 
 
+def test_doctor_flags_agent_with_both_wake_command_and_unavailable(bell: Bell) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        '[agents.enki]\nharness = "claude"\nwake_command = ["/bin/wake"]\nunavailable = "paused"\n'
+    )
+
+    code, payload = bell.run("doctor")
+
+    assert code == 1
+    assert checks(payload)["agent config"] == (
+        False,
+        "enki: set both wake_command and unavailable; unavailable is ignored while wake_command is set",
+    )
+
+
+def test_doctor_flags_agent_with_command_wake_command_and_unavailable(bell: Bell) -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text(
+        "[agents.enki]\n"
+        'harness = "claude"\n'
+        'command = ["/bin/echo"]\n'
+        'wake_command = ["/bin/wake"]\n'
+        'unavailable = "paused"\n'
+    )
+
+    code, payload = bell.run("doctor")
+
+    assert code == 1
+    assert checks(payload)["agent config"] == (
+        False,
+        (
+            "enki: set command, wake_command and unavailable; "
+            "unavailable is ignored while command or wake_command is set"
+        ),
+    )
+
+
 def test_a_state_directory_others_can_read_fails(bell: Bell, runtime: Path) -> None:
     bell.run("doctor")
     state = bell.tmp / "state-home" / "bellhop"

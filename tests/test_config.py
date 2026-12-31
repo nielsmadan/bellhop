@@ -204,3 +204,38 @@ def test_agent_with_both_command_and_unavailable_parses_without_blocking_config(
     )
     assert parsed.agents["enki"].command == ("/bin/echo",)
     assert parsed.agents["enki"].unavailable == "paused"
+
+
+def test_agent_wake_command_parses_argv_without_requiring_command() -> None:
+    parsed = parse_config(
+        Path("/c/config.toml"),
+        '[agents.enki]\nharness = "claude"\nwake_command = ["/bin/wake", "--agent-flag"]\n',
+        Path("/h"),
+    )
+    assert parsed.agents["enki"].command == ()
+    assert parsed.agents["enki"].wake_command == ("/bin/wake", "--agent-flag")
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("[]", "agents.enki.wake_command: must not be empty"),
+        ('[""]', "agents.enki.wake_command: program must not be empty"),
+        ('["   "]', "agents.enki.wake_command: program must not be empty"),
+        ('"/bin/wake"', "agents.enki.wake_command: must be a list of strings"),
+        ("[1]", "agents.enki.wake_command: must be a list of strings"),
+        (
+            '["X=1", "/bin/wake"]',
+            "agents.enki.wake_command: must start with a program, not an assignment",
+        ),
+    ],
+)
+def test_invalid_wake_command_is_refused(raw: str, message: str) -> None:
+    with pytest.raises(BellhopError) as caught:
+        parse_config(
+            Path("/c/config.toml"),
+            f'[agents.enki]\nharness = "claude"\nwake_command = {raw}\n',
+            Path("/h"),
+        )
+    assert str(caught.value) == f"/c/config.toml: {message}"
+    assert caught.value.code == "invalid_config"

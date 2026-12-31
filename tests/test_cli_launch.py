@@ -32,9 +32,12 @@ from bellhop.routes.fake import FakeRoute
 from bellhop.store import (
     ABANDONED_DETAIL,
     begin_start,
+    claim_wake,
     connect,
     finish_start,
+    finish_wake_started,
     get_binding,
+    get_message,
     get_messages,
     launch_message,
 )
@@ -1869,3 +1872,141 @@ def test_start_prompt_skips_default_sender_lookup_when_skipped_or_promptless(
         None,
     )
     assert (starting_code, starting_payload["message"], calls) == (0, None, 0)
+
+
+def write_wake_config(bell: Bell, extra: str = "") -> None:
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        '[agents.wrapped]\nharness = "claude"\n'
+        'wake_command = ["/bin/wake", "--secret-arg", "token"]\n' + extra
+    )
+
+
+def test_launch_refuses_wake_command_agent_without_printing_args(
+    bell: Bell, fake_tmux: FakeTmux
+) -> None:
+    write_wake_config(bell)
+
+    code, payload = bell.run("launch", "wrapped")
+
+    assert (code, fake_tmux.calls()) == (1, [])
+    assert "--secret-arg" not in json.dumps(payload)
+    assert "token" not in json.dumps(payload)
+    check_golden("launch-wake-command-configured", payload)
+
+
+def test_send_wake_with_wake_command_enqueues_once_and_joins_active_request(
+    bell: Bell, fake_tmux: FakeTmux, drainer_starts: list[str]
+) -> None:
+    write_wake_config(bell)
+
+    first_code, first = bell.run("send", "wrapped", "one", "--wake", "--key", "k1")
+    second_code, second = bell.run("send", "wrapped", "two", "--wake", "--confirm", "5")
+    replay_code, replay = bell.run("send", "wrapped", "one", "--wake", "--key", "k1")
+
+    assert (first_code, second_code, replay_code) == (0, 0, 0)
+    assert payload_message(first)["state"] == "pending"
+    assert payload_message(first)["route"] == "none"
+    assert payload_message(replay)["id"] == payload_message(first)["id"]
+    assert second["warnings"] == ["--confirm does not wait for a message that starts its agent"]
+    assert fake_tmux.calls() == []
+    assert len(drainer_starts) >= 1
+    with closing(database(bell)) as conn:
+        rows = conn.execute("SELECT state FROM wake_requests WHERE agent = 'wrapped'").fetchall()
+    assert [row[0] for row in rows] == ["queued"]
+
+
+def test_send_wake_with_wake_command_uses_live_session_and_ignores_hold(
+    bell: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_wake_config(bell)
+    _, held = bell.run("send", "wrapped", "later", "--urgency", "hold", "--wake")
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    bell.run("bind", "wrapped")
+
+    code, sent = bell.run("send", "wrapped", "live now", "--wake")
+
+    assert (payload_message(held)["urgency"], code, payload_message(sent)["state"]) == (
+        "hold",
+        0,
+        "sent",
+    )
+    assert fake_tmux.calls() == []
+
+
+def test_send_wake_after_wake_command_removed_does_not_fall_back_to_builtin_launch(
+    bell: Bell, fake_tmux: FakeTmux
+) -> None:
+    write_wake_config(bell)
+    bell.run("send", "wrapped", "first", "--wake")
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.write_text('[agents.wrapped]\nharness = "claude"\ncommand = ["/bin/fallback"]\n')
+
+    code, payload = bell.run("send", "wrapped", "second", "--wake")
+
+    assert (code, payload_message(payload)["state"], fake_tmux.calls()) == (0, "pending", [])
+    assert payload["warnings"] == [
+        "cannot wake 'wrapped': wake_command is no longer configured; the message waits"
+    ]
+
+
+def test_replayed_key_of_failed_wake_command_returns_launch_failed(bell: Bell) -> None:
+    write_wake_config(bell)
+    _, first = bell.run("send", "wrapped", "fail me", "--wake", "--key", "wk-fail")
+    mid = payload_message(first)["id"]
+    with closing(database(bell)) as conn:
+        conn.execute(
+            "UPDATE messages SET state = 'failed', detail = 'wake failed: quota: full' WHERE id = ?",
+            (mid,),
+        )
+        conn.commit()
+
+    code, replayed = bell.run("send", "wrapped", "fail me", "--wake", "--key", "wk-fail")
+
+    assert (code, replayed["error"]["code"]) == (1, "launch_failed")
+    assert "wake failed: quota: full" in replayed["error"]["message"]
+
+
+def test_launch_after_wake_command_removed_refuses_active_wake(
+    bell: Bell, fake_tmux: FakeTmux
+) -> None:
+    write_wake_config(bell)
+    bell.run("send", "wrapped", "first", "--wake")
+    config = bell.tmp / "config-home" / "bellhop" / "config.toml"
+    config.write_text('[agents.wrapped]\nharness = "claude"\ncommand = ["/bin/fallback"]\n')
+
+    code, payload = bell.run("launch", "wrapped", "--no-wait")
+
+    assert (code, payload["error"]["code"], fake_tmux.calls()) == (1, "start_in_progress", [])
+    assert "wake request" in payload["error"]["message"]
+
+
+def test_send_wake_with_unannounced_started_wake_parks_instead_of_routing_to_live_binding(
+    bell: Bell, fake_tmux: FakeTmux, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_wake_config(bell)
+    bell.run("send", "wrapped", "first", "--wake")
+    future = datetime.now(UTC) + timedelta(minutes=5)
+    with closing(database(bell)) as conn:
+        claimed = claim_wake(conn, "wrapped", "wk_x", future, datetime.now(UTC))
+        assert claimed is not None
+        finish_wake_started(
+            conn,
+            "wrapped",
+            claimed.request_id,
+            "a-unannounced",
+            future,
+            future - timedelta(minutes=4),
+        )
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", ALPHA)
+    bell.run("bind", "wrapped")
+
+    code, second = bell.run("send", "wrapped", "second", "--wake")
+
+    assert (code, payload_message(second)["state"], fake_tmux.calls()) == (0, "pending", [])
+    mid = str(payload_message(second)["id"])
+    with closing(database(bell)) as conn:
+        raw_target = conn.execute("SELECT target FROM messages WHERE id = ?", (mid,)).fetchone()[0]
+        stored = get_message(conn, mid)
+    assert (stored.target_kind, raw_target) == ("agent", "wrapped/a-unannounced")

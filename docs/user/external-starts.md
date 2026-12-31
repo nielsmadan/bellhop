@@ -150,3 +150,75 @@ Every report names its attempt, so a late one cannot touch a newer start. Repeat
 `attempt_expired`; one that contradicts how the attempt ended is `attempt_settled`. All of this is
 kept in bellhop's store and holds across restarts of your program, of bellhop's drainer and of the
 machine. [JSON output](json.md#start-attempts) has the reply and every refusal code.
+
+## Waking through your own command
+
+To let `bellhop send <agent> TEXT --wake` start an agent through your own wrapper instead of the
+built-in tmux launcher, configure `wake_command` as a non-empty argv array in `config.toml`:
+
+```toml
+[agents.demo]
+harness = "claude"
+cwd = "~/code/demo"
+wake_command = ["python3", "/path/to/wake_command.py", "/path/to/start-claude"]
+```
+
+Without `wake_command`, `send --wake` and `bellhop launch` keep their built-in behavior. With
+`wake_command`:
+
+- `bellhop launch <agent>` refuses immediately with `wake_command_configured` (exit 1) and names
+  only the configured program (`wake_command[0]`), never its arguments. It never invokes the wrapper
+  recursively or falls back to the built-in launcher.
+- `bellhop send <agent> TEXT --wake` stores the message once (`pending`) and kicks the background
+  drainer (leaving existing live-session, open-attempt, legacy `starting`, `--urgency hold` and
+  `--key` replay behavior intact). Simultaneous wakes share one active request instead of invoking
+  the wrapper twice.
+- The drainer runs `wake_command` directly (no shell) on a background thread in its own process
+  group (`start_new_session=True`), so unrelated deliveries are never blocked, outside Bellhop locks
+  and SQLite write transactions, so the wrapper can call `bellhop start` without deadlocking. It
+  invokes the wrapper with the same allowlisted caller environment variables as
+  [Agents](agents.md#what-bellhop-runs) (`HOME`, `USER`, `LOGNAME`, `PATH`, `SHELL`, `LANG`, `LC_*`,
+  `TMPDIR`, `SOPS_SECRETS`, `SOPS_AGE_KEY_FILE`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`,
+  `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `BELLHOP_RUNTIME_DIR`, `BELLHOP_HOOKLINESINKER`), without
+  `TERM`, `TMUX`, `TMUX_PANE`, `agent.env`, or other caller variables or secrets. Long-lived agents
+  started by a wrapper must detach with `start_new_session=True` and `DEVNULL` stdio, because bellhop
+  kills the wrapper's process group on timeout or output overflow.
+- The wrapper has a 30-second invocation deadline and receives exactly one JSON line on stdin,
+  never queued message text or sender information:
+
+```json
+{"schema_version":1,"agent":"demo","request_id":"wk_0123456789abcdef01234567","deadline":"2026-12-31T18:00:30Z"}
+```
+
+- Exit status 0 is required for valid replies. Stdout must be exactly one JSON object line (at most
+  64 KiB) echoing `schema_version` (`1`) and `request_id`:
+
+| Outcome | Required fields | Behavior |
+|---|---|---|
+| `started` | `attempt_id`, `deadline` (future UTC RFC 3339) | An attempt is under way, even if `start announce` has not run yet. Waiting `--wake` messages park on `<agent>/<attempt_id>` until that attempt completes or the earlier of `started.deadline` and the attempt deadline passes (atomically inside `start complete` too, without cancelling a valid external attempt for other callers); the wrapper is never invoked again for it |
+| `already_running` | `session_id` | Binds nothing. Bellhop checks that the exact session is listed by hooklinesinker, matches the agent's harness, and has a reachable route, then readdresses waiting `--wake` messages to that session (or fails visibly if not, including `hls_unavailable`). If a sandboxed drainer's reachability probe is refused, the reported `session_id` is saved for the next drainer to probe without re-invoking `wake_command` |
+| `deferred` | `retry_at` (future UTC RFC 3339) | Persists across drainer restarts without retrying early. Delivers immediately if the agent becomes live before `retry_at`; does nothing at `retry_at` if no `--wake` message is still pending |
+| `failed` | `reason`, `message` | Fails waiting `--wake` messages visibly with `wake failed: <reason>: <message>`, or parks them onto an open attempt if one was announced while the wrapper ran (the same applies if an `invoking` timeout expires after an attempt was announced). Never falls back to the built-in launcher |
+
+Examples of valid replies:
+
+```json
+{"schema_version":1,"request_id":"wk_0123456789abcdef01234567","outcome":"started","attempt_id":"a1","deadline":"2026-12-31T18:01:30Z"}
+{"schema_version":1,"request_id":"wk_0123456789abcdef01234567","outcome":"already_running","session_id":"0b6e3a52-6f0e-4a55-9b0e-0d7c1f3c2a11"}
+{"schema_version":1,"request_id":"wk_0123456789abcdef01234567","outcome":"deferred","retry_at":"2026-12-31T18:00:45Z"}
+{"schema_version":1,"request_id":"wk_0123456789abcdef01234567","outcome":"failed","reason":"quota_exhausted","message":"no slots left"}
+```
+
+Sub-second fractions on `deferred.retry_at` round up to the next whole second so retries never run
+early. Non-UTC timestamps (including `-00:00`), past deadlines/retry times, malformed RFC 3339
+timestamps, timeouts, nonzero exits, oversized or multi-line stdout, malformed JSON, wrong
+`schema_version` or `request_id`, a missing or non-directory `cwd`, and removing the agent or
+`wake_command` while a request waits all fail waiting `--wake` messages visibly with no built-in
+fallback. Removing `wake_command` while a request is active also keeps `bellhop launch` from
+opening a duplicate session (`start_in_progress` when `invoking`, `started`, or not already live).
+Errors and traces never print `wake_command` arguments (only `wake_command[0]`) or raw wrapper
+stderr on nonzero exit.
+
+[`wake_command.py`](../examples/wake_command.py) is a minimal standalone wrapper for Claude and Pi
+that serializes per agent with a lock file (deferring concurrent callers), announces a fresh attempt,
+spawns the agent detached, and reports `started`, `already_running`, `deferred` or `failed`.

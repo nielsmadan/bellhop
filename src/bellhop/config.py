@@ -15,7 +15,9 @@ NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 NAME_LIMIT = 64
 VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TOP_KEYS = frozenset({"runtime_dir", "tmux_socket", "hooklinesinker_path", "agents"})
-AGENT_KEYS = frozenset({"harness", "cwd", "command", "env", "server_command", "unavailable"})
+AGENT_KEYS = frozenset(
+    {"harness", "cwd", "command", "env", "server_command", "unavailable", "wake_command"}
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,7 @@ class AgentConfig:
     env: Mapping[str, str] = field(default_factory=dict)
     server_command: tuple[str, ...] = ()
     unavailable: str | None = None
+    wake_command: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,6 +67,17 @@ def _command(path: Path, key: str, value: object) -> tuple[str, ...]:
     argv = _strings(path, key, value)
     if argv and "=" in argv[0]:
         raise _fail(path, key, "must start with a program, not an assignment")
+    return argv
+
+
+def _wake_command(path: Path, key: str, raw: Mapping[str, object]) -> tuple[str, ...]:
+    if "wake_command" not in raw:
+        return ()
+    argv = _command(path, f"{key}.wake_command", raw["wake_command"])
+    if not argv:
+        raise _fail(path, f"{key}.wake_command", "must not be empty")
+    if not argv[0].strip():
+        raise _fail(path, f"{key}.wake_command", "program must not be empty")
     return argv
 
 
@@ -132,6 +146,7 @@ def _agent(path: Path, name: str, raw: object, home: Path) -> AgentConfig:
         env={k: str(_expand(v, home)) if v.startswith("~") else v for k, v in env.items()},
         server_command=_strings(path, f"{key}.server_command", raw.get("server_command", [])),
         unavailable=_unavailable(path, f"{key}.unavailable", raw.get("unavailable")),
+        wake_command=_wake_command(path, key, raw),
     )
 
 
