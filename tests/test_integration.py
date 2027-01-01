@@ -638,14 +638,18 @@ out.confirmACompactedWithId = await confirm("ses_root_a", { after_id: "msg_a0", 
 out.confirmACompactedNoId = await confirm("ses_root_a", { after_id: "msg_a0", native_id: null, envelope: "[bellhop bh_dup from s] same" });
 // Post-prompt unexpected reply shape stays ok with null id/session (Python maps to unknown/sent)
 out.deliverOdd = await deliver("boundary", "ses_odd_reply", "[bellhop bh_o from s] odd");
-// Dispose dir1: socket stays alive for dir2, dir1 roots become inactive_location
-h1.dispose();
-out.afterDispose1Exists = fs.existsSync(socket);
-out.probeAAfterDispose1 = await ask("probe ses_root_a\\n");
-out.probeCAfterDispose1 = await ask("probe ses_root_c\\n");
-// Dispose dir2: socket is removed cleanly
-h2.dispose();
-out.afterDispose2Exists = fs.existsSync(socket);
+// Replacing dir1: the old cleanup leaves the new setup in place
+const h1Replacement = await mod.default.setup(makeCtx(dir1));
+h1();
+out.probeAAfterReplaced = await ask("probe ses_root_a\\n");
+// Clean up dir1: socket stays alive for dir2, dir1 roots become inactive_location
+h1Replacement();
+out.afterCleanup1Exists = fs.existsSync(socket);
+out.probeAAfterCleanup1 = await ask("probe ses_root_a\\n");
+out.probeCAfterCleanup1 = await ask("probe ses_root_c\\n");
+// Clean up dir2: socket is removed
+h2();
+out.afterCleanup2Exists = fs.existsSync(socket);
 out.prompts = prompts;
 console.log(JSON.stringify(out));
 process.exit(0);
@@ -694,10 +698,11 @@ def test_the_opencode_plugin_handles_multi_root_held_turn_multi_location_and_sig
         assert out["confirmACompactedWithId"] == 'ok {"confirmed":true,"id":"msg_1"}\n'
         assert out["confirmACompactedNoId"] == 'ok {"confirmed":false}\n'
         assert out["deliverOdd"] == 'ok {"delivery":"queue","id":null,"session":null}\n'
-        assert out["afterDispose1Exists"] is True
-        assert out["probeAAfterDispose1"].startswith("error inactive_location ")
-        assert out["probeCAfterDispose1"].startswith("ok root ")
-        assert out["afterDispose2Exists"] is False
+        assert out["probeAAfterReplaced"].startswith("ok root ")
+        assert out["afterCleanup1Exists"] is True
+        assert out["probeAAfterCleanup1"].startswith("error inactive_location ")
+        assert out["probeCAfterCleanup1"].startswith("ok root ")
+        assert out["afterCleanup2Exists"] is False
         assert [(p["dir"], p["sessionID"], p["delivery"]) for p in out["prompts"]] == [
             (str(dir1), "ses_root_a", "queue"),
             (str(dir1), "ses_root_b", "steer"),

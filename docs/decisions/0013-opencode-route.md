@@ -28,8 +28,8 @@ bellhop reaches an `opencode` root conversation through an opt-in packaged v2 pl
    registry of every booted `ctx.location.directory` and listens on
    `<runtime_dir>/opencode-<pid>.sock` (mode 0600 inside bellhop's 0700 runtime directory). The
    listener is `unref()`ed and installs no signal handlers (`SIGTERM`, `SIGINT`, `SIGHUP`), leaving
-   the host's signal behavior unchanged. Cleanup runs on last location `dispose()` and synchronous
-   process `exit`, unlinking only its own inode.
+   the host's signal behavior unchanged. The plugin's `setup` returns a cleanup function; cleanup
+   runs for the last location and on synchronous process `exit`, unlinking only its own inode.
 2. **Per-root probing and peer-PID verification.** bellhop verifies the socket owner and parent
    directory (`owned_socket`), checks the connected kernel peer PID (`LOCAL_PEERPID` /
    `SO_PEERCRED`) equals `session.pid` before writing any bytes, and caches `probe <session-id>`
