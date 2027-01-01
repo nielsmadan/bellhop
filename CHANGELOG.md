@@ -2,6 +2,18 @@
 
 User-facing changes to bellhop. While it is on `0.x`, a minor release may break things.
 
+## 0.8.0 - 2027-01-01
+
+### Features
+
+- Let another program start an agent and report it with bellhop start (#42)
+- Add strict codex-start command for announced codex starts (#44)
+- Add per-agent wake_command option (#45)
+
+### Fixes
+
+- Allow Antigravity time to load a saved login (#41)
+
 ## 0.7.0 - 2026-12-29
 
 ### Features
