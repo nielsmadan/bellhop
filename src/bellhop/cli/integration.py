@@ -11,6 +11,7 @@ from bellhop.cli.context import Context
 from bellhop.cli.presentation import print_json, print_lines, print_warnings
 from bellhop.codes import EXPORT_FAILED, USAGE
 from bellhop.errors import BellhopError
+from bellhop.files import open_private
 from bellhop.jsonout import integration_object, ok_payload
 from bellhop.paths import xdg_home
 from bellhop.routes.antigravity import APP_DIR as ANTIGRAVITY_APP_DIR
@@ -27,6 +28,7 @@ from bellhop.wiring import pi_agent_dir
 
 FILES = {"claude": "bellhop-mcp.json", "opencode": "bellhop.ts", "pi": "bellhop.ts"}
 SHARED_WRITE = stat.S_IWGRP | stat.S_IWOTH
+EXPORT_MODE = 0o644
 
 
 def skill_file() -> Traversable:
@@ -226,13 +228,26 @@ def safe_directory(directory: Path) -> Path:
     return resolved
 
 
+def already_exported(target: Path, content: bytes) -> bool:
+    try:
+        descriptor = open_private(target, os.O_RDONLY)
+        with os.fdopen(descriptor, "rb") as handle:
+            mode = stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+            return mode == EXPORT_MODE and handle.read(len(content) + 1) == content
+    except OSError:
+        return False
+
+
 def copy_into(resource: Traversable, directory: Path) -> Path:
     target = directory / resource.name
+    content = resource.read_bytes()
+    if already_exported(target, content):
+        return target
     descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=f".{resource.name}.")
     try:
         with os.fdopen(descriptor, "wb") as handle:
-            handle.write(resource.read_bytes())
-        os.chmod(temporary, 0o644)
+            handle.write(content)
+        os.chmod(temporary, EXPORT_MODE)
         os.replace(temporary, target)
     except BaseException:
         Path(temporary).unlink(missing_ok=True)

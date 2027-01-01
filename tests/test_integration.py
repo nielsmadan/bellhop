@@ -7,6 +7,7 @@ import stat
 import subprocess
 import tempfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -126,6 +127,74 @@ def test_export_copies_the_extension_and_writes_nothing_else(
     assert exported.read_text() == EXTENSION.read_text()
     assert payload["integration"] == {"harness": "pi", "file": str(exported)}
     check_golden("integration-export", payload, {str(exported): "<exported>"})
+
+
+def export_pi(target: Path) -> Path:
+    assert main(["integration", "export", "pi", "--to", str(target)]) == 0
+    return target / "bellhop.ts"
+
+
+@pytest.mark.parametrize("harness", ["claude", "opencode", "pi", "skill"])
+def test_exporting_an_identical_file_again_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], harness: str
+) -> None:
+    argv = ["integration", "export", harness, "--to", str(tmp_path / "out"), "--json"]
+    assert main(argv) == 0
+    exported = Path(json.loads(capsys.readouterr().out)["integration"]["file"])
+    os.utime(exported, ns=(0, 0))
+    os.utime(exported.parent, ns=(0, 0))
+    inode = exported.stat().st_ino
+
+    assert main(argv) == 0
+
+    info = exported.stat()
+    assert (info.st_ino, info.st_mtime_ns, exported.parent.stat().st_mtime_ns) == (inode, 0, 0)
+
+
+def edit(path: Path) -> None:
+    path.write_text("edited")
+
+
+def append(path: Path) -> None:
+    with path.open("a") as handle:
+        handle.write("extra")
+
+
+def narrow(path: Path) -> None:
+    path.chmod(0o600)
+
+
+def hardlink(path: Path) -> None:
+    os.link(path, path.parent.parent / "other-name")
+
+
+def symlink_to_a_copy(path: Path) -> None:
+    copy = path.parent.parent / "copy"
+    path.rename(copy)
+    path.symlink_to(copy)
+
+
+def fifo(path: Path) -> None:
+    path.unlink()
+    os.mkfifo(path)
+
+
+@pytest.mark.parametrize("change", [edit, append, narrow, hardlink, symlink_to_a_copy, fifo])
+def test_export_replaces_anything_but_an_identical_private_copy(
+    tmp_path: Path, change: Callable[[Path], None]
+) -> None:
+    exported = export_pi(tmp_path / "out")
+    change(exported)
+
+    export_pi(tmp_path / "out")
+
+    info = exported.lstat()
+    assert (stat.S_ISREG(info.st_mode), stat.S_IMODE(info.st_mode), info.st_nlink) == (
+        True,
+        0o644,
+        1,
+    )
+    assert exported.read_bytes() == EXTENSION.read_bytes()
 
 
 def test_export_replaces_a_symlink_instead_of_writing_through_it(tmp_path: Path) -> None:
