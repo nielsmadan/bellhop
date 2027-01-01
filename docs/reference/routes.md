@@ -446,8 +446,9 @@ and no `service.json` ([ADR 0013](../decisions/0013-opencode-route.md)).
 - **Permission prompts.** Measured on OpenCode v2.2.5: both `delivery: "queue"` and
   `delivery: "steer"` left an open permission prompt open and unapproved.
 - **Signals & exit cleanup.** The plugin installs zero `SIGTERM`/`SIGINT`/`SIGHUP` listeners,
-  calls `server.unref()`, and unlinks its socket (checking inode ownership) on last `dispose()` or
-  synchronous `process.once("exit", ...)`. Measured on OpenCode v2.2.5: sending `SIGTERM` preserved
+  calls `server.unref()`, and unlinks its socket (checking inode ownership) when the last
+  location's cleanup function (returned by `setup`) runs, or on synchronous
+  `process.once("exit", ...)`. Measured on OpenCode v2.2.5: sending `SIGTERM` preserved
   OpenCode's native exit code (`130`) and removed `<runtime_dir>/opencode-<pid>.sock`.
 - **Not measured:** compaction dropping `after_id` while a `deliver` reply was lost (`outcome unknown`),
   and multi-hour server lifetimes across OpenCode version upgrades.

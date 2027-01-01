@@ -454,15 +454,13 @@ export default {
 		const key = typeof rawDir === "string" && rawDir ? normalizeDir(rawDir) : undefined;
 		if (key) state.locations.set(key, ctx);
 		ensureServer(state, uid);
-		return {
-			dispose: () => {
-				if (key && state.locations.get(key) === ctx) {
-					state.locations.delete(key);
-				}
-				if (state.locations.size === 0) {
-					stopServer(state);
-				}
-			},
+		return () => {
+			if (key && state.locations.get(key) === ctx) {
+				state.locations.delete(key);
+			}
+			if (state.locations.size === 0) {
+				stopServer(state);
+			}
 		};
 	},
 };
