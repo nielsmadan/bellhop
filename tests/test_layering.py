@@ -126,6 +126,7 @@ IMPORTS_ALLOWED: Mapping[str, frozenset[str]] = {
             "drain",
             "envelope",
             "errors",
+            "files",
             "hls",
             "identity",
             "jsonout",
