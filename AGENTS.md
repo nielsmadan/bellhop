@@ -156,4 +156,4 @@ only (`dependencies = []`).
 - Error messages in git style: lowercase, no trailing period, clauses joined with `;`.
 - Commits: `feat:` / `fix:` / `chore:`, no scope, no body.
 
-Never run a release, publish, push, or install a global command unless the user explicitly asks.
+Release only when asked to, or when releasing is your role. Never publish, push, or install a global command unless the user explicitly asks.

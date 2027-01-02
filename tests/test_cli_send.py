@@ -831,6 +831,7 @@ def slow_ps(args: list[str], **options: Any) -> subprocess.CompletedProcess[str]
 def slow_dependencies(fake_hls: FakeHls, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_hls.slow_first_call()
     hung = SimpleNamespace(run=slow_ps, SubprocessError=subprocess.SubprocessError)
+    monkeypatch.setattr("bellhop.identity.sys.platform", "linux")
     monkeypatch.setattr("bellhop.identity.subprocess", hung)
 
 
