@@ -24,7 +24,7 @@ from bellhop.codex_rpc import Client, listener_pid
 from bellhop.codex_rpc import connect as connect_codex
 from bellhop.drain import Deps, State, drainer_starts, tick
 from bellhop.errors import BellhopError
-from bellhop.identity import Proc
+from bellhop.identity import Proc, process_table
 from bellhop.models import Binding, Harness, Session
 from bellhop.routes import Route
 from bellhop.store import (
@@ -102,6 +102,41 @@ def test_whoami_names_the_session_and_its_agent(
         "agent": "enki",
     }
     check_golden("whoami", payload)
+
+
+def test_whoami_resolves_live_parent_process_without_session_vars(
+    fake_hls: FakeHls,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if sys.platform == "darwin":
+
+        def forbid_ps() -> None:
+            pytest.fail("ps must not be invoked on macOS")
+
+        monkeypatch.setattr("bellhop.identity._ps_process_table", forbid_ps)
+    live = process_table()
+    assert live is not None
+    parent = live[os.getppid()]
+    assert parent.started is not None
+    fake_hls.respond(
+        [
+            FakeHls.record(
+                "claude",
+                ALPHA,
+                process={
+                    "pid": parent.pid,
+                    "startedAt": parent.started.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                },
+            )
+        ]
+    )
+
+    code = main(["whoami", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["session"]["session_id"] == ALPHA
 
 
 def test_whoami_with_an_unlisted_session_id_is_exit_3(
